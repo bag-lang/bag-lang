@@ -1,0 +1,16 @@
+// case: b8-085
+// expect: return 0
+// spec: B8-CORE §7.1
+// why: each iteration allocates 9 MB inside the body; break and continue drop it, so the next fits
+// ---
+fn main() -> i64 {
+    let mut i: i64 = 0;
+    loop {
+        let big = alloc [0 as u8; 9000000] else e { return 1; }
+        i = i + 1;
+        if i < 3 { continue; }
+        break;
+    }
+    let again = alloc [0 as u8; 9000000] else e { return 2; }
+    return 0;
+}

@@ -1,0 +1,9 @@
+// SPEC-05-002: Negative runtime trap example — checked i64 overflow MUST trap
+fn add_vals(x: i64, y: i64) -> i64 {
+    return x + y;
+}
+fn main() -> i64 {
+    let mx: i64 = 9223372036854775807;
+    let _r: i64 = add_vals(mx, 1);
+    return 0;
+}

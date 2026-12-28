@@ -1,0 +1,3 @@
+(fn a () bool (block (return (|| p (&& q r)))))
+(fn b () bool (block (return (|| (&& p q) r))))
+(fn c () bool (block (return (&& (== x y) (< u v)))))

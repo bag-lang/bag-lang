@@ -1,0 +1,14 @@
+// case: b302-088
+// expect: reject T020
+// spec: B3-02 §5.2, §6.4
+// why: x was moved into take's call, which failed: x is dead in the block
+// ---
+error E { BAD = 1 }
+fn take(p: own []u8) -> i64 ! E {
+    fail E.BAD;
+}
+fn main() -> i64 {
+    let x: own []u8 = alloc [1; 2] else e { return 99; }
+    let r = take(x) else e { return len(x); }
+    return r;
+}

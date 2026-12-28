@@ -1,0 +1,13 @@
+// case: b302-064
+// expect: reject T019
+// spec: B3-02 §4.4
+// why: a call statement would drop the result unseen
+// ---
+fn id(p: own []u8) -> own []u8 {
+    return p;
+}
+fn main() -> i64 {
+    let x: own []u8 = alloc [1; 2] else e { return 99; }
+    id(x);
+    return 0;
+}

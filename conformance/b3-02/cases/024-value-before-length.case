@@ -1,0 +1,20 @@
+// case: b302-024
+// expect: trap OVERFLOW
+// spec: B3-02 §6.2
+// why: v traps OVERFLOW before n would trap DIV_ZERO
+// ---
+fn v() -> u8 {
+    let x: u8 = 200;
+    return x + 100;
+}
+fn n(d: i64) -> i64 {
+    return 4 / d;
+}
+fn body() -> i64 ! Alloc {
+    let b: own []u8 = try alloc [v(); n(0)];
+    return len(b);
+}
+fn main() -> i64 {
+    let r = body() else e { return 0 - (e as i64); }
+    return r;
+}

@@ -1,0 +1,13 @@
+// case: b10-general-size-is-not-a-keyword
+// expect: return 3
+// profile: general
+// spec: proposed ADR-0026; docs/spec/B10-GENERAL.md
+// why: a variable, parameter or field may still be called size
+// ---
+struct R { size: i64 }
+fn f(size: i64) -> i64 { return size; }
+fn main() -> i64 {
+    let r: R = R { size: 2 };
+    let n: size = 1;
+    return f(r.size) + n as i64;
+}

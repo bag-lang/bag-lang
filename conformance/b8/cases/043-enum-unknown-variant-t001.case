@@ -1,0 +1,6 @@
+// case: b8-043
+// expect: reject T001
+// spec: B8-CORE §4.5
+// ---
+enum K { A }
+fn main() -> i64 { let k = K.B; return 0; }

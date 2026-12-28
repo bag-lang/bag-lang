@@ -1,0 +1,469 @@
+// The canonical AST dump of `bagc parse` (parser.cpp dump_*), B8-CORE §3.8.
+
+fn write_token_at(source: []u8, start: i64) -> i64 {
+    write_stdout(source[start..token_end(source[..], start)]);
+    return 0;
+}
+
+fn write_op(op: u8) -> i64 {
+    match op {
+        1 => { write_stdout("||"); }
+        2 => { write_stdout("&&"); }
+        3 => { write_stdout("=="); }
+        4 => { write_stdout("!="); }
+        5 => { write_stdout("<"); }
+        6 => { write_stdout("<="); }
+        7 => { write_stdout(">"); }
+        8 => { write_stdout(">="); }
+        9 => { write_stdout("|"); }
+        10 => { write_stdout("^"); }
+        11 => { write_stdout("&"); }
+        12 => { write_stdout("<<"); }
+        13 => { write_stdout(">>"); }
+        14 => { write_stdout("+"); }
+        15 => { write_stdout("-"); }
+        16 => { write_stdout("*"); }
+        17 => { write_stdout("/"); }
+        else => { write_stdout("%"); }
+    }
+    return 0;
+}
+
+// " E1 E2 ..." for a linked list of expressions.
+fn dump_list(source: []u8, nd: []Node, first: i64) -> i64 {
+    let mut k: i64 = first;
+    while k >= 0 {
+        write_stdout(" ");
+        dump_expr(source[..], nd[..], k);
+        k = nd[k].next;
+    }
+    return 0;
+}
+
+fn dump_expr(source: []u8, nd: []Node, e: i64) -> i64 {
+    let n: Node = nd[e];
+    match n.kind {
+        NodeKind.EInt => { write_token_at(source[..], n.ts); }
+        NodeKind.EBool => { write_token_at(source[..], n.ts); }
+        NodeKind.EName => { write_token_at(source[..], n.ts); }
+        NodeKind.EStr => { write_token_at(source[..], n.ts); }
+        NodeKind.EField => {
+            write_stdout("(field ");
+            dump_expr(source[..], nd[..], n.a);
+            write_stdout(" ");
+            write_token_at(source[..], n.b);
+            write_stdout(")");
+        }
+        NodeKind.EStructLit => {
+            write_stdout("(struct-lit ");
+            write_token_at(source[..], n.ts);
+            let mut k: i64 = n.a;
+            while k >= 0 {
+                write_stdout(" (");
+                write_token_at(source[..], nd[k].ts);
+                write_stdout(" ");
+                dump_expr(source[..], nd[..], nd[k].a);
+                write_stdout(")");
+                k = nd[k].next;
+            }
+            write_stdout(")");
+        }
+        NodeKind.EUnary => {
+            if n.op == 19 {
+                write_stdout("(neg ");
+            } else if n.op == 20 {
+                write_stdout("(not ");
+            } else {
+                write_stdout("(bitnot ");
+            }
+            dump_expr(source[..], nd[..], n.a);
+            write_stdout(")");
+        }
+        NodeKind.EBinary => {
+            write_stdout("(");
+            write_op(n.op);
+            write_stdout(" ");
+            dump_expr(source[..], nd[..], n.a);
+            write_stdout(" ");
+            dump_expr(source[..], nd[..], n.b);
+            write_stdout(")");
+        }
+        NodeKind.ECall => {
+            write_stdout("(call ");
+            write_token_at(source[..], n.ts);
+            dump_list(source[..], nd[..], n.a);
+            write_stdout(")");
+        }
+        NodeKind.EIndex => {
+            write_stdout("(index ");
+            dump_expr(source[..], nd[..], n.a);
+            write_stdout(" ");
+            dump_expr(source[..], nd[..], n.b);
+            write_stdout(")");
+        }
+        NodeKind.ESlice => {
+            if has_flag(n, f_mut()) { write_stdout("(mut "); }
+            write_stdout("(slice ");
+            dump_expr(source[..], nd[..], n.a);
+            if has_flag(n, f_full()) {
+                write_stdout(" _ _)");
+            } else {
+                write_stdout(" ");
+                dump_expr(source[..], nd[..], n.b);
+                write_stdout(" ");
+                dump_expr(source[..], nd[..], n.c);
+                write_stdout(")");
+            }
+            if has_flag(n, f_mut()) { write_stdout(")"); }
+        }
+        NodeKind.ECast => {
+            write_stdout("(as ");
+            dump_expr(source[..], nd[..], n.a);
+            write_stdout(" ");
+            write_scalar(n.op as i64);
+            write_stdout(")");
+        }
+        NodeKind.EAlloc => {
+            write_stdout("(alloc ");
+            dump_expr(source[..], nd[..], n.a);
+            write_stdout(" ");
+            dump_expr(source[..], nd[..], n.b);
+            write_stdout(")");
+        }
+        NodeKind.ETry => {
+            write_stdout("(try ");
+            dump_expr(source[..], nd[..], n.a);
+            write_stdout(")");
+        }
+        NodeKind.ELen => {
+            write_stdout("(len ");
+            dump_expr(source[..], nd[..], n.a);
+            write_stdout(")");
+        }
+        NodeKind.EVariant => {
+            write_stdout("(variant ");
+            write_token_at(source[..], n.ts);
+            write_stdout(" ");
+            write_token_at(source[..], n.b);
+            write_stdout(")");
+        }
+        NodeKind.EArrayRep => {
+            write_stdout("(array-rep ");
+            dump_expr(source[..], nd[..], n.a);
+            write_stdout(" ");
+            write_token_at(source[..], n.b);
+            write_stdout(")");
+        }
+        NodeKind.EArrayList => {
+            write_stdout("(array");
+            dump_list(source[..], nd[..], n.a);
+            write_stdout(")");
+        }
+        else => { write_stdout("?"); }
+    }
+    return 0;
+}
+
+fn dump_annotation(source: []u8, tn: []TName, t: i64) -> i64 {
+    if t < 0 {
+        write_stdout("_");
+        return 0;
+    }
+    return dump_type(source[..], tn[..], t);
+}
+
+// The place of a field assignment as an expression: (field (index a i) x).
+fn dump_place(source: []u8, nd: []Node, s: Node, path: i64) -> i64 {
+    if path < 0 {
+        if s.kind == NodeKind.SAssignIndex {
+            write_stdout("(index ");
+            write_token_at(source[..], s.ts);
+            write_stdout(" ");
+            dump_expr(source[..], nd[..], s.c);
+            write_stdout(")");
+        } else {
+            write_token_at(source[..], s.ts);
+        }
+        return 0;
+    }
+    // path is the last element still to print: print the ones before it first.
+    let mut before: i64 = 0 - 1;
+    let mut k: i64 = s.b;
+    while k != path {
+        before = k;
+        k = nd[k].next;
+    }
+    write_stdout("(field ");
+    dump_place(source[..], nd[..], s, before);
+    write_stdout(" ");
+    write_token_at(source[..], nd[path].ts);
+    write_stdout(")");
+    return 0;
+}
+
+fn dump_stmt(source: []u8, nd: []Node, tn: []TName, si: i64) -> i64 {
+    let s: Node = nd[si];
+    match s.kind {
+        NodeKind.SLet => {
+            if has_flag(s, f_mut()) { write_stdout("(let-mut "); } else { write_stdout("(let "); }
+            write_token_at(source[..], s.ts);
+            write_stdout(" ");
+            dump_annotation(source[..], tn[..], s.c);
+            write_stdout(" ");
+            dump_expr(source[..], nd[..], s.a);
+            write_stdout(")");
+        }
+        NodeKind.SLetElse => {
+            if has_flag(s, f_mut()) { write_stdout("(let-else-mut "); } else { write_stdout("(let-else "); }
+            write_token_at(source[..], s.ts);
+            write_stdout(" ");
+            dump_annotation(source[..], tn[..], s.c);
+            write_stdout(" ");
+            dump_expr(source[..], nd[..], s.a);
+            write_stdout(" ");
+            write_token_at(source[..], s.d);
+            write_stdout(" ");
+            dump_block(source[..], nd[..], tn[..], s.b);
+            write_stdout(")");
+        }
+        NodeKind.SAssign => {
+            if s.b >= 0 {
+                write_stdout("(set-field ");
+                let mut last: i64 = s.b;
+                while nd[last].next >= 0 { last = nd[last].next; }
+                dump_place(source[..], nd[..], s, last);
+                write_stdout(" ");
+                dump_expr(source[..], nd[..], s.a);
+                write_stdout(")");
+            } else {
+                write_stdout("(set ");
+                write_token_at(source[..], s.ts);
+                write_stdout(" ");
+                dump_expr(source[..], nd[..], s.a);
+                write_stdout(")");
+            }
+        }
+        NodeKind.SAssignIndex => {
+            if s.b >= 0 {
+                write_stdout("(set-field ");
+                let mut last: i64 = s.b;
+                while nd[last].next >= 0 { last = nd[last].next; }
+                dump_place(source[..], nd[..], s, last);
+                write_stdout(" ");
+                dump_expr(source[..], nd[..], s.a);
+                write_stdout(")");
+            } else {
+                write_stdout("(set-index ");
+                write_token_at(source[..], s.ts);
+                write_stdout(" ");
+                dump_expr(source[..], nd[..], s.c);
+                write_stdout(" ");
+                dump_expr(source[..], nd[..], s.a);
+                write_stdout(")");
+            }
+        }
+        NodeKind.SIf => {
+            write_stdout("(if ");
+            dump_expr(source[..], nd[..], s.a);
+            write_stdout(" ");
+            dump_block(source[..], nd[..], tn[..], s.b);
+            if s.c >= 0 {
+                write_stdout(" ");
+                dump_stmt(source[..], nd[..], tn[..], s.c);
+            }
+            write_stdout(")");
+        }
+        NodeKind.SFor => {
+            write_stdout("(for ");
+            write_token_at(source[..], s.ts);
+            write_stdout(" ");
+            dump_expr(source[..], nd[..], s.a);
+            write_stdout(" ");
+            dump_expr(source[..], nd[..], s.b);
+            write_stdout(" ");
+            dump_block(source[..], nd[..], tn[..], s.c);
+            write_stdout(")");
+        }
+        NodeKind.SReturn => {
+            write_stdout("(return ");
+            dump_expr(source[..], nd[..], s.a);
+            write_stdout(")");
+        }
+        NodeKind.SDrop => {
+            write_stdout("(drop ");
+            write_token_at(source[..], s.ts);
+            write_stdout(")");
+        }
+        NodeKind.SFail => {
+            write_stdout("(fail ");
+            dump_expr(source[..], nd[..], s.a);
+            write_stdout(")");
+        }
+        NodeKind.SCall => {
+            write_stdout("(do ");
+            dump_expr(source[..], nd[..], s.a);
+            write_stdout(")");
+        }
+        NodeKind.SBlock => { dump_block(source[..], nd[..], tn[..], si); }
+        NodeKind.SWhile => {
+            write_stdout("(while ");
+            dump_expr(source[..], nd[..], s.a);
+            write_stdout(" ");
+            dump_block(source[..], nd[..], tn[..], s.b);
+            write_stdout(")");
+        }
+        NodeKind.SLoop => {
+            write_stdout("(loop ");
+            dump_block(source[..], nd[..], tn[..], s.b);
+            write_stdout(")");
+        }
+        NodeKind.SBreak => { write_stdout("(break)"); }
+        NodeKind.SContinue => { write_stdout("(continue)"); }
+        NodeKind.SMatch => {
+            write_stdout("(match ");
+            dump_expr(source[..], nd[..], s.a);
+            let mut arm: i64 = s.b;
+            while arm >= 0 {
+                write_stdout(" (arm ");
+                if has_flag(nd[arm], f_else()) {
+                    write_stdout("else");
+                } else {
+                    write_stdout("(");
+                    let mut p: i64 = nd[arm].a;
+                    let mut first: bool = true;
+                    while p >= 0 {
+                        if !first { write_stdout(" "); }
+                        first = false;
+                        dump_expr(source[..], nd[..], p);
+                        p = nd[p].next;
+                    }
+                    write_stdout(")");
+                }
+                write_stdout(" ");
+                dump_block(source[..], nd[..], tn[..], nd[arm].b);
+                write_stdout(")");
+                arm = nd[arm].next;
+            }
+            write_stdout(")");
+        }
+        else => { write_stdout("?"); }
+    }
+    return 0;
+}
+
+fn dump_block(source: []u8, nd: []Node, tn: []TName, b: i64) -> i64 {
+    write_stdout("(block");
+    let mut s: i64 = nd[b].a;
+    while s >= 0 {
+        write_stdout(" ");
+        dump_stmt(source[..], nd[..], tn[..], s);
+        s = nd[s].next;
+    }
+    write_stdout(")");
+    return 0;
+}
+
+fn dump_function(source: []u8, nd: []Node, tn: []TName, f: i64) -> i64 {
+    if has_flag(nd[f], f_extern_import()) {
+        write_stdout("(extern-c-import ");
+    } else if has_flag(nd[f], f_extern_export()) {
+        write_stdout("(extern-c-export ");
+    } else {
+        write_stdout("(fn ");
+    }
+    write_token_at(source[..], nd[f].ts);
+    if nd[f].ty >= 0 {
+        write_stdout(" as ");
+        write_token_at(source[..], nd[f].ty);
+    }
+    write_stdout(" (");
+    let mut p: i64 = nd[f].a;
+    let mut first: bool = true;
+    while p >= 0 {
+        if !first { write_stdout(" "); }
+        first = false;
+        write_stdout("(");
+        write_token_at(source[..], nd[p].ts);
+        write_stdout(" ");
+        dump_type(source[..], tn[..], nd[p].b);
+        write_stdout(")");
+        p = nd[p].next;
+    }
+    write_stdout(") ");
+    if nd[f].c >= 0 {
+        write_stdout("(");
+        dump_type(source[..], tn[..], nd[f].b);
+        write_stdout(" ! ");
+        write_token_at(source[..], nd[f].c);
+        write_stdout(")");
+    } else {
+        dump_type(source[..], tn[..], nd[f].b);
+    }
+    if !has_flag(nd[f], f_extern_import()) {
+        write_stdout(" ");
+        dump_block(source[..], nd[..], tn[..], nd[f].d);
+    }
+    write_stdout(")\n");
+    return 0;
+}
+
+fn dump_program(source: []u8, nd: []Node, tn: []TName, first: i64) -> i64 {
+    let mut item: i64 = first;
+    while item >= 0 {
+        let n: Node = nd[item];
+        match n.kind {
+            NodeKind.IFn => { dump_function(source[..], nd[..], tn[..], item); }
+            NodeKind.IError => {
+                write_stdout("(error ");
+                write_token_at(source[..], n.ts);
+                let mut v: i64 = n.a;
+                while v >= 0 {
+                    write_stdout(" (");
+                    write_token_at(source[..], nd[v].ts);
+                    write_stdout(" ");
+                    let value: LitValue = literal_value(source[..], nd[v].b);
+                    if value.ok {
+                        write_u64(value.value);
+                    } else {
+                        write_token_at(source[..], nd[v].b);
+                    }
+                    write_stdout(")");
+                    v = nd[v].next;
+                }
+                write_stdout(")\n");
+            }
+            NodeKind.IStruct => {
+                if has_flag(n, f_extern_c()) {
+                    write_stdout("(extern-c-struct ");
+                } else {
+                    write_stdout("(struct ");
+                }
+                write_token_at(source[..], n.ts);
+                let mut f: i64 = n.a;
+                while f >= 0 {
+                    write_stdout(" (");
+                    write_token_at(source[..], nd[f].ts);
+                    write_stdout(" ");
+                    dump_type(source[..], tn[..], nd[f].b);
+                    write_stdout(")");
+                    f = nd[f].next;
+                }
+                write_stdout(")\n");
+            }
+            NodeKind.IEnum => {
+                write_stdout("(enum ");
+                write_token_at(source[..], n.ts);
+                let mut v: i64 = n.a;
+                while v >= 0 {
+                    write_stdout(" ");
+                    write_token_at(source[..], nd[v].ts);
+                    v = nd[v].next;
+                }
+                write_stdout(")\n");
+            }
+            else => { write_stdout("?\n"); }
+        }
+        item = n.next;
+    }
+    return 0;
+}

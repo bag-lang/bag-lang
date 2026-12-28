@@ -1,0 +1,16 @@
+// case: b8-072
+// expect: return 0
+// stdin: "abc\x00\xffxyz"
+// stdout: "abc\x00\xffxyz"
+// spec: B8-CORE §7.5
+// why: reads in 3-byte chunks; a short last read, then 0 at end of input
+// ---
+fn main() -> i64 {
+    let mut b = [0 as u8; 3];
+    loop {
+        let n = read_stdin(mut b[..]);
+        if n == 0 { break; }
+        write_stdout(b[0..n]);
+    }
+    return 0;
+}

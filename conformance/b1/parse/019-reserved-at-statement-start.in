@@ -1,0 +1,4 @@
+fn f() -> i64 {
+    loop();
+    return 0;
+}

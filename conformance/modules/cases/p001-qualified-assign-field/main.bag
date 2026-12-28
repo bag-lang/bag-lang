@@ -1,0 +1,2 @@
+use lib;
+fn main() -> i64 { lib::P.x = 1; return 0; }

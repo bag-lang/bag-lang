@@ -1,0 +1,278 @@
+// std::num — Layer 0 checked integer math, parsing and bounded formatting.
+// Stability: Preview (Campaign A7.3). Capabilities: none.
+
+pub error NumErr {
+    OVERFLOW = 1,
+    DIV_BY_ZERO = 2,
+    INVALID = 3,
+    EMPTY = 4,
+    BAD_DIGIT = 5,
+    CAPACITY = 6
+}
+
+pub struct ParseI64Res {
+    value: i64,
+    consumed: i64
+}
+
+// --- Checked arithmetic & bounds ---
+
+pub fn min_i64(a: i64, b: i64) -> i64 {
+    if a < b { return a; }
+    return b;
+}
+
+pub fn max_i64(a: i64, b: i64) -> i64 {
+    if a > b { return a; }
+    return b;
+}
+
+pub fn clamp_i64(v: i64, lo: i64, hi: i64) -> i64 ! NumErr {
+    if lo > hi { fail NumErr.INVALID; }
+    if v < lo { return lo; }
+    if v > hi { return hi; }
+    return v;
+}
+
+pub fn abs_i64(v: i64) -> i64 ! NumErr {
+    let min_v: i64 = -9223372036854775807 - 1;
+    if v == min_v { fail NumErr.OVERFLOW; }
+    if v < 0 { return 0 - v; }
+    return v;
+}
+
+pub fn checked_add_i64(a: i64, b: i64) -> i64 ! NumErr {
+    let max_v: i64 = 9223372036854775807;
+    let min_v: i64 = -9223372036854775807 - 1;
+    if b > 0 && a > max_v - b { fail NumErr.OVERFLOW; }
+    if b < 0 && a < min_v - b { fail NumErr.OVERFLOW; }
+    return a + b;
+}
+
+pub fn checked_sub_i64(a: i64, b: i64) -> i64 ! NumErr {
+    let max_v: i64 = 9223372036854775807;
+    let min_v: i64 = -9223372036854775807 - 1;
+    if b < 0 && a > max_v + b { fail NumErr.OVERFLOW; }
+    if b > 0 && a < min_v + b { fail NumErr.OVERFLOW; }
+    return a - b;
+}
+
+pub fn checked_mul_i64(a: i64, b: i64) -> i64 ! NumErr {
+    let max_v: i64 = 9223372036854775807;
+    let min_v: i64 = -9223372036854775807 - 1;
+    if a == 0 || b == 0 { return 0; }
+    if a == -1 && b == min_v { fail NumErr.OVERFLOW; }
+    if b == -1 && a == min_v { fail NumErr.OVERFLOW; }
+    if a > 0 {
+        if b > 0 {
+            if a > max_v / b { fail NumErr.OVERFLOW; }
+        } else {
+            if b < min_v / a { fail NumErr.OVERFLOW; }
+        }
+    } else {
+        if b > 0 {
+            if a < min_v / b { fail NumErr.OVERFLOW; }
+        } else {
+            if a < max_v / b { fail NumErr.OVERFLOW; }
+        }
+    }
+    return a * b;
+}
+
+pub fn checked_div_i64(a: i64, b: i64) -> i64 ! NumErr {
+    let min_v: i64 = -9223372036854775807 - 1;
+    if b == 0 { fail NumErr.DIV_BY_ZERO; }
+    if a == min_v && b == -1 { fail NumErr.OVERFLOW; }
+    return a / b;
+}
+
+pub fn is_pow2_i64(v: i64) -> bool {
+    if v <= 0 { return false; }
+    let u: u64 = v as u64;
+    return (u & (u - 1)) == 0;
+}
+
+pub fn align_up_i64(v: i64, align: i64) -> i64 ! NumErr {
+    if v < 0 || !is_pow2_i64(align) { fail NumErr.INVALID; }
+    let rem: i64 = v % align;
+    if rem == 0 { return v; }
+    let add: i64 = align - rem;
+    return try checked_add_i64(v, add);
+}
+
+pub fn next_pow2_i64(v: i64) -> i64 ! NumErr {
+    if v < 0 { fail NumErr.INVALID; }
+    if v <= 1 { return 1; }
+    let max_pow2: i64 = 4611686018427387904;
+    if v > max_pow2 { fail NumErr.OVERFLOW; }
+    let mut p: i64 = 1;
+    while p < v {
+        p = p * 2;
+    }
+    return p;
+}
+
+// --- Digit helpers ---
+
+fn digit_val(c: u8) -> i64 {
+    if c >= '0' && c <= '9' { return (c as i64) - 48; }
+    if c >= 'a' && c <= 'f' { return (c as i64) - 87; }
+    if c >= 'A' && c <= 'F' { return (c as i64) - 55; }
+    return -1;
+}
+
+// --- Integer parsing ---
+
+// Parses a signed decimal i64 prefix with optional leading '-' or '+'.
+pub fn parse_i64_prefix(s: []u8) -> ParseI64Res ! NumErr {
+    let n: i64 = len(s);
+    if n == 0 { fail NumErr.EMPTY; }
+    let mut at: i64 = 0;
+    let mut neg: bool = false;
+    if s[0] == '-' {
+        neg = true;
+        at = 1;
+    } else {
+        if s[0] == '+' {
+            at = 1;
+        }
+    }
+    if at == n { fail NumErr.EMPTY; }
+    let min_v: i64 = -9223372036854775807 - 1;
+    let mut acc: i64 = 0;
+    let mut digits: i64 = 0;
+    while at < n {
+        let d: i64 = digit_val(s[at]);
+        if d < 0 || d >= 10 { break; }
+        if acc < (min_v + d) / 10 { fail NumErr.OVERFLOW; }
+        acc = acc * 10 - d;
+        digits = digits + 1;
+        at = at + 1;
+    }
+    if digits == 0 { fail NumErr.BAD_DIGIT; }
+    if neg { return ParseI64Res { value: acc, consumed: at }; }
+    if acc == min_v { fail NumErr.OVERFLOW; }
+    return ParseI64Res { value: 0 - acc, consumed: at };
+}
+
+pub fn parse_i64_dec(s: []u8) -> i64 ! NumErr {
+    let r: ParseI64Res = try parse_i64_prefix(s[..]);
+    if r.consumed != len(s) { fail NumErr.BAD_DIGIT; }
+    return r.value;
+}
+
+pub fn parse_u64_radix(s: []u8, radix: i64) -> u64 ! NumErr {
+    if radix < 2 || radix > 16 { fail NumErr.INVALID; }
+    let n: i64 = len(s);
+    if n == 0 { fail NumErr.EMPTY; }
+    let r: u64 = radix as u64;
+    let max_u64: u64 = 18446744073709551615;
+    let mut acc: u64 = 0;
+    for i in 0..n {
+        let dv: i64 = digit_val(s[i]);
+        if dv < 0 || dv >= radix { fail NumErr.BAD_DIGIT; }
+        let d: u64 = dv as u64;
+        if acc > (max_u64 - d) / r { fail NumErr.OVERFLOW; }
+        acc = acc * r + d;
+    }
+    return acc;
+}
+
+pub fn parse_u64_dec(s: []u8) -> u64 ! NumErr {
+    return try parse_u64_radix(s[..], 10);
+}
+
+pub fn parse_u64_hex(s: []u8) -> u64 ! NumErr {
+    return try parse_u64_radix(s[..], 16);
+}
+
+pub fn parse_u64_bin(s: []u8) -> u64 ! NumErr {
+    return try parse_u64_radix(s[..], 2);
+}
+
+// --- Integer formatting (failure-atomic: checks capacity before writing) ---
+
+pub fn fmt_i64_len(v: i64) -> i64 {
+    if v == 0 { return 1; }
+    let mut n: i64 = v;
+    let mut count: i64 = 0;
+    if n > 0 { n = 0 - n; } else { count = 1; }
+    while n != 0 {
+        count = count + 1;
+        n = n / 10;
+    }
+    return count;
+}
+
+pub fn fmt_i64_dec(v: i64, out: []mut u8) -> i64 ! NumErr {
+    let need: i64 = fmt_i64_len(v);
+    if len(out) < need { fail NumErr.CAPACITY; }
+    if v == 0 {
+        out[0] = '0';
+        return 1;
+    }
+    let mut n: i64 = v;
+    if n > 0 { n = 0 - n; }
+    let mut pos: i64 = need;
+    while n != 0 {
+        pos = pos - 1;
+        out[pos] = (48 - (n % 10)) as u8;
+        n = n / 10;
+    }
+    if v < 0 { out[0] = '-'; }
+    return need;
+}
+
+pub fn fmt_u64_len(v: u64, radix: i64) -> i64 ! NumErr {
+    if radix < 2 || radix > 16 { fail NumErr.INVALID; }
+    if v == 0 { return 1; }
+    let r: u64 = radix as u64;
+    let mut n: u64 = v;
+    let mut count: i64 = 0;
+    while n != 0 {
+        count = count + 1;
+        n = n / r;
+    }
+    return count;
+}
+
+fn hex_char(d: u64, upper: bool) -> u8 {
+    if d < 10 { return (48 + d) as u8; }
+    if upper { return (55 + d) as u8; }
+    return (87 + d) as u8;
+}
+
+pub fn fmt_u64_radix(v: u64, radix: i64, upper: bool, min_width: i64, out: []mut u8) -> i64 ! NumErr {
+    if min_width < 0 { fail NumErr.INVALID; }
+    let digits: i64 = try fmt_u64_len(v, radix);
+    let mut need: i64 = digits;
+    if min_width > need { need = min_width; }
+    if len(out) < need { fail NumErr.CAPACITY; }
+    let r: u64 = radix as u64;
+    let mut n: u64 = v;
+    let mut pos: i64 = need;
+    let mut written: i64 = 0;
+    while written < digits {
+        pos = pos - 1;
+        out[pos] = hex_char(n % r, upper);
+        n = n / r;
+        written = written + 1;
+    }
+    while pos > 0 {
+        pos = pos - 1;
+        out[pos] = '0';
+    }
+    return need;
+}
+
+pub fn fmt_u64_dec(v: u64, out: []mut u8) -> i64 ! NumErr {
+    return try fmt_u64_radix(v, 10, false, 0, mut out[..]);
+}
+
+pub fn fmt_u64_hex(v: u64, upper: bool, min_width: i64, out: []mut u8) -> i64 ! NumErr {
+    return try fmt_u64_radix(v, 16, upper, min_width, mut out[..]);
+}
+
+pub fn fmt_u64_bin(v: u64, min_width: i64, out: []mut u8) -> i64 ! NumErr {
+    return try fmt_u64_radix(v, 2, false, min_width, mut out[..]);
+}

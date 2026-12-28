@@ -1,0 +1,4006 @@
+// Driver: the first rung of the native language server (docs/lsp/NATIVE-PATHWAY.md, rung N1).
+// A stdio LSP server written in Bag-Lang over the self-hosted front end: Content-Length
+// framing, a bounded JSON reader, the lifecycle, and first-error diagnostics for one document
+// at a time. It answers no navigation request yet: selfhost/src has no binding table (rung N3).
+//
+// EXPERIMENTAL. `bagc lsp` stays the qualified server. The tests that judge this one are the
+// server-agnostic tools/lsp/test_protocol.py --tier N1.
+
+fn ls_max_message() -> i64 { return 16777216; }   // the transport contract (docs/lsp/PROTOCOL.md)
+fn ls_frame_cap() -> i64 { return 2097152; }      // what this server holds: a 1 MiB source, escaped
+fn ls_out_cap() -> i64 { return 262144; }         // 256 KiB output buffer for diagnostics and document symbols
+fn ls_max_header() -> i64 { return 8192; }
+fn ls_max_depth() -> i64 { return 128; }
+fn ls_max_doc_uri() -> i64 { return 1024; }
+fn ls_max_docs() -> i64 { return 64; }
+fn ls_doc_buf_cap() -> i64 { return 1572864; }    // 1.5 MiB compacted store for open document text (W6, D-06)
+fn ls_max_snaps() -> i64 { return 16; }           // A6.2/A6.3: bounded LRU snapshot slots
+fn ls_sem_contract_ver() -> i64 { return 601; }   // A6 Phase I semantic contract version
+
+struct LsState {
+    initialized: bool,
+    shutting_down: bool,
+    general: bool,         // W6 (D-02): enabled via initialize initializationOptions.profile == "general"
+    general_heap: bool,    // A6.3: true when running with general-profile runtime heap (>20 MiB)
+    prof_override: i64,    // A6.9c: initializationOptions.profile: 0 none, 1 "bounded", 2 "general"
+    qual_mode: bool,       // A6.3 (OD-6): gates $/bag/semanticRecords and $/bag/snapshotStats
+    qual_force_hash: bool, // R2.4: qualification-only forced fingerprint-equality control (only when qual_mode)
+    qual_force_internal_err: bool, // A10.7 (P2-F05): qualification-only -32603 internal-error trigger (only when qual_mode)
+    utf8_pos: bool,        // N3: true when client negotiated "utf-8" positionEncoding, else "utf-16"
+    exit_status: i64,      // 0 - 1 until `exit` arrives
+    frame_len: i64,
+    docs: i64,
+    doc_buf_used: i64,
+    next_doc_id: i64,      // A6.2: monotonic unique document identity (never reused across close/reopen)
+    next_gen: i64,         // A6.2: monotonic document generation counter
+    lru_clock: i64,        // A6.3: monotonic snapshot access clock for LRU eviction
+    sem_analyses: i64,     // A6.2: executable counter of frontend semantic analyses executed
+    snap_hits: i64,        // A6.2: warm snapshot cache hits
+    snap_misses: i64,      // A6.2: cold snapshot cache misses
+    snap_evictions: i64,   // A6.3: LRU snapshot evictions
+    snap_invalidations: i64, // A6.2: edit/close snapshot invalidations
+    proj_mode: i64,        // A6.4: 0=auto, 1=none, 2=explicit manifest path
+    proj_path_len: i64,    // A6.4: length of explicit manifest path in proj_cfg[0..1024]
+    proj_target_len: i64,  // A6.4: length of explicit target name in proj_cfg[1024..2048]
+    allow_files: bool,     // A6.4: runtime files capability flag (default true)
+    proj_analyses: i64,    // A6.7: executable counter of full project analyses
+    proj_snap_hits: i64,   // A6.7: warm project snapshot hits
+    proj_snap_misses: i64, // A6.7: cold project snapshot misses
+    pub_diags_analyses: i64, // A6.9/P3: diagnostic-publication analyses executed
+    pub_refresh_skipped: i64 // A6.9/P3: unaffected open module refreshes safely skipped
+}
+
+struct LsDoc {
+    doc_id: i64,
+    gen: i64,
+    uri_len: i64,
+    version: i64,
+    text_off: i64,
+    text_len: i64,
+    has_text: bool
+}
+
+struct SnapMeta {
+    valid: bool,
+    doc_id: i64,
+    doc_version: i64,
+    doc_gen: i64,
+    src_len: i64,
+    src_hash: i64,
+    general: bool,
+    contract_ver: i64,
+    file_id: i64,          // Phase II preparatory file identity (0 for single-file Phase I)
+    lru_tick: i64,
+    decl_off: i64,
+    ndecls: i64,
+    didx_len: i64,         // count of indexed non-builtin non-rejected decls
+    ref_off: i64,
+    nrefs: i64,
+    tn_off: i64,
+    ntnames: i64,
+    sig_off: i64,
+    sig_len: i64,
+    line_off: i64,
+    nlines: i64,
+    is_proj: bool,         // A6.7: true for multi-file/module project snapshots
+    proj_key_hash: i64,
+    files_hash: i64,
+    is_mod_mode: bool,
+    nfiles: i64,
+    root_file_id: i64,
+    file_off: i64,
+    seg_off: i64,
+    nsegs: i64,
+    pstr_off: i64,
+    pstr_len: i64,
+    osrc_off: i64,
+    osrc_len: i64,
+    man_off: i64,          // R2.4: retained exact manifest bytes offset in pp_osrc
+    man_len: i64           // R2.4: retained exact manifest bytes length (0 if no manifest)
+}
+
+struct SnapDeclMeta {
+    sig_off: i64,          // relative to snap.sig_off
+    sig_len: i64,
+    vval: i64,             // error_variant literal byte offset, or enum_variant ordinal, or -1
+    first_child: i64,      // O(D) documentSymbol child list head (-1 if none)
+    next_sibling: i64,     // O(D) documentSymbol next sibling (-1 if none)
+    file_id: i64,          // A6.5: original project file_id (0 for single-doc)
+    name_end_pos: i64,     // A6.5: composed end byte of declaration name
+    ty_off: i64,           // A6.8: preformatted (demangled) hover type offset in p_sigs
+    ty_len: i64,
+    sz_bytes: i64          // A6.8: precomputed type size in bytes (-1 if N/A)
+}
+
+struct SnapPoolUsed {
+    decls: i64,
+    refs: i64,
+    tns: i64,
+    sigs: i64,
+    lines: i64,
+    files: i64,
+    segs: i64,
+    pstr: i64,
+    osrc: i64
+}
+
+// ---- Output: one message is assembled in `out`, then framed.
+
+fn ls_put(out: []mut u8, n: i64, text: []u8) -> i64 {
+    let mut k: i64 = 0;
+    while k < len(text) {
+        out[n + k] = text[k];
+        k = k + 1;
+    }
+    return n + len(text);
+}
+
+fn ls_put_int(out: []mut u8, n: i64, value: i64) -> i64 {
+    if value < 0 {
+        out[n] = '-';
+        return ls_put_int(mut out[..], n + 1, 0 - value);
+    }
+    let mut count: i64 = 1;
+    let mut rest: i64 = value / 10;
+    while rest > 0 {
+        count = count + 1;
+        rest = rest / 10;
+    }
+    let mut v: i64 = value;
+    let mut k: i64 = n + count - 1;
+    loop {
+        out[k] = (48 + v % 10) as u8;
+        v = v / 10;
+        if k == n { break; }
+        k = k - 1;
+    }
+    return n + count;
+}
+
+fn ls_send(out: []u8, n: i64) -> i64 {
+    write_stdout("Content-Length: ");
+    write_decimal(n);
+    write_stdout("\r\n\r\n");
+    write_stdout(out[0..n]);
+    return 0;
+}
+
+// ---- JSON: a validating reader over the frame, with no tree. Offsets are bytes.
+
+fn j_ws(b: []u8, start: i64) -> i64 {
+    let mut p: i64 = start;
+    while p < len(b) && (b[p] == 32 || b[p] == 9 || b[p] == 10 || b[p] == 13) {
+        p = p + 1;
+    }
+    return p;
+}
+
+fn j_hex(c: u8) -> i64 {
+    if c >= '0' && c <= '9' { return (c as i64) - 48; }
+    if c >= 'a' && c <= 'f' { return (c as i64) - 87; }
+    if c >= 'A' && c <= 'F' { return (c as i64) - 55; }
+    return 0 - 1;
+}
+
+// The offset after the string at `start`, or 0 - 1.
+fn j_string_end(b: []u8, start: i64) -> i64 {
+    let mut p: i64 = start + 1;
+    while p < len(b) {
+        let c: u8 = b[p];
+        if c == 34 { return p + 1; }
+        if c < 32 { return 0 - 1; }
+        if c == 92 {
+            if p + 1 >= len(b) { return 0 - 1; }
+            let e: u8 = b[p + 1];
+            if e == 'u' {
+                if p + 6 > len(b) { return 0 - 1; }
+                let mut k: i64 = 2;
+                while k < 6 {
+                    if j_hex(b[p + k]) < 0 { return 0 - 1; }
+                    k = k + 1;
+                }
+                p = p + 6;
+            } else {
+                if e != 34 && e != 92 && e != '/' && e != 'b' && e != 'f' && e != 'n' && e != 'r' && e != 't' {
+                    return 0 - 1;
+                }
+                p = p + 2;
+            }
+        } else {
+            p = p + 1;
+        }
+    }
+    return 0 - 1;
+}
+
+// Rewrites every string of the frame to one spelling, in place, and returns the new length (R4-F15).
+// JSON allows `\/` for `/` and `\uXXXX` for any character, and Neovim 0.9 escapes every `/`; the readers below
+// compare methods, keys and URIs as bytes. Only printable ASCII other than `"` and `\` is rewritten, and only inside
+// a string, so the value of a valid frame is unchanged. From the first malformed escape on, the frame is copied as it
+// is: rewriting what follows could complete the broken escape and make an invalid frame valid.
+fn j_normalize(b: []mut u8) -> i64 {
+    let mut r: i64 = 0;
+    let mut w: i64 = 0;
+    let mut in_string: bool = false;
+    let mut broken: bool = false;
+    while r < len(b) {
+        let c: u8 = b[r];
+        if in_string && c == 92 && !broken {
+            let mut cp: i64 = 0 - 1;  // the character, when it is rewritten
+            let mut width: i64 = 2;
+            if r + 1 >= len(b) {
+                broken = true;
+            } else if b[r + 1] == '/' {
+                cp = 47;
+            } else if b[r + 1] == 'u' {
+                width = 6;
+                if r + 6 > len(b) || j_hex(b[r + 2]) < 0 || j_hex(b[r + 3]) < 0 || j_hex(b[r + 4]) < 0 || j_hex(b[r + 5]) < 0 {
+                    broken = true;
+                } else {
+                    cp = j_u4(b[..], r + 2);
+                }
+            } else if b[r + 1] != 34 && b[r + 1] != 92 && b[r + 1] != 'b' && b[r + 1] != 'f' && b[r + 1] != 'n' && b[r + 1] != 'r' && b[r + 1] != 't' {
+                broken = true;
+            }
+            if !broken {
+                if cp >= 32 && cp < 127 && cp != 34 && cp != 92 {
+                    b[w] = cp as u8;
+                    w = w + 1;
+                } else {
+                    let mut k: i64 = 0;
+                    while k < width {
+                        b[w + k] = b[r + k];
+                        k = k + 1;
+                    }
+                    w = w + width;
+                }
+                r = r + width;
+                continue;
+            }
+        }
+        if c == 34 { in_string = !in_string; }
+        if w != r { b[w] = c; }
+        w = w + 1;
+        r = r + 1;
+    }
+    return w;
+}
+
+fn j_digits_end(b: []u8, start: i64) -> i64 {
+    let mut p: i64 = start;
+    while p < len(b) && b[p] >= '0' && b[p] <= '9' {
+        p = p + 1;
+    }
+    return p;
+}
+
+fn j_number_end(b: []u8, start: i64) -> i64 {
+    let mut p: i64 = start;
+    if b[p] == '-' { p = p + 1; }
+    let int_end: i64 = j_digits_end(b[..], p);
+    if int_end == p { return 0 - 1; }
+    if b[p] == '0' && int_end != p + 1 { return 0 - 1; }
+    p = int_end;
+    if p < len(b) && b[p] == '.' {
+        let frac: i64 = j_digits_end(b[..], p + 1);
+        if frac == p + 1 { return 0 - 1; }
+        p = frac;
+    }
+    if p < len(b) && (b[p] == 'e' || b[p] == 'E') {
+        let mut q: i64 = p + 1;
+        if q < len(b) && (b[q] == '+' || b[q] == '-') { q = q + 1; }
+        let exp: i64 = j_digits_end(b[..], q);
+        if exp == q { return 0 - 1; }
+        p = exp;
+    }
+    return p;
+}
+
+fn j_word_end(b: []u8, start: i64, word: []u8) -> i64 {
+    if start + len(word) > len(b) { return 0 - 1; }
+    let mut k: i64 = 0;
+    while k < len(word) {
+        if b[start + k] != word[k] { return 0 - 1; }
+        k = k + 1;
+    }
+    return start + len(word);
+}
+
+// The offset after the value at `start`, or 0 - 1 for anything RFC 8259 rejects or too deep.
+fn j_value_end(b: []u8, start: i64, depth: i64) -> i64 {
+    let at: i64 = j_ws(b[..], start);
+    if at >= len(b) { return 0 - 1; }
+    let c: u8 = b[at];
+    if c == 34 { return j_string_end(b[..], at); }
+    if c == '-' || (c >= '0' && c <= '9') { return j_number_end(b[..], at); }
+    if c == 't' { return j_word_end(b[..], at, "true"); }
+    if c == 'f' { return j_word_end(b[..], at, "false"); }
+    if c == 'n' { return j_word_end(b[..], at, "null"); }
+    if c != '[' && c != '{' { return 0 - 1; }
+    if depth >= ls_max_depth() { return 0 - 1; }
+    let close: u8 = ls_closer(c);
+    let mut p: i64 = j_ws(b[..], at + 1);
+    if p < len(b) && b[p] == close { return p + 1; }
+    loop {
+        if c == '{' {
+            p = j_ws(b[..], p);
+            if p >= len(b) || b[p] != 34 { return 0 - 1; }
+            p = j_string_end(b[..], p);
+            if p < 0 { return 0 - 1; }
+            p = j_ws(b[..], p);
+            if p >= len(b) || b[p] != ':' { return 0 - 1; }
+            p = p + 1;
+        }
+        p = j_value_end(b[..], p, depth + 1);
+        if p < 0 { return 0 - 1; }
+        p = j_ws(b[..], p);
+        if p >= len(b) { return 0 - 1; }
+        if b[p] == close { return p + 1; }
+        if b[p] != ',' { return 0 - 1; }
+        p = p + 1;
+    }
+}
+
+fn ls_closer(open: u8) -> u8 {
+    if open == '[' { return ']'; }
+    return '}';
+}
+
+// Member `key` of the validated object at `obj` (its value's first byte), or 0 - 1.
+fn j_get(b: []u8, obj: i64, key: []u8) -> i64 {
+    if obj < 0 || b[obj] != '{' { return 0 - 1; }
+    let mut p: i64 = j_ws(b[..], obj + 1);
+    if b[p] == '}' { return 0 - 1; }
+    loop {
+        p = j_ws(b[..], p);
+        let key_end: i64 = j_string_end(b[..], p);
+        let colon: i64 = j_ws(b[..], key_end);
+        let val: i64 = j_ws(b[..], colon + 1);
+        let found: bool = key_end - p - 2 == len(key) && j_same(b[p + 1..key_end - 1], key[..]);
+        if found { return val; }
+        p = j_ws(b[..], j_value_end(b[..], val, 0));
+        if b[p] == '}' { return 0 - 1; }
+        p = p + 1;
+    }
+}
+
+fn j_same(x: []u8, y: []u8) -> bool {
+    if len(x) != len(y) { return false; }
+    let mut k: i64 = 0;
+    while k < len(x) {
+        if x[k] != y[k] { return false; }
+        k = k + 1;
+    }
+    return true;
+}
+
+fn j_is(b: []u8, at: i64, text: []u8) -> bool {
+    if at < 0 || b[at] != 34 { return false; }
+    let end: i64 = j_string_end(b[..], at);
+    return j_same(b[at + 1..end - 1], text[..]);
+}
+
+// The non-negative integer at `at`, or 0 - 1. Rejects fractional/exponent numbers (W6, D-35).
+fn j_int(b: []u8, at: i64) -> i64 {
+    if at < 0 || at >= len(b) { return 0 - 1; }
+    let vend: i64 = j_value_end(b[..], at, 0);
+    let end: i64 = j_digits_end(b[..], at);
+    if end == at || end != vend || end - at > 18 { return 0 - 1; }
+    let mut v: i64 = 0;
+    let mut k: i64 = at;
+    while k < end {
+        v = v * 10 + (b[k] as i64) - 48;
+        k = k + 1;
+    }
+    return v;
+}
+
+fn j_put_utf8(text: []mut u8, n: i64, cp: i64) -> i64 {
+    if n + 4 > len(text) { return n; }
+    if cp < 128 {
+        text[n] = cp as u8;
+        return n + 1;
+    }
+    if cp < 2048 {
+        text[n] = (192 + cp / 64) as u8;
+        text[n + 1] = (128 + cp % 64) as u8;
+        return n + 2;
+    }
+    if cp < 65536 {
+        text[n] = (224 + cp / 4096) as u8;
+        text[n + 1] = (128 + (cp / 64) % 64) as u8;
+        text[n + 2] = (128 + cp % 64) as u8;
+        return n + 3;
+    }
+    text[n] = (240 + cp / 262144) as u8;
+    text[n + 1] = (128 + (cp / 4096) % 64) as u8;
+    text[n + 2] = (128 + (cp / 64) % 64) as u8;
+    text[n + 3] = (128 + cp % 64) as u8;
+    return n + 4;
+}
+
+fn j_u4(b: []u8, at: i64) -> i64 {
+    return j_hex(b[at]) * 4096 + j_hex(b[at + 1]) * 256 + j_hex(b[at + 2]) * 16 + j_hex(b[at + 3]);
+}
+
+// Decodes the validated string at `at` into `text`. A source past the buffer returns the
+// buffer's full length, which the front end reports as L009.
+fn j_decode(b: []u8, at: i64, text: []mut u8) -> i64 {
+    let end: i64 = j_string_end(b[..], at) - 1;
+    let mut p: i64 = at + 1;
+    let mut n: i64 = 0;
+    while p < end {
+        if n + 4 > len(text) { return len(text); }
+        let c: u8 = b[p];
+        if c != 92 {
+            text[n] = c;
+            n = n + 1;
+            p = p + 1;
+            continue;
+        }
+        let e: u8 = b[p + 1];
+        p = p + 2;
+        if e == 'u' {
+            let mut cp: i64 = j_u4(b[..], p);
+            p = p + 4;
+            if cp >= 55296 && cp < 56320 && p + 6 <= end && b[p] == 92 && b[p + 1] == 'u' {
+                let low: i64 = j_u4(b[..], p + 2);
+                if low >= 56320 && low < 57344 {
+                    cp = 65536 + (cp - 55296) * 1024 + (low - 56320);
+                    p = p + 6;
+                }
+            }
+            if cp >= 55296 && cp < 57344 {
+                cp = 65533;  // unpaired UTF-16 surrogate -> U+FFFD
+            }
+            n = j_put_utf8(mut text[..], n, cp);
+        } else {
+            let mut v: u8 = e;  // " \ /
+            if e == 'b' { v = 8; }
+            if e == 'f' { v = 12; }
+            if e == 'n' { v = 10; }
+            if e == 'r' { v = 13; }
+            if e == 't' { v = 9; }
+            text[n] = v;
+            n = n + 1;
+        }
+    }
+    return n;
+}
+
+// ---- Transport.
+
+// 0 a frame (length in st); 1 the input ended cleanly; 2 a broken frame; 3 a frame too large
+// Reads LSP frame headers into st[0].frame_len.
+// Returns: 0 = valid header (length in st[0].frame_len, <= ls_max_message()),
+//          1 = clean EOF before any header byte,
+//          2 = broken frame (header > 8 KiB, bad CRLF, missing/duplicate/bad Content-Length, or > 16 MiB).
+fn ls_read_header(st: []mut LsState) -> i64 {
+    let mut one: [1]u8 = [0];
+    let mut header_bytes: i64 = 0;
+    let mut length: i64 = 0 - 1;
+    let mut line_len: i64 = 0;
+    let mut matched: i64 = 0;    // bytes of "content-length:" matched so far on this line
+    let mut in_value: bool = false;
+    let mut value: i64 = 0;
+    let mut value_digits: i64 = 0;
+    let mut value_bad: bool = false;
+    let mut previous: u8 = 0;
+    loop {
+        if read_stdin(mut one[..]) == 0 {
+            if header_bytes == 0 { return 1; }
+            return 2;
+        }
+        header_bytes = header_bytes + 1;
+        if header_bytes > ls_max_header() { return 2; }
+        let c: u8 = one[0];
+        if c == 10 {
+            if previous != 13 { return 2; }
+            if line_len == 1 {
+                if length < 0 { return 2; }
+                break;
+            }
+            if in_value {
+                if length >= 0 || value_digits == 0 || value_bad { return 2; }
+                length = value;
+            }
+            line_len = 0;
+            matched = 0;
+            in_value = false;
+            value = 0;
+            value_digits = 0;
+            value_bad = false;
+            previous = c;
+            continue;
+        }
+        previous = c;
+        line_len = line_len + 1;
+        if in_value {
+            if c == 13 {
+            } else if c >= '0' && c <= '9' {
+                value = value * 10 + (c as i64) - 48;
+                value_digits = value_digits + 1;
+                if value > ls_max_message() { return 2; }
+            } else if !(value_digits == 0 && (c == 32 || c == 9)) {
+                value_bad = true;
+            }
+        } else if matched == line_len - 1 && matched < 15 && ls_lower(c) == ls_header_byte(matched) {
+            matched = matched + 1;
+            if matched == 15 { in_value = true; }
+        }
+    }
+    st[0].frame_len = length;
+    return 0;
+}
+
+fn ls_read_exact(buf: []mut u8, length: i64) -> bool {
+    let mut filled: i64 = 0;
+    while filled < length {
+        let got: i64 = read_stdin(mut buf[filled..length]);
+        if got == 0 { return false; }
+        filled = filled + got;
+    }
+    return true;
+}
+
+fn ls_drain_stdin(scratch: []mut u8, length: i64) -> bool {
+    let mut left: i64 = length;
+    let scap: i64 = len(scratch);
+    while left > 0 {
+        let mut part: i64 = left;
+        if part > scap { part = scap; }
+        let got: i64 = read_stdin(mut scratch[0..part]);
+        if got == 0 { return false; }
+        left = left - got;
+    }
+    return true;
+}
+
+fn ls_lower(c: u8) -> u8 {
+    if c >= 'A' && c <= 'Z' { return c + 32; }
+    return c;
+}
+
+fn ls_header_byte(k: i64) -> u8 {
+    let name: [15]u8 = ['c', 'o', 'n', 't', 'e', 'n', 't', '-', 'l', 'e', 'n', 'g', 't', 'h', ':'];
+    return name[k];
+}
+
+// Stream `{"jsonrpc":"2.0","id":` (22 bytes) + id + `out[0..tail_len]` directly without copying
+// `id` into `out`, so arbitrarily large JSON-RPC string ids never overflow `out` (W6, D-32).
+fn ls_send_with_id(out: []u8, tail_len: i64, b: []u8, id: i64) -> i64 {
+    if id < 0 {
+        write_stdout("Content-Length: ");
+        write_decimal(26 + tail_len);
+        write_stdout("\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":null");
+        write_stdout(out[0..tail_len]);
+        return 0;
+    }
+    let id_end: i64 = j_value_end(b[..], id, 0);
+    let id_len: i64 = id_end - id;
+    write_stdout("Content-Length: ");
+    write_decimal(22 + id_len + tail_len);
+    write_stdout("\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":");
+    write_stdout(b[id..id_end]);
+    write_stdout(out[0..tail_len]);
+    return 0;
+}
+
+fn ls_send_error(out: []mut u8, b: []u8, id: i64, code: i64, message: []u8) -> i64 {
+    let mut n: i64 = ls_put(mut out[..], 0, ",\"error\":{\"code\":");
+    n = ls_put_int(mut out[..], n, code);
+    n = ls_put(mut out[..], n, ",\"message\":\"");
+    n = ls_put(mut out[..], n, message[..]);
+    n = ls_put(mut out[..], n, "\"}}");
+    return ls_send_with_id(out[..], n, b[..], id);
+}
+
+fn ls_send_result(out: []mut u8, b: []u8, id: i64, result: []u8) -> i64 {
+    let mut n: i64 = ls_put(mut out[..], 0, ",\"result\":");
+    n = ls_put(mut out[..], n, result[..]);
+    n = ls_put(mut out[..], n, "}");
+    return ls_send_with_id(out[..], n, b[..], id);
+}
+
+// ---- Analysis & N2 Diagnostics ----
+
+// Diagnostic codes of the server itself, not of the language: below zero, so never a language code.
+fn ls_out_of_memory() -> i64 { return 0 - 1; }
+fn ls_module_program() -> i64 { return 0 - 2; }
+fn ls_diags_truncated() -> i64 { return 0 - 3; }
+
+fn ls_no_memory(diags: []mut Diag, count: []mut i64, overflow: []mut bool) -> i64 {
+    count[0] = 0;
+    overflow[0] = false;
+    diag_push(mut diags[..], mut count[..], mut overflow[..], ls_out_of_memory(), 0, 0);
+    return 0;
+}
+
+// Convert 1-based (line, byte_col) from lexer error to a clamped UTF-8 byte offset.
+fn ls_line_col_to_byte(source: []u8, line: i64, col: i64) -> i64 {
+    let mut p: i64 = 0;
+    let mut cur_line: i64 = 1;
+    while cur_line < line && p < len(source) {
+        if source[p] == 10 { cur_line = cur_line + 1; }
+        p = p + 1;
+    }
+    let mut target: i64 = p;
+    if col > 1 { target = p + col - 1; }
+    if target > len(source) { target = len(source); }
+    return target;
+}
+
+// End byte offset of a single UTF-8 codepoint starting at `pos`.
+fn ls_utf8_char_end(source: []u8, pos: i64) -> i64 {
+    if pos >= len(source) { return len(source); }
+    let c: u8 = source[pos];
+    let mut w: i64 = 1;
+    if c >= 240 { w = 4; }
+    else if c >= 224 { w = 3; }
+    else if c >= 192 { w = 2; }
+    if pos + w > len(source) { return len(source); }
+    return pos + w;
+}
+
+// Resolve a diagnostic's end byte offset if end_pos < 0.
+fn ls_resolve_end(source: []u8, pos: i64, end_pos: i64) -> i64 {
+    let mut p: i64 = pos;
+    if p < 0 { p = 0; }
+    if p > len(source) { p = len(source); }
+    if end_pos >= p {
+        if end_pos > len(source) { return len(source); }
+        return end_pos;
+    }
+    if p >= len(source) { return p; }
+    let t: Token = next_token(source[..], p, 1, 1);
+    if t.kind != TokenKind.Error && t.kind != TokenKind.Eof && t.start == p && t.end > p {
+        return t.end;
+    }
+    return ls_utf8_char_end(source[..], p);
+}
+
+// 0-based line number of `offset` (matches position.py byte_to_position).
+fn ls_byte_line(source: []u8, offset: i64) -> i64 {
+    let mut lim: i64 = offset;
+    if lim < 0 { lim = 0; }
+    if lim > len(source) { lim = len(source); }
+    let mut line: i64 = 0;
+    let mut k: i64 = 0;
+    while k < lim {
+        if source[k] == 10 { line = line + 1; }
+        k = k + 1;
+    }
+    return line;
+}
+
+// 0-based UTF-16 code-unit column of `offset` on its line (matches position.py byte_to_position).
+fn ls_byte_utf16(source: []u8, offset: i64) -> i64 {
+    let mut lim: i64 = offset;
+    if lim < 0 { lim = 0; }
+    if lim > len(source) { lim = len(source); }
+    let mut start: i64 = lim;
+    while start > 0 && source[start - 1] != 10 {
+        start = start - 1;
+    }
+    // CRLF: CR immediately before LF is part of the line break, not line content.
+    let mut stop: i64 = lim;
+    if stop > start && source[stop - 1] == 13 && stop < len(source) && source[stop] == 10 {
+        stop = stop - 1;
+    }
+    let mut p: i64 = start;
+    let mut units: i64 = 0;
+    while p < stop {
+        let c: u8 = source[p];
+        if c < 128 {
+            units = units + 1;
+            p = p + 1;
+        } else if c >= 192 && c < 224 {
+            if p + 2 <= stop { units = units + 1; p = p + 2; } else { break; }
+        } else if c >= 224 && c < 240 {
+            if p + 3 <= stop { units = units + 1; p = p + 3; } else { break; }
+        } else if c >= 240 && c < 248 {
+            if p + 4 <= stop { units = units + 2; p = p + 4; } else { break; }
+        } else {
+            // Stray continuation or invalid byte: advance safely without looping.
+            p = p + 1;
+        }
+    }
+    return units;
+}
+
+// 0-based UTF-8 byte column of `offset` on its line (excluding CR before LF).
+fn ls_byte_utf8_col(source: []u8, offset: i64) -> i64 {
+    let mut lim: i64 = offset;
+    if lim < 0 { lim = 0; }
+    if lim > len(source) { lim = len(source); }
+    let mut start: i64 = lim;
+    while start > 0 && source[start - 1] != 10 {
+        start = start - 1;
+    }
+    let mut stop: i64 = lim;
+    if stop > start && source[stop - 1] == 13 && stop < len(source) && source[stop] == 10 {
+        stop = stop - 1;
+    }
+    return stop - start;
+}
+
+fn ls_byte_col(source: []u8, offset: i64, utf8_pos: bool) -> i64 {
+    if utf8_pos { return ls_byte_utf8_col(source[..], offset); }
+    return ls_byte_utf16(source[..], offset);
+}
+
+fn ls_put_range(out: []mut u8, start: i64, source: []u8, b0: i64, b1: i64, utf8_pos: bool) -> i64 {
+    let sline: i64 = ls_byte_line(source[..], b0);
+    let scol: i64 = ls_byte_col(source[..], b0, utf8_pos);
+    let eline: i64 = ls_byte_line(source[..], b1);
+    let ecol: i64 = ls_byte_col(source[..], b1, utf8_pos);
+    let mut n: i64 = ls_put(mut out[..], start, "{\"start\":{\"line\":");
+    n = ls_put_int(mut out[..], n, sline);
+    n = ls_put(mut out[..], n, ",\"character\":");
+    n = ls_put_int(mut out[..], n, scol);
+    n = ls_put(mut out[..], n, "},\"end\":{\"line\":");
+    n = ls_put_int(mut out[..], n, eline);
+    n = ls_put(mut out[..], n, ",\"character\":");
+    n = ls_put_int(mut out[..], n, ecol);
+    return ls_put(mut out[..], n, "}}");
+}
+
+fn ls_validate_source(source: []u8, general: bool) -> Token {
+    if general { return validate_source_limit(source[..], 9223372036854775807); }
+    return validate_source(source[..]);
+}
+
+fn ls_parse_state(source: []u8, general: bool) -> ParseState {
+    if general { return make_general_parse_state(source[..]); }
+    return make_parse_state(source[..]);
+}
+
+fn ls_analyze(source: []u8, diags: []mut Diag, count: []mut i64, overflow: []mut bool, general: bool) -> i64 {
+    count[0] = 0;
+    overflow[0] = false;
+    if !general && len(source) > source_limit() {
+        diag_push(mut diags[..], mut count[..], mut overflow[..], 1009, 0, 0);
+        return 0;
+    }
+    let t: Token = ls_validate_source(source[..], general);
+    if t.kind == TokenKind.Error {
+        let mut lcode: i64 = t.error_code;
+        if lcode < 1000 { lcode = lcode + 1000; }
+        let lpos: i64 = ls_line_col_to_byte(source[..], t.error_line, t.error_column);
+        let mut lend: i64 = lpos;
+        if lcode == 1009 {
+            lend = lpos;
+        } else if lpos < len(source) {
+            lend = ls_utf8_char_end(source[..], lpos);
+        }
+        diag_push(mut diags[..], mut count[..], mut overflow[..], lcode, lpos, lend);
+        return 0;
+    }
+    let counts: SourceCounts = count_source(source[..]);
+    // A module program (MODULES §1) is a whole that this server cannot see: its other files, search
+    // path and elaboration. Checking the one text would report module syntax as a parse error that
+    // `bagc` would not report, so the server says that it does not analyse it, and nothing else.
+    let mut mt: own []MTok = alloc [m_empty_tok(); counts.tokens + 1] else e0 { return ls_no_memory(mut diags[..], mut count[..], mut overflow[..]); }
+    let filled: i64 = m_fill(source[..], mut mt[..], 0);
+    if m_module_mode(mt[..], 0, filled - 1) {
+        drop mt;
+        diag_push(mut diags[..], mut count[..], mut overflow[..], ls_module_program(), 0, 0);
+        return 0;
+    }
+    drop mt;
+    let mut tn: own []TName = alloc [empty_tname(); counts.tnames] else e1 { return ls_no_memory(mut diags[..], mut count[..], mut overflow[..]); }
+    let declared: i64 = collect_type_names(source[..], mut tn[..]);
+    let mut nd: own []Node = alloc [empty_node(); first_node_cap(counts.nodes)] else e2 { return ls_no_memory(mut diags[..], mut count[..], mut overflow[..]); }
+    let mut st: [1]ParseState = [ls_parse_state(source[..], general)];
+    st[0].tnames = declared;
+    let mut root: i64 = parse_program_recover(source[..], mut st[..], mut nd[..], mut tn[..], mut diags[..], mut count[..], mut overflow[..]);
+    if st[0].err == capacity_code() {
+        drop nd;
+        let mut all: own []Node = alloc [empty_node(); counts.tokens] else e3 { return ls_no_memory(mut diags[..], mut count[..], mut overflow[..]); }
+        nd = all;
+        count[0] = 0;
+        overflow[0] = false;
+        st[0] = ls_parse_state(source[..], general);
+        st[0].tnames = declared;
+        root = parse_program_recover(source[..], mut st[..], mut nd[..], mut tn[..], mut diags[..], mut count[..], mut overflow[..]);
+    }
+    if count[0] > 0 {
+        return 0;
+    }
+    let z: CheckSizes = check_sizes(nd[..], st[0].count);
+    let mut sym_cap: i64 = 1024;
+    loop {
+        count[0] = 0;
+        overflow[0] = false;
+        let mut cs: [1]CheckState = [make_check_state(sym_cap, z, st[0].tnames)];
+        cs[0].general = general;
+        let mut sy: own []Sym = alloc [empty_sym(); sym_cap] else e4 { return ls_no_memory(mut diags[..], mut count[..], mut overflow[..]); }
+        let total: i64 = work_size(cs[..]);
+        let mut wk: own []i64 = alloc [0 - 1; total] else e5 { return ls_no_memory(mut diags[..], mut count[..], mut overflow[..]); }
+        if check_all_recover(source[..], mut nd[..], mut tn[..], mut sy[..], mut wk[..], mut cs[..], z, root, false,
+                             mut diags[..], mut count[..], mut overflow[..]) != 0 {
+            drop sy;
+            drop wk;
+            return ls_no_memory(mut diags[..], mut count[..], mut overflow[..]);
+        }
+        drop sy;
+        drop wk;
+        if cs[0].err == capacity_code() {
+            sym_cap = sym_cap * 2;
+            continue;
+        }
+        if cs[0].err == host_limit_code() {
+            return ls_no_memory(mut diags[..], mut count[..], mut overflow[..]);
+        }
+        break;
+    }
+    return 0;
+}
+
+fn ls_hex_digit(v: i64) -> u8 {
+    if v < 10 { return (48 + v) as u8; }
+    return (87 + v) as u8;
+}
+
+// JSON-escape `text` into `out[n..limit]`, truncating safely if `limit` is reached.
+fn ls_put_json_escaped(out: []mut u8, start: i64, limit: i64, text: []u8) -> i64 {
+    let mut n: i64 = start;
+    let mut k: i64 = 0;
+    while k < len(text) && n + 6 < limit {
+        let c: u8 = text[k];
+        if c == 34 {
+            out[n] = 92; out[n + 1] = 34; n = n + 2;
+        } else if c == 92 {
+            out[n] = 92; out[n + 1] = 92; n = n + 2;
+        } else if c == 10 {
+            out[n] = 92; out[n + 1] = 'n'; n = n + 2;
+        } else if c == 13 {
+            out[n] = 92; out[n + 1] = 'r'; n = n + 2;
+        } else if c == 9 {
+            out[n] = 92; out[n + 1] = 't'; n = n + 2;
+        } else if c < 32 {
+            out[n] = 92; out[n + 1] = 'u'; out[n + 2] = '0'; out[n + 3] = '0';
+            out[n + 4] = ls_hex_digit((c as i64) / 16);
+            out[n + 5] = ls_hex_digit((c as i64) % 16);
+            n = n + 6;
+        } else {
+            out[n] = c;
+            n = n + 1;
+        }
+        k = k + 1;
+    }
+    return n;
+}
+
+// Append ` 'snippet'` if source[pos..end] is a short single-line printable token.
+fn ls_put_token_hint(out: []mut u8, start: i64, limit: i64, source: []u8, pos: i64, end_pos: i64) -> i64 {
+    if pos < 0 || end_pos <= pos || end_pos > len(source) { return start; }
+    let mut slen: i64 = end_pos - pos;
+    if slen > 48 { slen = 48; }
+    let mut k: i64 = 0;
+    while k < slen {
+        let c: u8 = source[pos + k];
+        if c < 32 || c > 126 { return start; }
+        k = k + 1;
+    }
+    let mut n: i64 = ls_put(mut out[..], start, " '");
+    n = ls_put_json_escaped(mut out[..], n, limit, source[pos..pos + slen]);
+    return ls_put(mut out[..], n, "'");
+}
+
+fn ls_put_diag_message(out: []mut u8, start: i64, limit: i64, source: []u8, code: i64, pos: i64, end_pos: i64) -> i64 {
+    let mut n: i64 = start;
+    match code {
+        1001 => { n = ls_put(mut out[..], n, "illegal byte or unexpected character"); }
+        1002 => { n = ls_put(mut out[..], n, "bare carriage return (CR without LF)"); }
+        1003 => { n = ls_put(mut out[..], n, "'_' alone is not a valid identifier"); }
+        1004 => { n = ls_put(mut out[..], n, "malformed integer literal (leading zero or missing hex digits)"); }
+        1005 => { n = ls_put(mut out[..], n, "unterminated string or character literal"); }
+        1006 => { n = ls_put(mut out[..], n, "invalid escape sequence in literal"); }
+        1007 => { n = ls_put(mut out[..], n, "character literal must contain exactly one byte"); }
+        1008 => { n = ls_put(mut out[..], n, "string literal exceeds 65536-byte implementation limit"); }
+        1009 => { n = ls_put(mut out[..], n, "source exceeds the 1 MiB implementation limit"); }
+        2001 => {
+            if pos >= len(source) {
+                n = ls_put(mut out[..], n, "unexpected end of file");
+            } else {
+                n = ls_put(mut out[..], n, "unexpected token");
+                n = ls_put_token_hint(mut out[..], n, limit, source[..], pos, end_pos);
+            }
+        }
+        2002 => { n = ls_put(mut out[..], n, "comparison operators do not chain"); }
+        2003 => {
+            n = ls_put(mut out[..], n, "reserved keyword cannot be used as an identifier");
+            n = ls_put_token_hint(mut out[..], n, limit, source[..], pos, end_pos);
+        }
+        2004 => { n = ls_put(mut out[..], n, "nesting depth or item/parameter/argument count exceeds implementation limit"); }
+        3001 => {
+            n = ls_put(mut out[..], n, "unknown name, field, or variant");
+            n = ls_put_token_hint(mut out[..], n, limit, source[..], pos, end_pos);
+        }
+        3002 => {
+            n = ls_put(mut out[..], n, "duplicate declaration or illegal shadowing");
+            n = ls_put_token_hint(mut out[..], n, limit, source[..], pos, end_pos);
+        }
+        3003 => { n = ls_put(mut out[..], n, "type mismatch or invalid operand type"); }
+        3004 => { n = ls_put(mut out[..], n, "cannot mutate or take mutable slice of immutable binding"); }
+        3005 => { n = ls_put(mut out[..], n, "wrong number of arguments in call"); }
+        3006 => { n = ls_put(mut out[..], n, "function does not return on all control-flow paths"); }
+        3007 => { n = ls_put(mut out[..], n, "unreachable statement after diverging control flow"); }
+        3008 => { n = ls_put(mut out[..], n, "integer literal out of range for target type"); }
+        3009 => { n = ls_put(mut out[..], n, "missing or invalid 'main' entry point signature"); }
+        3010 => { n = ls_put(mut out[..], n, "condition in 'if' or 'while' must have type bool"); }
+        3011 => { n = ls_put(mut out[..], n, "invalid expression form in this context"); }
+        3013 => { n = ls_put(mut out[..], n, "mutable slice argument aliases another slice of the same root"); }
+        3014 => { n = ls_put(mut out[..], n, "unhandled fallible call or alloc; use 'try' or 'let ... else'"); }
+        3015 => { n = ls_put(mut out[..], n, "'try' or 'fail' in a function that is not fallible with that error type"); }
+        3016 => { n = ls_put(mut out[..], n, "'let ... else' handler block must diverge"); }
+        3017 => { n = ls_put(mut out[..], n, "error variant value must be in 1..255 and distinct within its error type"); }
+        3018 => { n = ls_put(mut out[..], n, "array length or stack frame size exceeds implementation limit"); }
+        3019 => { n = ls_put(mut out[..], n, "owned value must be bound to a name and moved from a bare local"); }
+        3020 => {
+            n = ls_put(mut out[..], n, "invalid ownership state (use after move/drop or overwrite of live owner)");
+            n = ls_put_token_hint(mut out[..], n, limit, source[..], pos, end_pos);
+        }
+        3021 => { n = ls_put(mut out[..], n, "loop changes ownership state of an outer owner"); }
+        3022 => {
+            n = ls_put(mut out[..], n, "cannot move owner while borrowed by an active slice argument");
+            n = ls_put_token_hint(mut out[..], n, limit, source[..], pos, end_pos);
+        }
+        3023 => { n = ls_put(mut out[..], n, "'break' or 'continue' outside of a loop"); }
+        3024 => { n = ls_put(mut out[..], n, "struct literal missing or repeating a field"); }
+        3025 => { n = ls_put(mut out[..], n, "recursive struct cycle or struct exceeds 65536-byte limit"); }
+        3026 => { n = ls_put(mut out[..], n, "non-exhaustive match (missing variant or 'else' arm)"); }
+        3027 => { n = ls_put(mut out[..], n, "duplicate pattern value in match"); }
+        3028 => {
+            n = ls_put(mut out[..], n, "host service call not allowed in this build profile");
+            n = ls_put_token_hint(mut out[..], n, limit, source[..], pos, end_pos);
+        }
+        5001 => { n = ls_put(mut out[..], n, "unsupported extern ABI (only 'C' is supported)"); }
+        5002 => { n = ls_put(mut out[..], n, "invalid or reserved extern 'C' symbol name"); }
+        5003 => { n = ls_put(mut out[..], n, "duplicate extern 'C' symbol name"); }
+        5004 => { n = ls_put(mut out[..], n, "type is not eligible across the extern 'C' boundary"); }
+        5005 => { n = ls_put(mut out[..], n, "extern 'C' import cannot have an error return type"); }
+        5006 => { n = ls_put(mut out[..], n, "extern 'C' function exceeds the 12-parameter limit"); }
+        5007 => { n = ls_put(mut out[..], n, "extern 'C' import requires foreign host-service authorization"); }
+        5008 => { n = ls_put(mut out[..], n, "extern 'C' import symbol is not in the build allowlist"); }
+        5009 => { n = ls_put(mut out[..], n, "extern 'C' export or host/stdio call not permitted in this build mode"); }
+        else => { n = ls_put_code(mut out[..], n, code); }
+    }
+    return n;
+}
+
+fn ls_put_code(out: []mut u8, start: i64, code: i64) -> i64 {
+    let mut n: i64 = start;
+    let phase: i64 = code / 1000;
+    let number: i64 = code % 1000;
+    if phase == 4 {
+        n = ls_put(mut out[..], n, "IR");
+        if number < 10 { n = ls_put(mut out[..], n, "0"); }
+        return ls_put_int(mut out[..], n, number);
+    }
+    if phase == 1 { n = ls_put(mut out[..], n, "L"); }
+    if phase == 2 { n = ls_put(mut out[..], n, "P"); }
+    if phase == 3 { n = ls_put(mut out[..], n, "T"); }
+    if phase == 5 { n = ls_put(mut out[..], n, "F"); }
+    if number < 100 { n = ls_put(mut out[..], n, "0"); }
+    if number < 10 { n = ls_put(mut out[..], n, "0"); }
+    return ls_put_int(mut out[..], n, number);
+}
+
+fn ls_emit_one_diag(out: []mut u8, start: i64, limit: i64, source: []u8, d: Diag, utf8_pos: bool) -> i64 {
+    let mut n: i64 = start;
+    let end_pos: i64 = ls_resolve_end(source[..], d.pos, d.end_pos);
+    n = ls_put(mut out[..], n, "{\"range\":");
+    n = ls_put_range(mut out[..], n, source[..], d.pos, end_pos, utf8_pos);
+    n = ls_put(mut out[..], n, ",\"severity\":");
+    if d.code == ls_module_program() {
+        n = ls_put(mut out[..], n, "3");
+    } else if d.code == ls_diags_truncated() {
+        n = ls_put(mut out[..], n, "2");
+    } else {
+        n = ls_put(mut out[..], n, "1");
+    }
+    n = ls_put(mut out[..], n, ",\"source\":\"bagc\",\"code\":\"");
+    if d.code == ls_module_program() {
+        n = ls_put(mut out[..], n, "BAGLSP0003\",\"message\":\"a module program: the native N3 server (bag-lsp) does not analyse module programs, so nothing in this file was checked; use bagc check/build or the hosted repository compiler\"}");
+    } else if d.code == ls_out_of_memory() {
+        n = ls_put(mut out[..], n, "BAGLSP0002\",\"message\":\"this source does not fit the server's 16 MiB heap\"}");
+    } else if d.code == ls_diags_truncated() {
+        n = ls_put(mut out[..], n, "BAGLSP0004\",\"message\":\"diagnostic output truncated at server budget limit\"}");
+    } else {
+        n = ls_put_code(mut out[..], n, d.code);
+        n = ls_put(mut out[..], n, "\",\"message\":\"");
+        n = ls_put_diag_message(mut out[..], n, limit, source[..], d.code, d.pos, end_pos);
+        n = ls_put(mut out[..], n, "\"}");
+    }
+    return n;
+}
+
+// Publishes the diagnostics of `source`, or an empty list if `analyze` is false (didClose).
+fn ls_publish(out: []mut u8, b: []u8, uri: i64, version: i64, source: []u8, analyze: bool, general: bool, utf8_pos: bool) -> i64 {
+    let uri_end: i64 = j_string_end(b[..], uri);
+    if uri_end - uri + 512 > len(out) { return 0; }  // a URI this long gets no publication
+    let mut diags: own []Diag = alloc [empty_diag(); diag_max()] else e { return 0; }
+    let mut count: [1]i64 = [0];
+    let mut overflow: [1]bool = [false];
+    if analyze { ls_analyze(source[..], mut diags[..], mut count[..], mut overflow[..], general); }
+    let mut n: i64 = ls_put(mut out[..], 0, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":");
+    n = ls_put(mut out[..], n, b[uri..uri_end]);
+    if version >= 0 {
+        n = ls_put(mut out[..], n, ",\"version\":");
+        n = ls_put_int(mut out[..], n, version);
+    }
+    n = ls_put(mut out[..], n, ",\"diagnostics\":[");
+    let reserve: i64 = 640;
+    let limit: i64 = len(out) - reserve;
+    let mut emitted: i64 = 0;
+    let mut k: i64 = 0;
+    while k < count[0] {
+        if n + 512 > limit {
+            overflow[0] = true;
+            break;
+        }
+        if emitted > 0 { n = ls_put(mut out[..], n, ","); }
+        n = ls_emit_one_diag(mut out[..], n, limit, source[..], diags[k], utf8_pos);
+        emitted = emitted + 1;
+        k = k + 1;
+    }
+    if overflow[0] && n + 256 < len(out) {
+        if emitted > 0 { n = ls_put(mut out[..], n, ","); }
+        n = ls_emit_one_diag(mut out[..], n, len(out) - 16, source[..], Diag { code: ls_diags_truncated(), pos: 0, end_pos: 0 }, utf8_pos);
+    }
+    drop diags;
+    n = ls_put(mut out[..], n, "]}}");
+    return ls_send(out[..], n);
+}
+
+// ---- Document versions and compacted text store (W6, D-06).
+
+fn ls_doc_find(b: []u8, uri: i64, docs: []LsDoc, names: []u8, count: i64) -> i64 {
+    let end: i64 = j_string_end(b[..], uri);
+    let mut k: i64 = 0;
+    while k < count {
+        let base: i64 = k * ls_max_doc_uri();
+        if docs[k].uri_len == end - uri && j_same(names[base..base + docs[k].uri_len], b[uri..end]) { return k; }
+        k = k + 1;
+    }
+    return 0 - 1;
+}
+
+fn ls_doc_drop_text(slot: i64, docs: []mut LsDoc, doc_buf: []mut u8, st: []mut LsState) -> i64 {
+    if slot < 0 || !docs[slot].has_text { return 0; }
+    let off: i64 = docs[slot].text_off;
+    let slen: i64 = docs[slot].text_len;
+    let tail: i64 = off + slen;
+    let mut k: i64 = tail;
+    while k < st[0].doc_buf_used {
+        doc_buf[k - slen] = doc_buf[k];
+        k = k + 1;
+    }
+    st[0].doc_buf_used = st[0].doc_buf_used - slen;
+    let mut j: i64 = 0;
+    while j < st[0].docs {
+        if docs[j].has_text && docs[j].text_off > off {
+            docs[j].text_off = docs[j].text_off - slen;
+        }
+        j = j + 1;
+    }
+    docs[slot].has_text = false;
+    docs[slot].text_off = 0;
+    docs[slot].text_len = 0;
+    return 0;
+}
+
+fn ls_doc_put_text(slot: i64, src: []u8, docs: []mut LsDoc, doc_buf: []mut u8, st: []mut LsState) -> i64 {
+    if slot < 0 { return 0; }
+    ls_doc_drop_text(slot, mut docs[..], mut doc_buf[..], mut st[..]);
+    if st[0].doc_buf_used + len(src) > len(doc_buf) { return 0; }
+    let base: i64 = st[0].doc_buf_used;
+    let mut k: i64 = 0;
+    while k < len(src) {
+        doc_buf[base + k] = src[k];
+        k = k + 1;
+    }
+    docs[slot].text_off = base;
+    docs[slot].text_len = len(src);
+    docs[slot].has_text = true;
+    st[0].doc_buf_used = base + len(src);
+    return 0;
+}
+
+fn ls_doc_set(b: []u8, uri: i64, version: i64, docs: []mut LsDoc, names: []mut u8, st: []mut LsState) -> i64 {
+    let end: i64 = j_string_end(b[..], uri);
+    let mut slot: i64 = ls_doc_find(b[..], uri, docs[..], names[..], st[0].docs);
+    if slot < 0 {
+        if st[0].docs == ls_max_docs() || end - uri > ls_max_doc_uri() { return 0 - 1; }
+        slot = st[0].docs;
+        st[0].docs = slot + 1;
+        ls_put(mut names[..], slot * ls_max_doc_uri(), b[uri..end]);
+        st[0].next_doc_id = st[0].next_doc_id + 1;
+        docs[slot].doc_id = st[0].next_doc_id;
+        docs[slot].uri_len = end - uri;
+        docs[slot].has_text = false;
+        docs[slot].text_off = 0;
+        docs[slot].text_len = 0;
+    }
+    st[0].next_gen = st[0].next_gen + 1;
+    docs[slot].gen = st[0].next_gen;
+    docs[slot].version = version;
+    return slot;
+}
+
+fn ls_doc_close(b: []u8, uri: i64, docs: []mut LsDoc, names: []mut u8, doc_buf: []mut u8, st: []mut LsState) -> i64 {
+    let slot: i64 = ls_doc_find(b[..], uri, docs[..], names[..], st[0].docs);
+    if slot < 0 { return 0 - 1; }
+    let version: i64 = docs[slot].version;
+    ls_doc_drop_text(slot, mut docs[..], mut doc_buf[..], mut st[..]);
+    let last: i64 = st[0].docs - 1;
+    if slot != last {
+        let mut k: i64 = 0;
+        while k < docs[last].uri_len {
+            names[slot * ls_max_doc_uri() + k] = names[last * ls_max_doc_uri() + k];
+            k = k + 1;
+        }
+        docs[slot] = docs[last];
+    }
+    st[0].docs = last;
+    return version;
+}
+
+// Convert 0-based (line, UTF-16 code-unit character) to a UTF-8 byte offset in `buf`.
+fn ls_pos_to_byte(buf: []u8, target_line: i64, target_utf16: i64) -> i64 {
+    let mut line: i64 = 0;
+    let mut i: i64 = 0;
+    while i < len(buf) && line < target_line {
+        if buf[i] == 10 { line = line + 1; }
+        i = i + 1;
+    }
+    let mut col: i64 = 0;
+    while i < len(buf) && buf[i] != 10 && col < target_utf16 {
+        if buf[i] == 13 { break; }
+        let c: u8 = buf[i];
+        let mut cbytes: i64 = 1;
+        let mut units: i64 = 1;
+        if c < 128 {
+            cbytes = 1;
+        } else if c >= 192 && c < 224 {
+            cbytes = 2;
+        } else if c >= 224 && c < 240 {
+            cbytes = 3;
+        } else if c >= 240 {
+            cbytes = 4;
+            units = 2;
+        }
+        if i + cbytes > len(buf) { break; }
+        if col + units > target_utf16 { break; }
+        i = i + cbytes;
+        col = col + units;
+    }
+    return i;
+}
+
+fn ls_pos_to_byte_enc(buf: []u8, target_line: i64, target_col: i64, utf8_pos: bool) -> i64 {
+    if !utf8_pos {
+        return ls_pos_to_byte(buf[..], target_line, target_col);
+    }
+    let mut line: i64 = 0;
+    let mut i: i64 = 0;
+    while i < len(buf) && line < target_line {
+        if buf[i] == 10 { line = line + 1; }
+        i = i + 1;
+    }
+    let mut col: i64 = 0;
+    while i < len(buf) && buf[i] != 10 && col < target_col {
+        if buf[i] == 13 && i + 1 < len(buf) && buf[i + 1] == 10 { break; }
+        i = i + 1;
+        col = col + 1;
+    }
+    return i;
+}
+
+// Strict position lookup for definition/hover: returns -1 if (line, col) is past EOF or line end.
+fn ls_query_byte_offset(buf: []u8, target_line: i64, target_col: i64, utf8_pos: bool) -> i64 {
+    if target_line < 0 || target_col < 0 { return 0 - 1; }
+    let mut line: i64 = 0;
+    let mut i: i64 = 0;
+    while i < len(buf) && line < target_line {
+        if buf[i] == 10 { line = line + 1; }
+        i = i + 1;
+    }
+    if line != target_line { return 0 - 1; }
+    if utf8_pos {
+        let mut col: i64 = 0;
+        while i < len(buf) && buf[i] != 10 && col < target_col {
+            if buf[i] == 13 && i + 1 < len(buf) && buf[i + 1] == 10 { break; }
+            i = i + 1;
+            col = col + 1;
+        }
+        if col != target_col { return 0 - 1; }
+        return i;
+    }
+    let mut col: i64 = 0;
+    while i < len(buf) && buf[i] != 10 && col < target_col {
+        if buf[i] == 13 && i + 1 < len(buf) && buf[i + 1] == 10 { break; }
+        let c: u8 = buf[i];
+        let mut cbytes: i64 = 1;
+        let mut units: i64 = 1;
+        if c < 128 {
+            cbytes = 1;
+        } else if c >= 192 && c < 224 {
+            cbytes = 2;
+        } else if c >= 224 && c < 240 {
+            cbytes = 3;
+        } else if c >= 240 {
+            cbytes = 4;
+            units = 2;
+        }
+        if i + cbytes > len(buf) { return 0 - 1; }
+        if col + units > target_col { return i; }
+        i = i + cbytes;
+        col = col + units;
+    }
+    if col != target_col { return 0 - 1; }
+    return i;
+}
+
+// Applies a ranged edit replacing `text[b0..b1]` with decoded JSON string at `src_at`.
+// Returns the new length in `text`, or 0 - 1 on allocation failure.
+fn ls_apply_ranged_edit(b: []u8, src_at: i64, text: []mut u8, cur_len: i64, b0: i64, b1: i64) -> i64 {
+    let raw_len: i64 = j_string_end(b[..], src_at) - src_at;
+    let mut cap: i64 = raw_len + 4;
+    if cap > len(text) + 4 { cap = len(text) + 4; }
+    let mut patch: own []u8 = alloc [0; cap] else e { return 0 - 1; }
+    let plen: i64 = j_decode(b[..], src_at, mut patch[..]);
+    let new_len: i64 = cur_len - (b1 - b0) + plen;
+    if new_len > len(text) {
+        drop patch;
+        return len(text);
+    }
+    let tail_len: i64 = cur_len - b1;
+    if b0 + plen > b1 {
+        let mut k: i64 = tail_len;
+        while k > 0 {
+            k = k - 1;
+            text[b0 + plen + k] = text[b1 + k];
+        }
+    } else if b0 + plen < b1 {
+        let mut k: i64 = 0;
+        while k < tail_len {
+            text[b0 + plen + k] = text[b1 + k];
+            k = k + 1;
+        }
+    }
+    let mut j: i64 = 0;
+    while j < plen {
+        text[b0 + j] = patch[j];
+        j = j + 1;
+    }
+    drop patch;
+    return new_len;
+}
+
+// ---- N3 Semantic Formatting & Queries (A5.3, A5.4, A5.5) ----
+
+fn ls_put_lim(out: []mut u8, start: i64, limit: i64, text: []u8) -> i64 {
+    if start + len(text) > limit { return start; }
+    return ls_put(mut out[..], start, text[..]);
+}
+
+fn ls_put_int_lim(out: []mut u8, start: i64, limit: i64, value: i64) -> i64 {
+    if start + 24 > limit { return start; }
+    return ls_put_int(mut out[..], start, value);
+}
+
+fn ls_put_u64_lim(out: []mut u8, start: i64, limit: i64, value: u64) -> i64 {
+    if start + 24 > limit { return start; }
+    if value == 0 {
+        out[start] = '0';
+        return start + 1;
+    }
+    let mut digits: [20]u8 = [0; 20];
+    let mut cur: u64 = value;
+    let mut pos: i64 = 20;
+    while cur > 0 {
+        pos = pos - 1;
+        digits[pos] = ((cur % 10) as u8) + '0';
+        cur = cur / 10;
+    }
+    return ls_put(mut out[..], start, digits[pos..20]);
+}
+
+fn ls_put_builtin_name(out: []mut u8, start: i64, limit: i64, bid: i64) -> i64 {
+    match bid {
+        0 => { return ls_put_lim(mut out[..], start, limit, "Alloc"); }
+        1 => { return ls_put_lim(mut out[..], start, limit, "read_stdin"); }
+        2 => { return ls_put_lim(mut out[..], start, limit, "write_stdout"); }
+        3 => { return ls_put_lim(mut out[..], start, limit, "write_stderr"); }
+        4 => { return ls_put_lim(mut out[..], start, limit, "sys_file_size"); }
+        5 => { return ls_put_lim(mut out[..], start, limit, "sys_file_read"); }
+        6 => { return ls_put_lim(mut out[..], start, limit, "sys_file_write"); }
+        7 => { return ls_put_lim(mut out[..], start, limit, "sys_clock_ns"); }
+        8 => { return ls_put_lim(mut out[..], start, limit, "sys_sleep_until_ns"); }
+        9 => { return ls_put_lim(mut out[..], start, limit, "sys_console_raw"); }
+        10 => { return ls_put_lim(mut out[..], start, limit, "sys_console_poll"); }
+        11 => { return ls_put_lim(mut out[..], start, limit, "sys_window_open"); }
+        12 => { return ls_put_lim(mut out[..], start, limit, "sys_window_present"); }
+        13 => { return ls_put_lim(mut out[..], start, limit, "sys_window_poll"); }
+        else => { return ls_put_lim(mut out[..], start, limit, "sys_window_close"); }
+    }
+}
+
+fn ls_put_type(out: []mut u8, start: i64, limit: i64, source: []u8, tn: []TName, t: i64) -> i64 {
+    if t < 0 { return ls_put_lim(mut out[..], start, limit, "unknown"); }
+    let k: i64 = ty_kind(t);
+    if k == 0 {
+        match ty_scalar(t) {
+            0 => { return ls_put_lim(mut out[..], start, limit, "i64"); }
+            1 => { return ls_put_lim(mut out[..], start, limit, "u8"); }
+            2 => { return ls_put_lim(mut out[..], start, limit, "u16"); }
+            3 => { return ls_put_lim(mut out[..], start, limit, "u32"); }
+            4 => { return ls_put_lim(mut out[..], start, limit, "u64"); }
+            6 => { return ls_put_lim(mut out[..], start, limit, "size"); }
+            else => { return ls_put_lim(mut out[..], start, limit, "bool"); }
+        }
+    }
+    if k == 1 || k == 5 || k == 6 {
+        let tid: i64 = ty_name(t);
+        if tid == 1 { return ls_put_lim(mut out[..], start, limit, "Alloc"); }
+        if tid >= 0 && tid < len(tn) && tn[tid].start >= 0 && tn[tid].end <= len(source) {
+            return ls_put_lim(mut out[..], start, limit, source[tn[tid].start..tn[tid].end]);
+        }
+        return ls_put_lim(mut out[..], start, limit, "unknown");
+    }
+    let mut n: i64 = start;
+    if k == 2 {
+        n = ls_put_lim(mut out[..], n, limit, "[");
+        n = ls_put_int_lim(mut out[..], n, limit, ty_len(t));
+        n = ls_put_lim(mut out[..], n, limit, "]");
+        return ls_put_type(mut out[..], n, limit, source[..], tn[..], ty_element(t));
+    }
+    if k == 3 {
+        if ty_is_mut(t) {
+            n = ls_put_lim(mut out[..], n, limit, "[]mut ");
+        } else {
+            n = ls_put_lim(mut out[..], n, limit, "[]");
+        }
+        return ls_put_type(mut out[..], n, limit, source[..], tn[..], ty_element(t));
+    }
+    n = ls_put_lim(mut out[..], n, limit, "own []");
+    return ls_put_type(mut out[..], n, limit, source[..], tn[..], ty_element(t));
+}
+
+fn ls_put_decl_name(out: []mut u8, start: i64, limit: i64, source: []u8, d: SemDecl) -> i64 {
+    if d.name_pos == 0 - 100 {
+        return ls_put_lim(mut out[..], start, limit, "EXHAUSTED");
+    }
+    if d.name_pos < 0 {
+        return ls_put_builtin_name(mut out[..], start, limit, 0 - d.name_pos - 1);
+    }
+    let end: i64 = name_end(source[..], d.name_pos);
+    return ls_put_lim(mut out[..], start, limit, source[d.name_pos..end]);
+}
+
+fn ls_decl_lsp_kind(kind: i64) -> i64 {
+    match kind {
+        1 => { return 12; }  // Function
+        2 => { return 10; }  // Error (Enum)
+        3 => { return 23; }  // Struct
+        4 => { return 10; }  // Enum
+        5 => { return 22; }  // EnumMember (error_variant)
+        6 => { return 22; }  // EnumMember (enum_variant)
+        7 => { return 8; }   // Field
+        8 => { return 7; }   // Property (parameter)
+        else => { return 13; } // Variable (variable, loop_variable, error_binding)
+    }
+}
+
+fn ls_put_decl_kind_str(out: []mut u8, start: i64, limit: i64, kind: i64) -> i64 {
+    match kind {
+        1 => { return ls_put_lim(mut out[..], start, limit, "function"); }
+        2 => { return ls_put_lim(mut out[..], start, limit, "error"); }
+        3 => { return ls_put_lim(mut out[..], start, limit, "struct"); }
+        4 => { return ls_put_lim(mut out[..], start, limit, "enum"); }
+        5 => { return ls_put_lim(mut out[..], start, limit, "error_variant"); }
+        6 => { return ls_put_lim(mut out[..], start, limit, "enum_variant"); }
+        7 => { return ls_put_lim(mut out[..], start, limit, "field"); }
+        8 => { return ls_put_lim(mut out[..], start, limit, "parameter"); }
+        9 => { return ls_put_lim(mut out[..], start, limit, "variable"); }
+        10 => { return ls_put_lim(mut out[..], start, limit, "loop_variable"); }
+        else => { return ls_put_lim(mut out[..], start, limit, "error_binding"); }
+    }
+}
+
+// Compute variant ordinal for enum_variant declaration `did`, or -1.
+fn ls_enum_variant_ordinal(nd: []Node, sd: []SemDecl, did: i64) -> i64 {
+    let parent: i64 = sd[did].parent_decl;
+    if parent < 0 { return 0 - 1; }
+    let mut v: i64 = nd[sd[parent].node].a;
+    let mut ord: i64 = 0;
+    while v >= 0 {
+        if v == sd[did].node { return ord; }
+        ord = ord + 1;
+        v = nd[v].next;
+    }
+    return 0 - 1;
+}
+
+// Formats a declaration's signature into `buf[0..n]` (raw text, not yet JSON-escaped).
+// Sticky writers for signatures (A5.10 R2-04): once a piece does not fit, every later write is
+// dropped and the return value encodes the valid prefix length as `limit + 1 + prefix`.
+// Sticky text writer: a piece that does not fit is cut at `limit` (identifier and type text is
+// ASCII) and the result becomes the overflow marker limit + 1 + limit, so later pieces are not
+// appended and the caller ends the text with "..." (A5.10 R2-04, R3-06).
+fn ls_sput(out: []mut u8, start: i64, limit: i64, text: []u8) -> i64 {
+    if start > limit { return start; }
+    if start + len(text) > limit {
+        ls_put(mut out[..], start, text[0..limit - start]);
+        return limit + 1 + limit;
+    }
+    return ls_put(mut out[..], start, text[..]);
+}
+
+fn ls_sput_int(out: []mut u8, start: i64, limit: i64, value: i64) -> i64 {
+    if start > limit { return start; }
+    if start + 24 > limit { return limit + 1 + start; }
+    return ls_put_int(mut out[..], start, value);
+}
+
+fn ls_sput_u64(out: []mut u8, start: i64, limit: i64, value: u64) -> i64 {
+    if start > limit { return start; }
+    if start + 24 > limit { return limit + 1 + start; }
+    return ls_put_u64_lim(mut out[..], start, limit, value);
+}
+
+fn ls_sput_type(out: []mut u8, start: i64, limit: i64, source: []u8, tn: []TName, t: i64) -> i64 {
+    if t < 0 { return ls_sput(mut out[..], start, limit, "unknown"); }
+    let k: i64 = ty_kind(t);
+    if k == 0 || k == 1 || k == 5 || k == 6 {
+        if start > limit { return start; }
+        let mut tmp: [64]u8 = [0; 64];
+        if k == 0 || ty_name(t) == 1 {
+            let w: i64 = ls_put_type(mut tmp[..], 0, 60, source[..], tn[..], t);
+            return ls_sput(mut out[..], start, limit, tmp[0..w]);
+        }
+        let tid: i64 = ty_name(t);
+        if tid >= 0 && tid < len(tn) && tn[tid].start >= 0 && tn[tid].end <= len(source) {
+            return ls_sput(mut out[..], start, limit, source[tn[tid].start..tn[tid].end]);
+        }
+        return ls_sput(mut out[..], start, limit, "unknown");
+    }
+    let mut n: i64 = start;
+    if k == 2 {
+        n = ls_sput(mut out[..], n, limit, "[");
+        n = ls_sput_int(mut out[..], n, limit, ty_len(t));
+        n = ls_sput(mut out[..], n, limit, "]");
+        return ls_sput_type(mut out[..], n, limit, source[..], tn[..], ty_element(t));
+    }
+    if k == 3 {
+        if ty_is_mut(t) {
+            n = ls_sput(mut out[..], n, limit, "[]mut ");
+        } else {
+            n = ls_sput(mut out[..], n, limit, "[]");
+        }
+        return ls_sput_type(mut out[..], n, limit, source[..], tn[..], ty_element(t));
+    }
+    n = ls_sput(mut out[..], n, limit, "own []");
+    return ls_sput_type(mut out[..], n, limit, source[..], tn[..], ty_element(t));
+}
+
+fn ls_sput_decl_name(out: []mut u8, start: i64, limit: i64, source: []u8, d: SemDecl) -> i64 {
+    if d.name_pos < 0 {
+        if start > limit { return start; }
+        let mut tmp: [64]u8 = [0; 64];
+        let w: i64 = ls_put_decl_name(mut tmp[..], 0, 60, source[..], d);
+        return ls_sput(mut out[..], start, limit, tmp[0..w]);
+    }
+    return ls_sput(mut out[..], start, limit, source[d.name_pos..name_end(source[..], d.name_pos)]);
+}
+
+// Formats a declaration signature into buf[0..limit]; an overlong signature is cut at the first
+// piece that does not fit and ends in "..." (requires len(buf) >= limit + 3).
+fn ls_format_decl_sig(buf: []mut u8, limit: i64, source: []u8, nd: []Node, tn: []TName, sd: []SemDecl, did: i64) -> i64 {
+    let n: i64 = ls_format_decl_sig_raw(mut buf[..], limit, source[..], nd[..], tn[..], sd[..], did);
+    if n <= limit { return n; }
+    return ls_put(mut buf[..], n - limit - 1, "...");
+}
+
+fn ls_format_decl_sig_raw(buf: []mut u8, limit: i64, source: []u8, nd: []Node, tn: []TName, sd: []SemDecl, did: i64) -> i64 {
+    let d: SemDecl = sd[did];
+    let is_builtin: bool = (d.flags / 2) % 2 == 1;
+    let is_mut: bool = d.flags % 2 == 1;
+    let mut n: i64 = 0;
+    if d.kind == 1 {  // function
+        if is_builtin {
+            let item: i64 = d.node;
+            n = ls_sput(mut buf[..], n, limit, "builtin fn ");
+            n = ls_sput_decl_name(mut buf[..], n, limit, source[..], d);
+            n = ls_sput(mut buf[..], n, limit, "(");
+            let pcount: i64 = builtin_param_count(item);
+            let mut k: i64 = 0;
+            while k < pcount {
+                if k > 0 { n = ls_sput(mut buf[..], n, limit, ", "); }
+                n = ls_sput(mut buf[..], n, limit, "arg");
+                n = ls_sput_int(mut buf[..], n, limit, k);
+                n = ls_sput(mut buf[..], n, limit, ": ");
+                n = ls_sput_type(mut buf[..], n, limit, source[..], tn[..], builtin_param(item, k));
+                k = k + 1;
+            }
+            n = ls_sput(mut buf[..], n, limit, ") -> i64");
+            return n;
+        }
+        let fn_node: i64 = d.node;
+        if has_flag(nd[fn_node], f_extern_import()) || has_flag(nd[fn_node], f_extern_export()) {
+            n = ls_sput(mut buf[..], n, limit, "extern \"C\" fn ");
+        } else {
+            n = ls_sput(mut buf[..], n, limit, "fn ");
+        }
+        n = ls_sput_decl_name(mut buf[..], n, limit, source[..], d);
+        n = ls_sput(mut buf[..], n, limit, "(");
+        let mut p: i64 = nd[fn_node].a;
+        let mut first: bool = true;
+        while p >= 0 {
+            if !first { n = ls_sput(mut buf[..], n, limit, ", "); }
+            first = false;
+            n = ls_sput(mut buf[..], n, limit, source[nd[p].pos..name_end(source[..], nd[p].pos)]);
+            n = ls_sput(mut buf[..], n, limit, ": ");
+            n = ls_sput_type(mut buf[..], n, limit, source[..], tn[..], nd[p].b);
+            p = nd[p].next;
+        }
+        n = ls_sput(mut buf[..], n, limit, ") -> ");
+        n = ls_sput_type(mut buf[..], n, limit, source[..], tn[..], nd[fn_node].b);
+        if nd[fn_node].c >= 0 {
+            n = ls_sput(mut buf[..], n, limit, " ! ");
+            n = ls_sput(mut buf[..], n, limit, source[nd[fn_node].c..name_end(source[..], nd[fn_node].c)]);
+        }
+        return n;
+    }
+    if d.kind == 2 {  // error
+        if is_builtin {
+            return ls_sput(mut buf[..], 0, limit, "builtin error Alloc { EXHAUSTED = 1 }");
+        }
+        n = ls_sput(mut buf[..], n, limit, "error ");
+        n = ls_sput_decl_name(mut buf[..], n, limit, source[..], d);
+        n = ls_sput(mut buf[..], n, limit, " { ");
+        let mut v: i64 = nd[d.node].a;
+        let mut first: bool = true;
+        while v >= 0 {
+            if !first { n = ls_sput(mut buf[..], n, limit, ", "); }
+            first = false;
+            n = ls_sput(mut buf[..], n, limit, source[nd[v].pos..name_end(source[..], nd[v].pos)]);
+            n = ls_sput(mut buf[..], n, limit, " = ");
+            n = ls_sput(mut buf[..], n, limit, source[nd[v].b..token_end(source[..], nd[v].b)]);
+            v = nd[v].next;
+        }
+        return ls_sput(mut buf[..], n, limit, " }");
+    }
+    if d.kind == 3 {  // struct
+        if has_flag(nd[d.node], f_extern_c()) {
+            n = ls_sput(mut buf[..], n, limit, "extern \"C\" struct ");
+        } else {
+            n = ls_sput(mut buf[..], n, limit, "struct ");
+        }
+        n = ls_sput_decl_name(mut buf[..], n, limit, source[..], d);
+        n = ls_sput(mut buf[..], n, limit, " { ");
+        let mut f: i64 = nd[d.node].a;
+        let mut first: bool = true;
+        while f >= 0 {
+            if !first { n = ls_sput(mut buf[..], n, limit, ", "); }
+            first = false;
+            n = ls_sput(mut buf[..], n, limit, source[nd[f].pos..name_end(source[..], nd[f].pos)]);
+            n = ls_sput(mut buf[..], n, limit, ": ");
+            n = ls_sput_type(mut buf[..], n, limit, source[..], tn[..], nd[f].b);
+            f = nd[f].next;
+        }
+        return ls_sput(mut buf[..], n, limit, " }");
+    }
+    if d.kind == 4 {  // enum
+        n = ls_sput(mut buf[..], n, limit, "enum ");
+        n = ls_sput_decl_name(mut buf[..], n, limit, source[..], d);
+        n = ls_sput(mut buf[..], n, limit, " { ");
+        let mut v: i64 = nd[d.node].a;
+        let mut first: bool = true;
+        while v >= 0 {
+            if !first { n = ls_sput(mut buf[..], n, limit, ", "); }
+            first = false;
+            n = ls_sput(mut buf[..], n, limit, source[nd[v].pos..name_end(source[..], nd[v].pos)]);
+            v = nd[v].next;
+        }
+        return ls_sput(mut buf[..], n, limit, " }");
+    }
+    if d.kind == 5 {  // error_variant
+        if is_builtin {
+            return ls_sput(mut buf[..], 0, limit, "Alloc.EXHAUSTED = 1");
+        }
+        if d.parent_decl >= 0 {
+            n = ls_sput_decl_name(mut buf[..], n, limit, source[..], sd[d.parent_decl]);
+            n = ls_sput(mut buf[..], n, limit, ".");
+        }
+        n = ls_sput_decl_name(mut buf[..], n, limit, source[..], d);
+        n = ls_sput(mut buf[..], n, limit, " = ");
+        return ls_sput(mut buf[..], n, limit, source[nd[d.node].b..token_end(source[..], nd[d.node].b)]);
+    }
+    if d.kind == 6 {  // enum_variant
+        if d.parent_decl >= 0 {
+            n = ls_sput_decl_name(mut buf[..], n, limit, source[..], sd[d.parent_decl]);
+            n = ls_sput(mut buf[..], n, limit, ".");
+        }
+        n = ls_sput_decl_name(mut buf[..], n, limit, source[..], d);
+        let ord: i64 = ls_enum_variant_ordinal(nd[..], sd[..], did);
+        if ord >= 0 {
+            n = ls_sput(mut buf[..], n, limit, " = ");
+            n = ls_sput_int(mut buf[..], n, limit, ord);
+        }
+        return n;
+    }
+    if d.kind == 7 {  // field
+        if d.parent_decl >= 0 {
+            n = ls_sput_decl_name(mut buf[..], n, limit, source[..], sd[d.parent_decl]);
+            n = ls_sput(mut buf[..], n, limit, ".");
+        }
+        n = ls_sput_decl_name(mut buf[..], n, limit, source[..], d);
+        n = ls_sput(mut buf[..], n, limit, ": ");
+        return ls_sput_type(mut buf[..], n, limit, source[..], tn[..], d.ty);
+    }
+    if d.kind == 8 {  // parameter
+        n = ls_sput_decl_name(mut buf[..], n, limit, source[..], d);
+        n = ls_sput(mut buf[..], n, limit, ": ");
+        return ls_sput_type(mut buf[..], n, limit, source[..], tn[..], d.ty);
+    }
+    if d.kind == 10 {
+        n = ls_sput(mut buf[..], n, limit, "for ");
+    } else if d.kind == 11 {
+        n = ls_sput(mut buf[..], n, limit, "else ");
+    } else if is_mut {
+        n = ls_sput(mut buf[..], n, limit, "let mut ");
+    } else {
+        n = ls_sput(mut buf[..], n, limit, "let ");
+    }
+    n = ls_sput_decl_name(mut buf[..], n, limit, source[..], d);
+    n = ls_sput(mut buf[..], n, limit, ": ");
+    return ls_sput_type(mut buf[..], n, limit, source[..], tn[..], d.ty);
+}
+
+fn ls_type_size_bytes(source: []u8, tn: []TName, sy: []Sym, wk: []i64, cs: []CheckState, t: i64) -> i64 {
+    if t < 0 { return 0 - 1; }
+    let k: i64 = ty_kind(t);
+    if k == 0 {
+        let sc: i64 = ty_scalar(t);
+        if sc == 1 || sc == 5 { return 1; }
+        if sc == 2 { return 2; }
+        if sc == 3 { return 4; }
+        return 8;
+    }
+    if k == 1 || k == 5 || k == 6 {
+        let s: i64 = tsym(source[..], tn[..], sy[..], wk[..], cs[..], ty_name(t));
+        if s < 0 { return 0 - 1; }
+        if k == 1 && sy[s].item_kind == 2 { return 1; }
+        if k == 6 && sy[s].item_kind == 4 { return 2; }
+        if k == 5 && sy[s].item_kind == 3 && sy[s].size >= 0 {
+            return sy[s].size;
+        }
+    }
+    return 0 - 1;
+}
+
+fn ls_byte_line_cached(source: []u8, offset: i64, cur: []mut i64) -> i64 {
+    let mut lim: i64 = offset;
+    if lim < 0 { lim = 0; }
+    if lim > len(source) { lim = len(source); }
+    let mut p: i64 = cur[0];
+    let mut line: i64 = cur[1];
+    while p < lim {
+        if source[p] == 10 { line = line + 1; }
+        p = p + 1;
+    }
+    while p > lim {
+        p = p - 1;
+        if source[p] == 10 { line = line - 1; }
+    }
+    cur[0] = p;
+    cur[1] = line;
+    return line;
+}
+
+fn ls_put_range_cached(out: []mut u8, start: i64, limit: i64, source: []u8, b0: i64, b1: i64, utf8_pos: bool, cur: []mut i64) -> i64 {
+    if start + 128 > limit { return 0 - 1; }
+    let sline: i64 = ls_byte_line_cached(source[..], b0, mut cur[..]);
+    let scol: i64 = ls_byte_col(source[..], b0, utf8_pos);
+    let eline: i64 = ls_byte_line_cached(source[..], b1, mut cur[..]);
+    let ecol: i64 = ls_byte_col(source[..], b1, utf8_pos);
+    let mut n: i64 = ls_put(mut out[..], start, "{\"start\":{\"line\":");
+    n = ls_put_int(mut out[..], n, sline);
+    n = ls_put(mut out[..], n, ",\"character\":");
+    n = ls_put_int(mut out[..], n, scol);
+    n = ls_put(mut out[..], n, "},\"end\":{\"line\":");
+    n = ls_put_int(mut out[..], n, eline);
+    n = ls_put(mut out[..], n, ",\"character\":");
+    n = ls_put_int(mut out[..], n, ecol);
+    return ls_put(mut out[..], n, "}}");
+}
+
+fn ls_decl_rejected(sd: []SemDecl, did: i64) -> bool {
+    if (sd[did].flags / 8) % 2 == 1 { return true; }
+    let parent: i64 = sd[did].parent_decl;
+    return parent >= 0 && (sd[parent].flags / 8) % 2 == 1;
+}
+
+// Transactionally emits one DocumentSymbol JSON object; returns -1 if it would exceed `limit`
+// so callers can roll back cleanly and never emit malformed/truncated JSON (A5.10 H-02).
+fn ls_emit_doc_sym_obj(out: []mut u8, start: i64, limit: i64, source: []u8, nd: []Node, tn: []TName,
+                       sd: []SemDecl, ndecls: i64, did: i64, include_children: bool, utf8_pos: bool, cur: []mut i64) -> i64 {
+    let d: SemDecl = sd[did];
+    let nend: i64 = name_end(source[..], d.name_pos);
+    let mut r0: i64 = d.range_start;
+    let mut r1: i64 = d.range_end;
+    if r0 < 0 || r0 > d.name_pos { r0 = d.name_pos; }
+    if r1 < nend { r1 = nend; }
+    let mut sig: [512]u8 = [0; 512];
+    let sig_len: i64 = ls_format_decl_sig(mut sig[..], 500, source[..], nd[..], tn[..], sd[..], did);
+    // Every write below is bounded by the checks that follow it; an object that does not fit is
+    // rejected and rolled back by the caller. (An earlier whole-object estimate over-counted by
+    // about 2.6 KB and refused responses that fit the final buffer: A5.10 R3-02.)
+    if start + 512 > limit { return 0 - 1; }
+    let mut n: i64 = ls_put(mut out[..], start, "{\"name\":\"");
+    n = ls_put_json_escaped(mut out[..], n, limit - 128, source[d.name_pos..nend]);
+    if n + 64 > limit { return 0 - 1; }
+    n = ls_put(mut out[..], n, "\",\"detail\":\"");
+    n = ls_put_json_escaped(mut out[..], n, limit - 128, sig[0..sig_len]);
+    if n + 256 > limit { return 0 - 1; }
+    n = ls_put(mut out[..], n, "\",\"kind\":");
+    n = ls_put_int(mut out[..], n, ls_decl_lsp_kind(d.kind));
+    n = ls_put(mut out[..], n, ",\"range\":");
+    n = ls_put_range_cached(mut out[..], n, limit, source[..], r0, r1, utf8_pos, mut cur[..]);
+    if n < 0 { return 0 - 1; }
+    if n + 160 > limit { return 0 - 1; }
+    n = ls_put(mut out[..], n, ",\"selectionRange\":");
+    n = ls_put_range_cached(mut out[..], n, limit, source[..], d.name_pos, nend, utf8_pos, mut cur[..]);
+    if n < 0 { return 0 - 1; }
+    if n + 32 > limit { return 0 - 1; }
+    n = ls_put(mut out[..], n, ",\"children\":[");
+    if include_children {
+        // A parent is emitted only with every eligible child: a partial child list would
+        // present a complete-looking symbol with missing members (A5.10 CF-01).
+        let mut c: i64 = did + 1;
+        let mut emitted: i64 = 0;
+        let child_limit: i64 = limit - 8;
+        while c < ndecls {
+            if sd[c].parent_decl == did && (sd[c].flags / 2) % 2 == 0 {
+                if n + 256 > child_limit { return 0 - 1; }
+                if emitted > 0 { n = ls_put(mut out[..], n, ","); }
+                let next_n: i64 = ls_emit_doc_sym_obj(mut out[..], n, child_limit, source[..], nd[..], tn[..], sd[..], ndecls, c, false, utf8_pos, mut cur[..]);
+                if next_n < 0 { return 0 - 1; }
+                n = next_n;
+                emitted = emitted + 1;
+            }
+            c = c + 1;
+        }
+    }
+    if n + 4 > limit { return 0 - 1; }
+    return ls_put(mut out[..], n, "]}");
+}
+
+// Qualification instrument (A5.10 Q-01): the complete semantic record population of one
+// analysis as `$/bag/semanticRecords`, in source bytes. decls: [kind, sel_start, sel_end,
+// parent, rejected, builtin, type]; refs: [start, end, decl, kind, type]. Types use the hover
+// renderer, null when the checker recorded none. Returns -1 if it does not fit under `limit`.
+// Renders a type for hover and records: at most 400 bytes plus "..." when longer, never silently
+// emptied or partially dropped (A5.10 R3-06).
+fn ls_put_hover_type(out: []mut u8, start: i64, limit: i64, source: []u8, tn: []TName, t: i64) -> i64 {
+    let mut tb: [512]u8 = [0; 512];
+    let w: i64 = ls_sput_type(mut tb[..], 0, 400, source[..], tn[..], t);
+    let mut tl: i64 = w;
+    if w > 400 { tl = ls_put(mut tb[..], w - 401, "..."); }
+    return ls_put_lim(mut out[..], start, limit, tb[0..tl]);
+}
+
+fn ls_put_rec_type(out: []mut u8, start: i64, limit: i64, source: []u8, tn: []TName, t: i64) -> i64 {
+    if start + 2560 > limit { return 0 - 1; }
+    if t < 0 { return ls_put(mut out[..], start, "null"); }
+    let mut tmp: [512]u8 = [0; 512];
+    let w: i64 = ls_put_hover_type(mut tmp[..], 0, 500, source[..], tn[..], t);
+    let mut n: i64 = ls_put(mut out[..], start, "\"");
+    n = ls_put_json_escaped(mut out[..], n, limit, tmp[0..w]);
+    return ls_put(mut out[..], n, "\"");
+}
+
+fn ls_emit_sem_records(out: []mut u8, limit: i64, source: []u8, tn: []TName, sd: []SemDecl, ndecls: i64,
+                       sr: []SemRef, nrefs: i64) -> i64 {
+    let mut n: i64 = ls_put(mut out[..], 0, ",\"result\":{\"decls\":[");
+    let mut d: i64 = 0;
+    while d < ndecls {
+        if n + 512 > limit { return 0 - 1; }
+        if d > 0 { n = ls_put(mut out[..], n, ","); }
+        n = ls_put(mut out[..], n, "[");
+        n = ls_put_int(mut out[..], n, sd[d].kind);
+        n = ls_put(mut out[..], n, ",");
+        if sd[d].name_pos >= 0 {
+            n = ls_put_int(mut out[..], n, sd[d].name_pos);
+            n = ls_put(mut out[..], n, ",");
+            n = ls_put_int(mut out[..], n, name_end(source[..], sd[d].name_pos));
+        } else {
+            n = ls_put(mut out[..], n, "-1,-1");
+        }
+        n = ls_put(mut out[..], n, ",");
+        n = ls_put_int(mut out[..], n, sd[d].parent_decl);
+        if ls_decl_rejected(sd[..], d) { n = ls_put(mut out[..], n, ",1"); } else { n = ls_put(mut out[..], n, ",0"); }
+        if (sd[d].flags / 2) % 2 == 1 { n = ls_put(mut out[..], n, ",1,"); } else { n = ls_put(mut out[..], n, ",0,"); }
+        n = ls_put_rec_type(mut out[..], n, limit, source[..], tn[..], sd[d].ty);
+        if n < 0 { return 0 - 1; }
+        n = ls_put(mut out[..], n, "]");
+        d = d + 1;
+    }
+    n = ls_put(mut out[..], n, "],\"refs\":[");
+    let mut r: i64 = 0;
+    while r < nrefs {
+        if n + 512 > limit { return 0 - 1; }
+        if r > 0 { n = ls_put(mut out[..], n, ","); }
+        n = ls_put(mut out[..], n, "[");
+        n = ls_put_int(mut out[..], n, sr[r].pos);
+        n = ls_put(mut out[..], n, ",");
+        n = ls_put_int(mut out[..], n, sr[r].end_pos);
+        n = ls_put(mut out[..], n, ",");
+        n = ls_put_int(mut out[..], n, sr[r].decl_id);
+        n = ls_put(mut out[..], n, ",");
+        n = ls_put_int(mut out[..], n, sr[r].kind);
+        n = ls_put(mut out[..], n, ",");
+        n = ls_put_rec_type(mut out[..], n, limit, source[..], tn[..], sr[r].ty);
+        if n < 0 { return 0 - 1; }
+        n = ls_put(mut out[..], n, "]");
+        r = r + 1;
+    }
+    return ls_put(mut out[..], n, "]}}");
+}
+
+fn ls_send_sem_records_grown(b: []u8, id: i64, cap: i64, source: []u8, tn: []TName, sd: []SemDecl, ndecls: i64,
+                             sr: []SemRef, nrefs: i64) -> i64 {
+    let mut big: own []u8 = alloc [0; cap] else e { return 2; }
+    let m: i64 = ls_emit_sem_records(mut big[..], cap - 256, source[..], tn[..], sd[..], ndecls, sr[..], nrefs);
+    if m < 0 {
+        drop big;
+        return 1;
+    }
+    ls_send_with_id(big[..], m, b[..], id);
+    drop big;
+    return 0;
+}
+
+// Emits the complete documentSymbol result into `out`; returns its length, or -1 if any eligible
+// top-level entry (with all its children) does not fit under `limit`.
+fn ls_emit_doc_syms(out: []mut u8, limit: i64, source: []u8, nd: []Node, tn: []TName,
+                    sd: []SemDecl, ndecls: i64, utf8_pos: bool) -> i64 {
+    let mut n: i64 = ls_put(mut out[..], 0, ",\"result\":[");
+    let mut lcur: [2]i64 = [0, 0];
+    let mut d: i64 = 0;
+    let mut emitted: i64 = 0;
+    while d < ndecls {
+        if sd[d].parent_decl < 0 && (sd[d].flags / 2) % 2 == 0 {
+            if n + 256 > limit { return 0 - 1; }
+            if emitted > 0 { n = ls_put(mut out[..], n, ","); }
+            let next_n: i64 = ls_emit_doc_sym_obj(mut out[..], n, limit, source[..], nd[..], tn[..], sd[..], ndecls, d, true, utf8_pos, mut lcur[..]);
+            if next_n < 0 { return 0 - 1; }
+            n = next_n;
+            emitted = emitted + 1;
+        }
+        d = d + 1;
+    }
+    return ls_put(mut out[..], n, "]}");
+}
+
+// Retries documentSymbol emission in an owned buffer of `cap` bytes.
+// Returns 0 when sent, 1 when the buffer was too small, 2 when it could not be allocated.
+fn ls_send_doc_syms_grown(b: []u8, id: i64, cap: i64, source: []u8, nd: []Node, tn: []TName,
+                          sd: []SemDecl, ndecls: i64, utf8_pos: bool) -> i64 {
+    let mut big: own []u8 = alloc [0; cap] else e { return 2; }
+    let m: i64 = ls_emit_doc_syms(mut big[..], cap - 256, source[..], nd[..], tn[..], sd[..], ndecls, utf8_pos);
+    if m < 0 {
+        drop big;
+        return 1;
+    }
+    ls_send_with_id(big[..], m, b[..], id);
+    drop big;
+    return 0;
+}
+
+// Run N3 semantic analysis on `source` and answer a navigation query:
+//   qkind: 1 documentSymbol, 2 definition, 3 hover.
+// Resource exhaustion during a semantic query is reported, never answered with an empty result
+// that a client cannot tell from a document without symbols (A5.10 R3-01). Lexical-failure and
+// module documents keep the contract's `[]` / `null`.
+// ---- A6.2 / A6.3: Persistent versioned semantic snapshots, O(log R) indices, O(D) symbols, LRU pool.
+
+fn empty_snap_meta() -> SnapMeta {
+    return SnapMeta {
+        valid: false, doc_id: 0 - 1, doc_version: 0, doc_gen: 0, src_len: 0, src_hash: 0,
+        general: false, contract_ver: 0, file_id: 0, lru_tick: 0,
+        decl_off: 0, ndecls: 0, didx_len: 0, ref_off: 0, nrefs: 0,
+        tn_off: 0, ntnames: 0, sig_off: 0, sig_len: 0, line_off: 0, nlines: 0,
+        is_proj: false, proj_key_hash: 0, files_hash: 0, is_mod_mode: false,
+        nfiles: 0, root_file_id: 0, file_off: 0, seg_off: 0, nsegs: 0,
+        pstr_off: 0, pstr_len: 0, osrc_off: 0, osrc_len: 0, man_off: 0, man_len: 0
+    };
+}
+
+fn empty_snap_dmeta() -> SnapDeclMeta {
+    return SnapDeclMeta {
+        sig_off: 0, sig_len: 0, vval: 0 - 1, first_child: 0 - 1, next_sibling: 0 - 1,
+        file_id: 0, name_end_pos: 0, ty_off: 0, ty_len: 0, sz_bytes: 0 - 1
+    };
+}
+
+// Fast 62-bit division-free, 4-byte unrolled strict content hash (checked-arithmetic safe).
+// Hashes every byte strictly using unsigned bitwise ops without integer division (A6.10a).
+fn ls_hash_source(source: []u8) -> i64 {
+    let n: i64 = len(source);
+    let mask: u64 = 2147483647 as u64;
+    let mut h1: u64 = (17 + n) as u64;
+    let mut h2: u64 = (31 + n * 7) as u64;
+    let mut i: i64 = 0;
+    let n4: i64 = n - 3;
+    while i < n4 {
+        let w: u64 = (source[i] as u64) | ((source[i + 1] as u64) << 8)
+                   | ((source[i + 2] as u64) << 16) | ((source[i + 3] as u64) << 24);
+        let w1: u64 = (w & mask) ^ (w >> 24) ^ ((w >> 31) * (17 as u64));
+        let w2: u64 = (w & mask) ^ (w >> 17) ^ ((w >> 31) * (31 as u64));
+        h1 = ((h1 * (131 as u64)) + w1 + (h1 >> 16)) & mask;
+        h2 = ((h2 * (257 as u64)) + w2 + (h2 >> 15) + (1 as u64)) & mask;
+        i = i + 4;
+    }
+    while i < n {
+        let b: u64 = source[i] as u64;
+        h1 = ((h1 * (131 as u64)) + b) & mask;
+        h2 = ((h2 * (257 as u64)) + b + (1 as u64)) & mask;
+        i = i + 1;
+    }
+    return ((h1 << 31) | h2) as i64;
+}
+
+// R2.4: Qualification-only forced-collision wrapper. When `force_same` is true (only enabled
+// under initializationOptions.qualification == true && qualForceSameHash == true), every input
+// receives fingerprint 1 so tests prove exact byte comparison rejects unequal source bytes.
+fn ls_hash_source_q(source: []u8, force_same: bool) -> i64 {
+    if force_same { return 1; }
+    return ls_hash_source(source[..]);
+}
+
+// Count lines in source (at least 1).
+fn ls_count_lines(source: []u8) -> i64 {
+    let mut n: i64 = 1;
+    let mut i: i64 = 0;
+    while i < len(source) {
+        if source[i] == 10 { n = n + 1; }
+        i = i + 1;
+    }
+    return n;
+}
+
+fn ls_build_line_index(source: []u8, lines: []mut i64, l0: i64) -> i64 {
+    lines[l0] = 0;
+    let mut n: i64 = 1;
+    let mut i: i64 = 0;
+    while i < len(source) {
+        if source[i] == 10 {
+            lines[l0 + n] = i + 1;
+            n = n + 1;
+        }
+        i = i + 1;
+    }
+    return n;
+}
+
+// O(log L) binary search: 0-based line containing byte `offset`.
+fn ls_byte_line_idx(lines: []i64, l0: i64, nlines: i64, offset: i64) -> i64 {
+    if nlines <= 1 || offset <= 0 { return 0; }
+    let mut lo: i64 = 0;
+    let mut hi: i64 = nlines - 1;
+    while lo < hi {
+        let mid: i64 = lo + (hi - lo + 1) / 2;
+        if lines[l0 + mid] <= offset {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    return lo;
+}
+
+// O(col) column computation using the line-start table (M2: excludes \r before \n on CRLF lines).
+fn ls_byte_col_idx(source: []u8, lines: []i64, l0: i64, line: i64, offset: i64, utf8_pos: bool) -> i64 {
+    let mut lim: i64 = offset;
+    if lim < 0 { lim = 0; }
+    if lim > len(source) { lim = len(source); }
+    let start: i64 = lines[l0 + line];
+    if lim > start && source[lim - 1] == 13 && lim < len(source) && source[lim] == 10 {
+        lim = lim - 1;
+    }
+    if lim <= start { return 0; }
+    if utf8_pos { return lim - start; }
+    let mut p: i64 = start;
+    let mut col: i64 = 0;
+    while p < lim {
+        let c: u8 = source[p];
+        if c < 128 {
+            p = p + 1;
+            col = col + 1;
+        } else if c >= 192 && c < 224 {
+            p = p + 2;
+            col = col + 1;
+        } else if c >= 224 && c < 240 {
+            p = p + 3;
+            col = col + 1;
+        } else if c >= 240 {
+            p = p + 4;
+            col = col + 2;
+        } else {
+            p = p + 1;
+            col = col + 1;
+        }
+    }
+    return col;
+}
+
+// O(1) line + O(col) column lookup for (target_line, target_col) -> byte offset.
+fn ls_query_byte_idx(buf: []u8, lines: []i64, l0: i64, nlines: i64, target_line: i64, target_col: i64, utf8_pos: bool) -> i64 {
+    if target_line < 0 || target_col < 0 || target_line >= nlines { return 0 - 1; }
+    let mut i: i64 = lines[l0 + target_line];
+    if utf8_pos {
+        let mut col: i64 = 0;
+        while i < len(buf) && buf[i] != 10 && col < target_col {
+            if buf[i] == 13 && i + 1 < len(buf) && buf[i + 1] == 10 { break; }
+            i = i + 1;
+            col = col + 1;
+        }
+        if col != target_col { return 0 - 1; }
+        return i;
+    }
+    let mut col: i64 = 0;
+    while i < len(buf) && buf[i] != 10 && col < target_col {
+        if buf[i] == 13 && i + 1 < len(buf) && buf[i + 1] == 10 { break; }
+        let c: u8 = buf[i];
+        let mut cbytes: i64 = 1;
+        let mut units: i64 = 1;
+        if c < 128 {
+            cbytes = 1;
+        } else if c >= 192 && c < 224 {
+            cbytes = 2;
+        } else if c >= 224 && c < 240 {
+            cbytes = 3;
+        } else if c >= 240 {
+            cbytes = 4;
+            units = 2;
+        }
+        if i + cbytes > len(buf) { return 0 - 1; }
+        if col + units > target_col { return i; }
+        i = i + cbytes;
+        col = col + units;
+    }
+    if col != target_col { return 0 - 1; }
+    return i;
+}
+
+fn ls_put_range_idx(out: []mut u8, start: i64, limit: i64, source: []u8, lines: []i64, l0: i64, nlines: i64,
+                    b0: i64, b1: i64, utf8_pos: bool) -> i64 {
+    if start + 128 > limit { return 0 - 1; }
+    let sline: i64 = ls_byte_line_idx(lines[..], l0, nlines, b0);
+    let scol: i64 = ls_byte_col_idx(source[..], lines[..], l0, sline, b0, utf8_pos);
+    let eline: i64 = ls_byte_line_idx(lines[..], l0, nlines, b1);
+    let ecol: i64 = ls_byte_col_idx(source[..], lines[..], l0, eline, b1, utf8_pos);
+    let mut n: i64 = ls_put(mut out[..], start, "{\"start\":{\"line\":");
+    n = ls_put_int(mut out[..], n, sline);
+    n = ls_put(mut out[..], n, ",\"character\":");
+    n = ls_put_int(mut out[..], n, scol);
+    n = ls_put(mut out[..], n, "},\"end\":{\"line\":");
+    n = ls_put_int(mut out[..], n, eline);
+    n = ls_put(mut out[..], n, ",\"character\":");
+    n = ls_put_int(mut out[..], n, ecol);
+    return ls_put(mut out[..], n, "}}");
+}
+
+// Comparator for SemRef sorting: (pos ASC, span_len ASC, record_index ASC).
+fn ls_ref_less(sr: []SemRef, r0: i64, a: i64, b: i64) -> bool {
+    let pa: i64 = sr[r0 + a].pos;
+    let pb: i64 = sr[r0 + b].pos;
+    if pa != pb { return pa < pb; }
+    let sa: i64 = sr[r0 + a].end_pos - pa;
+    let sb: i64 = sr[r0 + b].end_pos - pb;
+    if sa != sb { return sa < sb; }
+    return a < b;
+}
+
+// Iterative O(R log R) heapsort for ridx[r0..r0+n] + prefix-max-end array rmax[r0..r0+n].
+fn ls_build_ref_index(sr: []SemRef, ridx: []mut i64, rmax: []mut i64, r0: i64, n: i64) -> i64 {
+    let mut i: i64 = 0;
+    while i < n {
+        ridx[r0 + i] = i;
+        i = i + 1;
+    }
+    if n > 1 {
+        let mut start: i64 = n / 2 - 1;
+        while start >= 0 {
+            let mut root: i64 = start;
+            loop {
+                let left: i64 = 2 * root + 1;
+                if left >= n { break; }
+                let mut best: i64 = root;
+                if ls_ref_less(sr[..], r0, ridx[r0 + best], ridx[r0 + left]) { best = left; }
+                if left + 1 < n && ls_ref_less(sr[..], r0, ridx[r0 + best], ridx[r0 + left + 1]) { best = left + 1; }
+                if best == root { break; }
+                let tmp: i64 = ridx[r0 + root];
+                ridx[r0 + root] = ridx[r0 + best];
+                ridx[r0 + best] = tmp;
+                root = best;
+            }
+            start = start - 1;
+        }
+        let mut end: i64 = n - 1;
+        while end > 0 {
+            let tmp: i64 = ridx[r0];
+            ridx[r0] = ridx[r0 + end];
+            ridx[r0 + end] = tmp;
+            let mut root: i64 = 0;
+            loop {
+                let left: i64 = 2 * root + 1;
+                if left >= end { break; }
+                let mut best: i64 = root;
+                if ls_ref_less(sr[..], r0, ridx[r0 + best], ridx[r0 + left]) { best = left; }
+                if left + 1 < end && ls_ref_less(sr[..], r0, ridx[r0 + best], ridx[r0 + left + 1]) { best = left + 1; }
+                if best == root { break; }
+                let t2: i64 = ridx[r0 + root];
+                ridx[r0 + root] = ridx[r0 + best];
+                ridx[r0 + best] = t2;
+                root = best;
+            }
+            end = end - 1;
+        }
+    }
+    let mut mx: i64 = 0 - 1;
+    i = 0;
+    while i < n {
+        let ep: i64 = sr[r0 + ridx[r0 + i]].end_pos;
+        if ep > mx { mx = ep; }
+        rmax[r0 + i] = mx;
+        i = i + 1;
+    }
+    return 0;
+}
+
+// Comparator for non-builtin SemDecl sorting: (name_pos ASC, decl_index ASC).
+fn ls_decl_less(sd: []SemDecl, d0: i64, a: i64, b: i64) -> bool {
+    let pa: i64 = sd[d0 + a].name_pos;
+    let pb: i64 = sd[d0 + b].name_pos;
+    if pa != pb { return pa < pb; }
+    return a < b;
+}
+
+// Build sorted index of non-builtin, non-rejected declarations; returns count.
+fn ls_build_decl_index(sd: []SemDecl, didx: []mut i64, d0: i64, ndecls: i64) -> i64 {
+    let mut n: i64 = 0;
+    let mut d: i64 = 0;
+    while d < ndecls {
+        if (sd[d0 + d].flags / 2) % 2 == 0 && sd[d0 + d].name_pos >= 0 && !ls_decl_rejected(sd[d0..d0 + ndecls], d) {
+            didx[d0 + n] = d;
+            n = n + 1;
+        }
+        d = d + 1;
+    }
+    if n > 1 {
+        let mut start: i64 = n / 2 - 1;
+        while start >= 0 {
+            let mut root: i64 = start;
+            loop {
+                let left: i64 = 2 * root + 1;
+                if left >= n { break; }
+                let mut best: i64 = root;
+                if ls_decl_less(sd[..], d0, didx[d0 + best], didx[d0 + left]) { best = left; }
+                if left + 1 < n && ls_decl_less(sd[..], d0, didx[d0 + best], didx[d0 + left + 1]) { best = left + 1; }
+                if best == root { break; }
+                let tmp: i64 = didx[d0 + root];
+                didx[d0 + root] = didx[d0 + best];
+                didx[d0 + best] = tmp;
+                root = best;
+            }
+            start = start - 1;
+        }
+        let mut end: i64 = n - 1;
+        while end > 0 {
+            let tmp: i64 = didx[d0];
+            didx[d0] = didx[d0 + end];
+            didx[d0 + end] = tmp;
+            let mut root: i64 = 0;
+            loop {
+                let left: i64 = 2 * root + 1;
+                if left >= end { break; }
+                let mut best: i64 = root;
+                if ls_decl_less(sd[..], d0, didx[d0 + best], didx[d0 + left]) { best = left; }
+                if left + 1 < end && ls_decl_less(sd[..], d0, didx[d0 + best], didx[d0 + left + 1]) { best = left + 1; }
+                if best == root { break; }
+                let t2: i64 = didx[d0 + root];
+                didx[d0 + root] = didx[d0 + best];
+                didx[d0 + best] = t2;
+                root = best;
+            }
+            end = end - 1;
+        }
+    }
+    return n;
+}
+
+// O(log R) indexed reference lookup preserving exact narrowest-span + first-recorded tie-breaking.
+fn ls_lookup_ref_idx(sr: []SemRef, ridx: []i64, rmax: []i64, r0: i64, nrefs: i64, qbyte: i64) -> i64 {
+    if nrefs <= 0 { return 0 - 1; }
+    // Binary search rightmost index `hi` with sr[r0 + ridx[r0 + hi]].pos <= qbyte.
+    let mut lo: i64 = 0;
+    let mut hi: i64 = nrefs - 1;
+    if sr[r0 + ridx[r0]].pos > qbyte { return 0 - 1; }
+    while lo < hi {
+        let mid: i64 = lo + (hi - lo + 1) / 2;
+        if sr[r0 + ridx[r0 + mid]].pos <= qbyte {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    let mut best_ref: i64 = 0 - 1;
+    let mut best_span: i64 = 9223372036854775807;
+    let mut k: i64 = lo;
+    while k >= 0 && rmax[r0 + k] > qbyte {
+        let rk: i64 = ridx[r0 + k];
+        if qbyte >= sr[r0 + rk].pos && qbyte < sr[r0 + rk].end_pos {
+            let sp: i64 = sr[r0 + rk].end_pos - sr[r0 + rk].pos;
+            if best_ref < 0 || sp < best_span || (sp == best_span && rk < best_ref) {
+                best_ref = rk;
+                best_span = sp;
+            }
+        }
+        k = k - 1;
+    }
+    return best_ref;
+}
+
+// O(log D) indexed declaration lookup preserving exact first-recorded semantics.
+fn ls_lookup_decl_idx(source: []u8, sd: []SemDecl, didx: []i64, d0: i64, didx_len: i64, qbyte: i64) -> i64 {
+    if didx_len <= 0 { return 0 - 1; }
+    if sd[d0 + didx[d0]].name_pos > qbyte { return 0 - 1; }
+    let mut lo: i64 = 0;
+    let mut hi: i64 = didx_len - 1;
+    while lo < hi {
+        let mid: i64 = lo + (hi - lo + 1) / 2;
+        if sd[d0 + didx[d0 + mid]].name_pos <= qbyte {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    let mut best: i64 = 0 - 1;
+    let mut k: i64 = lo;
+    while k >= 0 {
+        let dk: i64 = didx[d0 + k];
+        let dend: i64 = name_end(source[..], sd[d0 + dk].name_pos);
+        if qbyte >= sd[d0 + dk].name_pos && qbyte < dend {
+            if best < 0 || dk < best { best = dk; }
+        } else if sd[d0 + dk].name_pos < qbyte {
+            break;
+        }
+        k = k - 1;
+    }
+    return best;
+}
+
+// O(1) type size lookup from snapshot's extracted tn_info (2 i64s per TName: item_kind, size).
+fn ls_type_size_snap(tn_info: []i64, tn0: i64, ntnames: i64, t: i64) -> i64 {
+    if t < 0 { return 0 - 1; }
+    let k: i64 = ty_kind(t);
+    if k == 0 {
+        let sc: i64 = ty_scalar(t);
+        if sc == 1 || sc == 5 { return 1; }
+        if sc == 2 { return 2; }
+        if sc == 3 { return 4; }
+        return 8;
+    }
+    if k == 1 || k == 5 || k == 6 {
+        let tid: i64 = ty_name(t);
+        if tid < 0 || tid >= ntnames { return 0 - 1; }
+        let ik: i64 = tn_info[(tn0 + tid) * 2];
+        let sz: i64 = tn_info[(tn0 + tid) * 2 + 1];
+        if k == 1 && ik == 2 { return 1; }
+        if k == 6 && ik == 4 { return 2; }
+        if k == 5 && ik == 3 && sz >= 0 { return sz; }
+    }
+    return 0 - 1;
+}
+
+// Invalidate all snapshots matching `doc_id`.
+fn ls_snap_invalidate_doc(snaps: []mut SnapMeta, doc_id: i64, st: []mut LsState) -> i64 {
+    if doc_id <= 0 { return 0; }
+    let mut i: i64 = 0;
+    while i < len(snaps) {
+        if snaps[i].valid && snaps[i].doc_id == doc_id {
+            snaps[i].valid = false;
+            st[0].snap_invalidations = st[0].snap_invalidations + 1;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+// Find a valid snapshot matching full generation/content/profile identity; returns slot or -1.
+// R2.4 (OD-LSP-02): fingerprint is fast-reject only; reuse requires exact length + byte equality
+// against retained source bytes in pp_osrc.
+fn ls_snap_find(snaps: []SnapMeta, doc_id: i64, version: i64, gen: i64, src_len: i64, src_hash: i64, general: bool,
+                source: []u8, pp_osrc: []u8) -> i64 {
+    let mut i: i64 = 0;
+    while i < len(snaps) {
+        if snaps[i].valid && !snaps[i].is_proj && snaps[i].doc_id == doc_id && snaps[i].doc_version == version &&
+           snaps[i].doc_gen == gen && snaps[i].src_len == src_len && snaps[i].osrc_len == src_len &&
+           snaps[i].src_hash == src_hash && snaps[i].general == general &&
+           snaps[i].contract_ver == ls_sem_contract_ver() {
+            let o0: i64 = snaps[i].osrc_off;
+            if src_len == 0 || (o0 >= 0 && o0 + src_len <= len(pp_osrc) && bytes_equal(pp_osrc[o0..o0 + src_len], source[..])) {
+                return i;
+            }
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+// Compact all valid snapshots to the front of the pool arrays in physical decl_off order.
+fn ls_snap_compact(snaps: []mut SnapMeta, pused: []mut SnapPoolUsed,
+                   p_sd: []mut SemDecl, p_dm: []mut SnapDeclMeta, p_didx: []mut i64,
+                   p_sr: []mut SemRef, p_ridx: []mut i64, p_rmax: []mut i64,
+                   p_tn: []mut TName, p_tni: []mut i64, p_sigs: []mut u8, p_lines: []mut i64,
+                   pp_files: []mut ProjFile, pp_segs: []mut SrcMapSeg, pp_pstr: []mut u8, pp_osrc: []mut u8) -> i64 {
+    let mut done: [16]bool = [false; 16];
+    let mut u_d: i64 = 0;
+    let mut u_r: i64 = 0;
+    let mut u_t: i64 = 0;
+    let mut u_s: i64 = 0;
+    let mut u_l: i64 = 0;
+    let mut u_f: i64 = 0;
+    let mut u_g: i64 = 0;
+    let mut u_ps: i64 = 0;
+    let mut u_os: i64 = 0;
+    loop {
+        let mut pick: i64 = 0 - 1;
+        let mut i: i64 = 0;
+        while i < len(snaps) {
+            if snaps[i].valid && !done[i] {
+                if pick < 0 || snaps[i].decl_off < snaps[pick].decl_off ||
+                   (snaps[i].decl_off == snaps[pick].decl_off && snaps[i].line_off < snaps[pick].line_off) {
+                    pick = i;
+                }
+            }
+            i = i + 1;
+        }
+        if pick < 0 { break; }
+        done[pick] = true;
+        let d0: i64 = snaps[pick].decl_off;
+        let nd: i64 = snaps[pick].ndecls;
+        if d0 != u_d {
+            let mut k: i64 = 0;
+            while k < nd {
+                p_sd[u_d + k] = p_sd[d0 + k];
+                p_dm[u_d + k] = p_dm[d0 + k];
+                p_didx[u_d + k] = p_didx[d0 + k];
+                k = k + 1;
+            }
+            snaps[pick].decl_off = u_d;
+        }
+        u_d = u_d + nd;
+        let r0: i64 = snaps[pick].ref_off;
+        let nr: i64 = snaps[pick].nrefs;
+        if r0 != u_r {
+            let mut k: i64 = 0;
+            while k < nr {
+                p_sr[u_r + k] = p_sr[r0 + k];
+                p_ridx[u_r + k] = p_ridx[r0 + k];
+                p_rmax[u_r + k] = p_rmax[r0 + k];
+                k = k + 1;
+            }
+            snaps[pick].ref_off = u_r;
+        }
+        u_r = u_r + nr;
+        let t0: i64 = snaps[pick].tn_off;
+        let nt: i64 = snaps[pick].ntnames;
+        if t0 != u_t {
+            let mut k: i64 = 0;
+            while k < nt {
+                p_tn[u_t + k] = p_tn[t0 + k];
+                p_tni[(u_t + k) * 2] = p_tni[(t0 + k) * 2];
+                p_tni[(u_t + k) * 2 + 1] = p_tni[(t0 + k) * 2 + 1];
+                k = k + 1;
+            }
+            snaps[pick].tn_off = u_t;
+        }
+        u_t = u_t + nt;
+        let s0: i64 = snaps[pick].sig_off;
+        let ns: i64 = snaps[pick].sig_len;
+        if s0 != u_s {
+            let mut k: i64 = 0;
+            while k < ns {
+                p_sigs[u_s + k] = p_sigs[s0 + k];
+                k = k + 1;
+            }
+            snaps[pick].sig_off = u_s;
+        }
+        u_s = u_s + ns;
+        let l0: i64 = snaps[pick].line_off;
+        let nl: i64 = snaps[pick].nlines;
+        let l_delta: i64 = u_l - l0;
+        if l0 != u_l {
+            let mut k: i64 = 0;
+            while k < nl {
+                p_lines[u_l + k] = p_lines[l0 + k];
+                k = k + 1;
+            }
+            snaps[pick].line_off = u_l;
+        }
+        u_l = u_l + nl;
+        let f0: i64 = snaps[pick].file_off;
+        let nf: i64 = snaps[pick].nfiles;
+        let ps0: i64 = snaps[pick].pstr_off;
+        let nps: i64 = snaps[pick].pstr_len;
+        let ps_delta: i64 = u_ps - ps0;
+        if ps0 != u_ps {
+            let mut k: i64 = 0;
+            while k < nps { pp_pstr[u_ps + k] = pp_pstr[ps0 + k]; k = k + 1; }
+            snaps[pick].pstr_off = u_ps;
+        }
+        u_ps = u_ps + nps;
+        let os0: i64 = snaps[pick].osrc_off;
+        let nos: i64 = snaps[pick].osrc_len;
+        let os_delta: i64 = u_os - os0;
+        if os0 != u_os {
+            let mut k: i64 = 0;
+            while k < nos { pp_osrc[u_os + k] = pp_osrc[os0 + k]; k = k + 1; }
+            snaps[pick].osrc_off = u_os;
+            if snaps[pick].man_len > 0 {
+                snaps[pick].man_off = snaps[pick].man_off + os_delta;
+            }
+        }
+        u_os = u_os + nos;
+        if nf > 0 {
+            let mut k: i64 = 0;
+            while k < nf {
+                let mut pf: ProjFile = pp_files[f0 + k];
+                pf.path_off = pf.path_off + ps_delta;
+                pf.uri_off = pf.uri_off + ps_delta;
+                pf.disp_off = pf.disp_off + ps_delta;
+                pf.osrc_off = pf.osrc_off + os_delta;
+                pf.line_off = pf.line_off + l_delta;
+                pp_files[u_f + k] = pf;
+                k = k + 1;
+            }
+            snaps[pick].file_off = u_f;
+        } else if f0 != u_f {
+            snaps[pick].file_off = u_f;
+        }
+        u_f = u_f + nf;
+        let g0: i64 = snaps[pick].seg_off;
+        let ng: i64 = snaps[pick].nsegs;
+        if g0 != u_g {
+            let mut k: i64 = 0;
+            while k < ng { pp_segs[u_g + k] = pp_segs[g0 + k]; k = k + 1; }
+            snaps[pick].seg_off = u_g;
+        }
+        u_g = u_g + ng;
+    }
+    pused[0] = SnapPoolUsed { decls: u_d, refs: u_r, tns: u_t, sigs: u_s, lines: u_l, files: u_f, segs: u_g, pstr: u_ps, osrc: u_os };
+    return 0;
+}
+
+// Atomically extract, index, and publish a semantic snapshot into the LRU pool.
+// Returns the published snap slot (0..15), or -1 if the document exceeds total pool capacity.
+fn ls_snap_publish(snaps: []mut SnapMeta, pused: []mut SnapPoolUsed, st: []mut LsState,
+                   p_sd: []mut SemDecl, p_dm: []mut SnapDeclMeta, p_didx: []mut i64,
+                   p_sr: []mut SemRef, p_ridx: []mut i64, p_rmax: []mut i64,
+                   p_tn: []mut TName, p_tni: []mut i64, p_sigs: []mut u8, p_lines: []mut i64,
+                   pp_files: []mut ProjFile, pp_segs: []mut SrcMapSeg, pp_pstr: []mut u8, pp_osrc: []mut u8,
+                   doc_id: i64, version: i64, gen: i64, src_hash: i64, general: bool,
+                   source: []u8, nd: []Node, tn: []TName, ntnames: i64, sy: []Sym, wk: []i64, cs: []CheckState,
+                   sd: []SemDecl, ndecls: i64, sr: []SemRef, nrefs: i64) -> i64 {
+    ls_snap_invalidate_doc(mut snaps[..], doc_id, mut st[..]);
+    let nlines: i64 = ls_count_lines(source[..]);
+    let slen_src: i64 = len(source);
+    if ndecls > len(p_sd) || nrefs > len(p_sr) || ntnames > len(p_tn) || nlines > len(p_lines) || slen_src > len(pp_osrc) {
+        return 0 - 1;
+    }
+    // Compute exact signature bytes required before eviction decisions (F-02: prevents LRU starvation).
+    let mut exact_sigs: i64 = 0;
+    let mut sig_tmp: [512]u8 = [0; 512];
+    let mut ci: i64 = 0;
+    while ci < ndecls {
+        let slen: i64 = ls_format_decl_sig(mut sig_tmp[..], 500, source[..], nd[..], tn[..], sd[..], ci);
+        exact_sigs = exact_sigs + slen;
+        ci = ci + 1;
+    }
+    if exact_sigs > len(p_sigs) {
+        return 0 - 1;
+    }
+    // Ensure space by compacting and evicting LRU snapshots as needed.
+    let mut compacted: bool = false;
+    loop {
+        let mut free_slot: i64 = 0 - 1;
+        let mut i: i64 = 0;
+        while i < len(snaps) {
+            if !snaps[i].valid { free_slot = i; break; }
+            i = i + 1;
+        }
+        let fits: bool = free_slot >= 0 &&
+            pused[0].decls + ndecls <= len(p_sd) &&
+            pused[0].refs + nrefs <= len(p_sr) &&
+            pused[0].tns + ntnames <= len(p_tn) &&
+            pused[0].sigs + exact_sigs <= len(p_sigs) &&
+            pused[0].lines + nlines <= len(p_lines) &&
+            pused[0].osrc + slen_src <= len(pp_osrc);
+        if fits { break; }
+        if !compacted {
+            ls_snap_compact(mut snaps[..], mut pused[..], mut p_sd[..], mut p_dm[..], mut p_didx[..],
+                            mut p_sr[..], mut p_ridx[..], mut p_rmax[..], mut p_tn[..], mut p_tni[..], mut p_sigs[..], mut p_lines[..],
+                            mut pp_files[..], mut pp_segs[..], mut pp_pstr[..], mut pp_osrc[..]);
+            compacted = true;
+            continue;
+        }
+        // Evict least-recently-used valid snapshot.
+        let mut victim: i64 = 0 - 1;
+        let mut j: i64 = 0;
+        while j < len(snaps) {
+            if snaps[j].valid && (victim < 0 || snaps[j].lru_tick < snaps[victim].lru_tick) {
+                victim = j;
+            }
+            j = j + 1;
+        }
+        if victim < 0 { return 0 - 1; }
+        snaps[victim].valid = false;
+        st[0].snap_evictions = st[0].snap_evictions + 1;
+        ls_snap_compact(mut snaps[..], mut pused[..], mut p_sd[..], mut p_dm[..], mut p_didx[..],
+                        mut p_sr[..], mut p_ridx[..], mut p_rmax[..], mut p_tn[..], mut p_tni[..], mut p_sigs[..], mut p_lines[..],
+                        mut pp_files[..], mut pp_segs[..], mut pp_pstr[..], mut pp_osrc[..]);
+    }
+    let mut slot: i64 = 0 - 1;
+    let mut fi: i64 = 0;
+    while fi < len(snaps) {
+        if !snaps[fi].valid { slot = fi; break; }
+        fi = fi + 1;
+    }
+    if slot < 0 { return 0 - 1; }
+    // Keep snaps[slot].valid = false throughout construction (atomic publication).
+    snaps[slot] = empty_snap_meta();
+    let d0: i64 = pused[0].decls;
+    let r0: i64 = pused[0].refs;
+    let t0: i64 = pused[0].tns;
+    let s0: i64 = pused[0].sigs;
+    let l0: i64 = pused[0].lines;
+    let os0: i64 = pused[0].osrc;
+
+    // 1. Copy TName table and extract O(1) type-size info.
+    let mut ti: i64 = 0;
+    while ti < ntnames {
+        p_tn[t0 + ti] = tn[ti];
+        let mut s: i64 = 0 - 1;
+        if ti == 1 || (tn[ti].start >= 0 && tn[ti].end >= tn[ti].start && tn[ti].end <= len(source)) {
+            s = tsym(source[..], tn[..], sy[..], wk[..], cs[..], ti);
+        }
+        if s >= 0 {
+            p_tni[(t0 + ti) * 2] = sy[s].item_kind;
+            p_tni[(t0 + ti) * 2 + 1] = sy[s].size;
+        } else {
+            p_tni[(t0 + ti) * 2] = 0;
+            p_tni[(t0 + ti) * 2 + 1] = 0 - 1;
+        }
+        ti = ti + 1;
+    }
+
+    // 2. Copy SemDecl, preformat signatures into p_sigs, extract variant values, init O(D) child links.
+    let mut sig_cur: i64 = 0;
+    let mut di: i64 = 0;
+    while di < ndecls {
+        p_sd[d0 + di] = sd[di];
+        let slen: i64 = ls_format_decl_sig(mut sig_tmp[..], 500, source[..], nd[..], tn[..], sd[..], di);
+        if s0 + sig_cur + slen > len(p_sigs) {
+            // Signature arena full: abort cleanly without publishing partial snapshot.
+            return 0 - 1;
+        }
+        let mut bk: i64 = 0;
+        while bk < slen {
+            p_sigs[s0 + sig_cur + bk] = sig_tmp[bk];
+            bk = bk + 1;
+        }
+        let mut vval: i64 = 0 - 1;
+        let is_bi: bool = (sd[di].flags / 2) % 2 == 1;
+        if sd[di].kind == 5 && !is_bi && sd[di].node >= 0 {
+            vval = nd[sd[di].node].b;
+        } else if sd[di].kind == 6 {
+            vval = ls_enum_variant_ordinal(nd[..], sd[..], di);
+        }
+        p_dm[d0 + di] = SnapDeclMeta {
+            sig_off: sig_cur, sig_len: slen, vval: vval, first_child: 0 - 1, next_sibling: 0 - 1,
+            file_id: 0, name_end_pos: 0, ty_off: 0, ty_len: 0, sz_bytes: 0 - 1
+        };
+        sig_cur = sig_cur + slen;
+        di = di + 1;
+    }
+
+    // 3. Build O(D) parent->children linked lists preserving exact source order.
+    let mut last_ch: own []i64 = alloc [0 - 1; ndecls + 1] else e_lc {
+        return 0 - 1;
+    }
+    di = 0;
+    while di < ndecls {
+        let par: i64 = p_sd[d0 + di].parent_decl;
+        if par >= 0 && par < ndecls && (p_sd[d0 + di].flags / 2) % 2 == 0 {
+            if last_ch[par] < 0 {
+                p_dm[d0 + par].first_child = di;
+            } else {
+                p_dm[d0 + last_ch[par]].next_sibling = di;
+            }
+            last_ch[par] = di;
+        }
+        di = di + 1;
+    }
+    drop last_ch;
+
+    // 4. Copy SemRef and build O(log R) sorted ref index + prefix-max-end, O(log D) decl index, O(log L) line index.
+    let mut ri: i64 = 0;
+    while ri < nrefs {
+        p_sr[r0 + ri] = sr[ri];
+        ri = ri + 1;
+    }
+    ls_build_ref_index(p_sr[..], mut p_ridx[..], mut p_rmax[..], r0, nrefs);
+    let didx_len: i64 = ls_build_decl_index(p_sd[..], mut p_didx[..], d0, ndecls);
+    ls_build_line_index(source[..], mut p_lines[..], l0);
+
+    // 4b. Retain exact source bytes in pp_osrc for exact-content freshness verification (R2.4).
+    let mut osk: i64 = 0;
+    while osk < slen_src {
+        pp_osrc[os0 + osk] = source[osk];
+        osk = osk + 1;
+    }
+
+    // 5. Commit pool usage and atomically publish snapshot!
+    pused[0].decls = d0 + ndecls;
+    pused[0].refs = r0 + nrefs;
+    pused[0].tns = t0 + ntnames;
+    pused[0].sigs = s0 + sig_cur;
+    pused[0].lines = l0 + nlines;
+    pused[0].osrc = os0 + slen_src;
+    st[0].lru_clock = st[0].lru_clock + 1;
+    snaps[slot] = SnapMeta {
+        valid: true,
+        doc_id: doc_id,
+        doc_version: version,
+        doc_gen: gen,
+        src_len: len(source),
+        src_hash: src_hash,
+        general: general,
+        contract_ver: ls_sem_contract_ver(),
+        file_id: 0,
+        lru_tick: st[0].lru_clock,
+        decl_off: d0,
+        ndecls: ndecls,
+        didx_len: didx_len,
+        ref_off: r0,
+        nrefs: nrefs,
+        tn_off: t0,
+        ntnames: ntnames,
+        sig_off: s0,
+        sig_len: sig_cur,
+        line_off: l0,
+        nlines: nlines,
+        is_proj: false,
+        proj_key_hash: 0,
+        files_hash: 0,
+        is_mod_mode: false,
+        nfiles: 0,
+        root_file_id: 0,
+        file_off: 0,
+        seg_off: 0,
+        nsegs: 0,
+        pstr_off: 0,
+        pstr_len: 0,
+        osrc_off: os0,
+        osrc_len: slen_src,
+        man_off: 0,
+        man_len: 0
+    };
+    return slot;
+}
+
+// O(D) transactional DocumentSymbol emission directly from a published snapshot.
+fn ls_emit_doc_sym_obj_snap(out: []mut u8, start: i64, limit: i64, source: []u8,
+                            sd: []SemDecl, dm: []SnapDeclMeta, sigs: []u8, lines: []i64,
+                            d0: i64, s0: i64, l0: i64, nlines: i64,
+                            did: i64, include_children: bool, utf8_pos: bool) -> i64 {
+    let d: SemDecl = sd[d0 + did];
+    let nend: i64 = name_end(source[..], d.name_pos);
+    let mut r0: i64 = d.range_start;
+    let mut r1: i64 = d.range_end;
+    if r0 < 0 || r0 > d.name_pos { r0 = d.name_pos; }
+    if r1 < nend { r1 = nend; }
+    let so: i64 = s0 + dm[d0 + did].sig_off;
+    let sl: i64 = dm[d0 + did].sig_len;
+    if start + 512 > limit { return 0 - 1; }
+    let mut n: i64 = ls_put(mut out[..], start, "{\"name\":\"");
+    n = ls_put_json_escaped(mut out[..], n, limit - 128, source[d.name_pos..nend]);
+    if n + 64 > limit { return 0 - 1; }
+    n = ls_put(mut out[..], n, "\",\"detail\":\"");
+    n = ls_put_json_escaped(mut out[..], n, limit - 128, sigs[so..so + sl]);
+    if n + 256 > limit { return 0 - 1; }
+    n = ls_put(mut out[..], n, "\",\"kind\":");
+    n = ls_put_int(mut out[..], n, ls_decl_lsp_kind(d.kind));
+    n = ls_put(mut out[..], n, ",\"range\":");
+    n = ls_put_range_idx(mut out[..], n, limit, source[..], lines[..], l0, nlines, r0, r1, utf8_pos);
+    if n < 0 { return 0 - 1; }
+    if n + 160 > limit { return 0 - 1; }
+    n = ls_put(mut out[..], n, ",\"selectionRange\":");
+    n = ls_put_range_idx(mut out[..], n, limit, source[..], lines[..], l0, nlines, d.name_pos, nend, utf8_pos);
+    if n < 0 { return 0 - 1; }
+    if n + 32 > limit { return 0 - 1; }
+    n = ls_put(mut out[..], n, ",\"children\":[");
+    if include_children {
+        let mut c: i64 = dm[d0 + did].first_child;
+        let mut emitted: i64 = 0;
+        let child_limit: i64 = limit - 8;
+        while c >= 0 {
+            if n + 256 > child_limit { return 0 - 1; }
+            if emitted > 0 { n = ls_put(mut out[..], n, ","); }
+            let next_n: i64 = ls_emit_doc_sym_obj_snap(mut out[..], n, child_limit, source[..], sd[..], dm[..], sigs[..], lines[..],
+                                                       d0, s0, l0, nlines, c, false, utf8_pos);
+            if next_n < 0 { return 0 - 1; }
+            n = next_n;
+            emitted = emitted + 1;
+            c = dm[d0 + c].next_sibling;
+        }
+    }
+    if n + 4 > limit { return 0 - 1; }
+    return ls_put(mut out[..], n, "]}");
+}
+
+fn ls_emit_doc_syms_snap(out: []mut u8, limit: i64, source: []u8,
+                         sd: []SemDecl, dm: []SnapDeclMeta, sigs: []u8, lines: []i64,
+                         d0: i64, ndecls: i64, s0: i64, l0: i64, nlines: i64, utf8_pos: bool) -> i64 {
+    let mut n: i64 = ls_put(mut out[..], 0, ",\"result\":[");
+    let mut d: i64 = 0;
+    let mut emitted: i64 = 0;
+    while d < ndecls {
+        if sd[d0 + d].parent_decl < 0 && (sd[d0 + d].flags / 2) % 2 == 0 {
+            if n + 256 > limit { return 0 - 1; }
+            if emitted > 0 { n = ls_put(mut out[..], n, ","); }
+            let next_n: i64 = ls_emit_doc_sym_obj_snap(mut out[..], n, limit, source[..], sd[..], dm[..], sigs[..], lines[..],
+                                                       d0, s0, l0, nlines, d, true, utf8_pos);
+            if next_n < 0 { return 0 - 1; }
+            n = next_n;
+            emitted = emitted + 1;
+        }
+        d = d + 1;
+    }
+    return ls_put(mut out[..], n, "]}");
+}
+
+fn ls_send_doc_syms_snap_grown(b: []u8, id: i64, cap: i64, source: []u8,
+                               sd: []SemDecl, dm: []SnapDeclMeta, sigs: []u8, lines: []i64,
+                               d0: i64, ndecls: i64, s0: i64, l0: i64, nlines: i64, utf8_pos: bool) -> i64 {
+    let mut big: own []u8 = alloc [0; cap] else e { return 2; }
+    let m: i64 = ls_emit_doc_syms_snap(mut big[..], cap - 256, source[..], sd[..], dm[..], sigs[..], lines[..],
+                                       d0, ndecls, s0, l0, nlines, utf8_pos);
+    if m < 0 {
+        drop big;
+        return 1;
+    }
+    ls_send_with_id(big[..], m, b[..], id);
+    drop big;
+    return 0;
+}
+
+// Answer qkind (1=documentSymbol, 2=definition, 3=hover, 4=$/bag/semanticRecords) directly from a valid snapshot.
+fn ls_answer_from_snap(out: []mut u8, b: []u8, id: i64, uri: i64, source: []u8,
+                       qkind: i64, qline: i64, qcol: i64, utf8_pos: bool,
+                       snap: SnapMeta,
+                       p_sd: []SemDecl, p_dm: []SnapDeclMeta, p_didx: []i64,
+                       p_sr: []SemRef, p_ridx: []i64, p_rmax: []i64,
+                       p_tn: []TName, p_tni: []i64, p_sigs: []u8, p_lines: []i64) -> i64 {
+    let limit: i64 = len(out) - 256;
+    let d0: i64 = snap.decl_off;
+    let nd: i64 = snap.ndecls;
+    let r0: i64 = snap.ref_off;
+    let nr: i64 = snap.nrefs;
+    let t0: i64 = snap.tn_off;
+    let nt: i64 = snap.ntnames;
+    let s0: i64 = snap.sig_off;
+    let l0: i64 = snap.line_off;
+    let nl: i64 = snap.nlines;
+
+    if qkind == 1 {
+        let est: i64 = nd * 220;
+        if est <= limit {
+            let n: i64 = ls_emit_doc_syms_snap(mut out[..], limit, source[..], p_sd[..], p_dm[..], p_sigs[..], p_lines[..],
+                                               d0, nd, s0, l0, nl, utf8_pos);
+            if n >= 0 {
+                return ls_send_with_id(out[..], n, b[..], id);
+            }
+        }
+        let mut cap: i64 = len(out) * 4;
+        while cap < est && cap < ls_max_message() - 1024 {
+            if cap < 4194304 { cap = cap * 4; } else { cap = cap + 2097152; }
+        }
+        let mut status: i64 = 1;
+        while status == 1 {
+            if cap > ls_max_message() - 1024 { cap = ls_max_message() - 1024; }
+            status = ls_send_doc_syms_snap_grown(b[..], id, cap, source[..], p_sd[..], p_dm[..], p_sigs[..], p_lines[..],
+                                                 d0, nd, s0, l0, nl, utf8_pos);
+            if status == 1 && cap >= ls_max_message() - 1024 { status = 3; }
+            if cap < 4194304 { cap = cap * 4; } else { cap = cap + 2097152; }
+        }
+        if status == 0 { return 0; }
+        if status == 2 {
+            return ls_send_error(mut out[..], b[..], id, 0 - 32803, "documentSymbol response exceeds the memory left in the server's 16 MiB heap");
+        }
+        return ls_send_error(mut out[..], b[..], id, 0 - 32803, "documentSymbol response exceeds the 16 MiB transport limit");
+    }
+    if qkind == 4 {
+        let n: i64 = ls_emit_sem_records(mut out[..], limit, source[..], p_tn[t0..t0 + nt], p_sd[d0..d0 + nd], nd, p_sr[r0..r0 + nr], nr);
+        if n >= 0 {
+            return ls_send_with_id(out[..], n, b[..], id);
+        }
+        let mut cap: i64 = len(out) * 4;
+        let mut status: i64 = 1;
+        while status == 1 {
+            if cap > ls_max_message() - 1024 { cap = ls_max_message() - 1024; }
+            status = ls_send_sem_records_grown(b[..], id, cap, source[..], p_tn[t0..t0 + nt], p_sd[d0..d0 + nd], nd, p_sr[r0..r0 + nr], nr);
+            if status == 1 && cap >= ls_max_message() - 1024 { status = 3; }
+            if cap < 4194304 { cap = cap * 4; } else { cap = cap + 2097152; }
+        }
+        if status == 0 { return 0; }
+        if status == 2 {
+            return ls_send_error(mut out[..], b[..], id, 0 - 32803, "semantic records exceeds the memory left in the server's 16 MiB heap");
+        }
+        return ls_send_error(mut out[..], b[..], id, 0 - 32803, "semantic records exceeds the 16 MiB transport limit");
+    }
+    let qbyte: i64 = ls_query_byte_idx(source[..], p_lines[..], l0, nl, qline, qcol, utf8_pos);
+    if qbyte < 0 {
+        return ls_send_result(mut out[..], b[..], id, "null");
+    }
+    let best_ref: i64 = ls_lookup_ref_idx(p_sr[..], p_ridx[..], p_rmax[..], r0, nr, qbyte);
+    let mut best_decl: i64 = 0 - 1;
+    if best_ref < 0 {
+        best_decl = ls_lookup_decl_idx(source[..], p_sd[..], p_didx[..], d0, snap.didx_len, qbyte);
+    }
+    let mut target: i64 = best_decl;
+    if best_ref >= 0 { target = p_sr[r0 + best_ref].decl_id; }
+    if target >= 0 && target < nd && ls_decl_rejected(p_sd[d0..d0 + nd], target) { target = 0 - 1; }
+
+    if qkind == 2 {
+        if target < 0 || target >= nd || (p_sd[d0 + target].flags / 2) % 2 == 1 || p_sd[d0 + target].name_pos < 0 {
+            return ls_send_result(mut out[..], b[..], id, "null");
+        }
+        let uri_end: i64 = j_string_end(b[..], uri);
+        let tpos: i64 = p_sd[d0 + target].name_pos;
+        let tend: i64 = name_end(source[..], tpos);
+        let mut n: i64 = ls_put(mut out[..], 0, ",\"result\":{\"uri\":");
+        n = ls_put_lim(mut out[..], n, limit, b[uri..uri_end]);
+        n = ls_put_lim(mut out[..], n, limit, ",\"range\":");
+        n = ls_put_range_idx(mut out[..], n, limit, source[..], p_lines[..], l0, nl, tpos, tend, utf8_pos);
+        n = ls_put(mut out[..], n, "}}");
+        return ls_send_with_id(out[..], n, b[..], id);
+    }
+    // qkind == 3: hover
+    if target >= 0 && target < nd {
+        let mut md: [2048]u8 = [0; 2048];
+        let mlim: i64 = 2000;
+        let mut m: i64 = ls_put_lim(mut md[..], 0, mlim, "```bag\n");
+        let so: i64 = s0 + p_dm[d0 + target].sig_off;
+        let sl: i64 = p_dm[d0 + target].sig_len;
+        m = ls_put_lim(mut md[..], m, mlim, p_sigs[so..so + sl]);
+        m = ls_put_lim(mut md[..], m, mlim, "\n```\n- **Kind:** `");
+        m = ls_put_decl_kind_str(mut md[..], m, mlim, p_sd[d0 + target].kind);
+        m = ls_put_lim(mut md[..], m, mlim, "`");
+        let is_bi: bool = (p_sd[d0 + target].flags / 2) % 2 == 1;
+        if is_bi { m = ls_put_lim(mut md[..], m, mlim, " (built-in)"); }
+        m = ls_put_lim(mut md[..], m, mlim, "\n- **Type:** `");
+        let mut hty: i64 = p_sd[d0 + target].ty;
+        if hty >= 0 && best_ref >= 0 && p_sr[r0 + best_ref].ty >= 0 { hty = p_sr[r0 + best_ref].ty; }
+        m = ls_put_hover_type(mut md[..], m, mlim, source[..], p_tn[t0..t0 + nt], hty);
+        m = ls_put_lim(mut md[..], m, mlim, "`\n");
+        let sz: i64 = ls_type_size_snap(p_tni[..], t0, nt, hty);
+        let dk: i64 = p_sd[d0 + target].kind;
+        if sz >= 0 && (dk == 2 || dk == 3 || dk == 4 || dk == 7 || dk == 9) {
+            m = ls_put_lim(mut md[..], m, mlim, "- **Size:** ");
+            m = ls_put_int_lim(mut md[..], m, mlim, sz);
+            m = ls_put_lim(mut md[..], m, mlim, " byte(s)\n");
+        }
+        if dk == 5 {
+            m = ls_put_lim(mut md[..], m, mlim, "- **Value:** ");
+            if is_bi {
+                m = ls_put_lim(mut md[..], m, mlim, "1\n");
+            } else {
+                let lv: LitValue = literal_value(source[..], p_dm[d0 + target].vval);
+                m = ls_put_u64_lim(mut md[..], m, mlim, lv.value);
+                m = ls_put_lim(mut md[..], m, mlim, "\n");
+            }
+        } else if dk == 6 {
+            let ord: i64 = p_dm[d0 + target].vval;
+            if ord >= 0 {
+                m = ls_put_lim(mut md[..], m, mlim, "- **Value:** ");
+                m = ls_put_int_lim(mut md[..], m, mlim, ord);
+                m = ls_put_lim(mut md[..], m, mlim, "\n");
+            }
+        }
+        if !is_bi && p_sd[d0 + target].name_pos >= 0 {
+            let dline0: i64 = ls_byte_line_idx(p_lines[..], l0, nl, p_sd[d0 + target].name_pos);
+            let dcol0: i64 = p_sd[d0 + target].name_pos - p_lines[l0 + dline0];
+            m = ls_put_lim(mut md[..], m, mlim, "- **Defined at:** `line ");
+            m = ls_put_int_lim(mut md[..], m, mlim, dline0 + 1);
+            m = ls_put_lim(mut md[..], m, mlim, ", col ");
+            m = ls_put_int_lim(mut md[..], m, mlim, dcol0 + 1);
+            m = ls_put_lim(mut md[..], m, mlim, "`\n");
+        }
+        let mut hr0: i64 = p_sd[d0 + target].name_pos;
+        let mut hr1: i64 = 0;
+        if best_ref >= 0 {
+            hr0 = p_sr[r0 + best_ref].pos;
+            hr1 = p_sr[r0 + best_ref].end_pos;
+        } else {
+            hr1 = name_end(source[..], hr0);
+        }
+        let mut n: i64 = ls_put(mut out[..], 0, ",\"result\":{\"contents\":{\"kind\":\"markdown\",\"value\":\"");
+        n = ls_put_json_escaped(mut out[..], n, limit, md[0..m]);
+        n = ls_put_lim(mut out[..], n, limit, "\"},\"range\":");
+        n = ls_put_range_idx(mut out[..], n, limit, source[..], p_lines[..], l0, nl, hr0, hr1, utf8_pos);
+        n = ls_put(mut out[..], n, "}}");
+        return ls_send_with_id(out[..], n, b[..], id);
+    }
+    if best_ref >= 0 && p_sr[r0 + best_ref].decl_id < 0 && p_sr[r0 + best_ref].kind != 0 {
+        let hr0: i64 = p_sr[r0 + best_ref].pos;
+        let hr1: i64 = p_sr[r0 + best_ref].end_pos;
+        let mut md: [512]u8 = [0; 512];
+        let mlim: i64 = 500;
+        let mut m: i64 = ls_put_lim(mut md[..], 0, mlim, "```bag\n");
+        if hr1 - hr0 > 400 {
+            m = ls_put_lim(mut md[..], m, mlim, source[hr0..hr0 + 400]);
+            m = ls_put_lim(mut md[..], m, mlim, "...");
+        } else {
+            m = ls_put_lim(mut md[..], m, mlim, source[hr0..hr1]);
+        }
+        m = ls_put_lim(mut md[..], m, mlim, " (unresolved)\n```\n- **Status:** unresolved symbol reference\n");
+        let mut n: i64 = ls_put(mut out[..], 0, ",\"result\":{\"contents\":{\"kind\":\"markdown\",\"value\":\"");
+        n = ls_put_json_escaped(mut out[..], n, limit, md[0..m]);
+        n = ls_put_lim(mut out[..], n, limit, "\"},\"range\":");
+        n = ls_put_range_idx(mut out[..], n, limit, source[..], p_lines[..], l0, nl, hr0, hr1, utf8_pos);
+        n = ls_put(mut out[..], n, "}}");
+        return ls_send_with_id(out[..], n, b[..], id);
+    }
+    return ls_send_result(mut out[..], b[..], id, "null");
+}
+
+// Qualification-only executable counter endpoint: $/bag/snapshotStats.
+fn ls_send_snap_stats(out: []mut u8, b: []u8, id: i64, snaps: []SnapMeta, pused: []SnapPoolUsed, st: []LsState) -> i64 {
+    let mut active: i64 = 0;
+    let mut proj_active: i64 = 0;
+    let mut i: i64 = 0;
+    while i < len(snaps) {
+        if snaps[i].valid {
+            active = active + 1;
+            if snaps[i].is_proj { proj_active = proj_active + 1; }
+        }
+        i = i + 1;
+    }
+    let pool_bytes: i64 = pused[0].decls * 152 + pused[0].refs * 56 + pused[0].tns * 40 + pused[0].sigs + pused[0].lines * 8 +
+                          pused[0].files * 128 + pused[0].segs * 48 + pused[0].pstr + pused[0].osrc;
+    let mut n: i64 = ls_put(mut out[..], 0, ",\"result\":{\"sem_analyses\":");
+    n = ls_put_int(mut out[..], n, st[0].sem_analyses);
+    n = ls_put(mut out[..], n, ",\"snap_hits\":");
+    n = ls_put_int(mut out[..], n, st[0].snap_hits);
+    n = ls_put(mut out[..], n, ",\"snap_misses\":");
+    n = ls_put_int(mut out[..], n, st[0].snap_misses);
+    n = ls_put(mut out[..], n, ",\"snap_evictions\":");
+    n = ls_put_int(mut out[..], n, st[0].snap_evictions);
+    n = ls_put(mut out[..], n, ",\"snap_invalidations\":");
+    n = ls_put_int(mut out[..], n, st[0].snap_invalidations);
+    n = ls_put(mut out[..], n, ",\"snap_active\":");
+    n = ls_put_int(mut out[..], n, active);
+    n = ls_put(mut out[..], n, ",\"proj_analyses\":");
+    n = ls_put_int(mut out[..], n, st[0].proj_analyses);
+    n = ls_put(mut out[..], n, ",\"proj_snap_hits\":");
+    n = ls_put_int(mut out[..], n, st[0].proj_snap_hits);
+    n = ls_put(mut out[..], n, ",\"proj_snap_misses\":");
+    n = ls_put_int(mut out[..], n, st[0].proj_snap_misses);
+    n = ls_put(mut out[..], n, ",\"proj_snap_active\":");
+    n = ls_put_int(mut out[..], n, proj_active);
+    n = ls_put(mut out[..], n, ",\"pool_used_bytes\":");
+    n = ls_put_int(mut out[..], n, pool_bytes);
+    n = ls_put(mut out[..], n, ",\"pub_diags_analyses\":");
+    n = ls_put_int(mut out[..], n, st[0].pub_diags_analyses);
+    n = ls_put(mut out[..], n, ",\"pub_refresh_skipped\":");
+    n = ls_put_int(mut out[..], n, st[0].pub_refresh_skipped);
+    n = ls_put(mut out[..], n, ",\"general_heap\":");
+    if st[0].general_heap { n = ls_put(mut out[..], n, "true"); } else { n = ls_put(mut out[..], n, "false"); }
+    n = ls_put(mut out[..], n, "}}");
+    return ls_send_with_id(out[..], n, b[..], id);
+}
+
+fn ls_send_exhausted(out: []mut u8, b: []u8, id: i64) -> i64 {
+    return ls_send_error(mut out[..], b[..], id, 0 - 32803, "semantic analysis exceeds the server's 16 MiB heap or record limits");
+}
+
+fn ls_sem_query(out: []mut u8, b: []u8, id: i64, uri: i64, source: []u8,
+                qkind: i64, qline: i64, qcol: i64,
+                doc_id: i64, doc_ver: i64, doc_gen: i64,
+                st: []mut LsState, snaps: []mut SnapMeta, pused: []mut SnapPoolUsed,
+                p_sd: []mut SemDecl, p_dm: []mut SnapDeclMeta, p_didx: []mut i64,
+                p_sr: []mut SemRef, p_ridx: []mut i64, p_rmax: []mut i64,
+                p_tn: []mut TName, p_tni: []mut i64, p_sigs: []mut u8, p_lines: []mut i64,
+                pp_files: []mut ProjFile, pp_segs: []mut SrcMapSeg, pp_pstr: []mut u8, pp_osrc: []mut u8) -> i64 {
+    let general: bool = st[0].general;
+    let utf8_pos: bool = st[0].utf8_pos;
+    if !general && len(source) > source_limit() {
+        return ls_send_exhausted(mut out[..], b[..], id);
+    }
+    let src_hash: i64 = ls_hash_source_q(source[..], st[0].qual_force_hash);
+    let hit: i64 = ls_snap_find(snaps[..], doc_id, doc_ver, doc_gen, len(source), src_hash, general, source[..], pp_osrc[..]);
+    if hit >= 0 {
+        st[0].snap_hits = st[0].snap_hits + 1;
+        st[0].lru_clock = st[0].lru_clock + 1;
+        snaps[hit].lru_tick = st[0].lru_clock;
+        return ls_answer_from_snap(mut out[..], b[..], id, uri, source[..], qkind, qline, qcol, utf8_pos,
+                                   snaps[hit], p_sd[..], p_dm[..], p_didx[..], p_sr[..], p_ridx[..], p_rmax[..],
+                                   p_tn[..], p_tni[..], p_sigs[..], p_lines[..]);
+    }
+    st[0].snap_misses = st[0].snap_misses + 1;
+    let t: Token = ls_validate_source(source[..], general);
+    if t.kind == TokenKind.Error {
+        if qkind == 1 { return ls_send_result(mut out[..], b[..], id, "[]"); }
+        return ls_send_result(mut out[..], b[..], id, "null");
+    }
+    let counts: SourceCounts = count_source(source[..]);
+    let mut mt: own []MTok = alloc [m_empty_tok(); counts.tokens + 1] else e0 {
+        return ls_send_exhausted(mut out[..], b[..], id);
+    }
+    let filled: i64 = m_fill(source[..], mut mt[..], 0);
+    if m_module_mode(mt[..], 0, filled - 1) {
+        drop mt;
+        if qkind == 1 { return ls_send_result(mut out[..], b[..], id, "[]"); }
+        return ls_send_result(mut out[..], b[..], id, "null");
+    }
+    drop mt;
+    st[0].sem_analyses = st[0].sem_analyses + 1;
+    let mut tn: own []TName = alloc [empty_tname(); counts.tnames] else e1 {
+        return ls_send_exhausted(mut out[..], b[..], id);
+    }
+    let declared: i64 = collect_type_names(source[..], mut tn[..]);
+    let mut nd: own []Node = alloc [empty_node(); first_node_cap(counts.nodes)] else e2 {
+        return ls_send_exhausted(mut out[..], b[..], id);
+    }
+    let mut diags: own []Diag = alloc [empty_diag(); diag_max()] else e3 {
+        return ls_send_exhausted(mut out[..], b[..], id);
+    }
+    let mut dcount: [1]i64 = [0];
+    let mut dover: [1]bool = [false];
+    let mut st_p: [1]ParseState = [ls_parse_state(source[..], general)];
+    st_p[0].tnames = declared;
+    let mut root: i64 = parse_program_recover(source[..], mut st_p[..], mut nd[..], mut tn[..], mut diags[..], mut dcount[..], mut dover[..]);
+    if st_p[0].err == capacity_code() {
+        drop nd;
+        let mut all: own []Node = alloc [empty_node(); counts.tokens] else e4 {
+            return ls_send_exhausted(mut out[..], b[..], id);
+        }
+        nd = all;
+        dcount[0] = 0;
+        dover[0] = false;
+        st_p[0] = ls_parse_state(source[..], general);
+        st_p[0].tnames = declared;
+        root = parse_program_recover(source[..], mut st_p[..], mut nd[..], mut tn[..], mut diags[..], mut dcount[..], mut dover[..]);
+    }
+    let z: CheckSizes = check_sizes(nd[..], st_p[0].count);
+    let mut max_decls: i64 = 32768;
+    let mut max_refs: i64 = 65536;
+    if st[0].general_heap {
+        max_decls = 65536;
+        max_refs = 163840;
+    }
+    let mut decl_cap: i64 = 64 + z.decls + z.variants;
+    let mut i: i64 = 0;
+    while i < st_p[0].count {
+        let kind: NodeKind = nd[i].kind;
+        if kind == NodeKind.IFn || kind == NodeKind.IStruct || kind == NodeKind.IEnum ||
+           kind == NodeKind.IError || kind == NodeKind.IField {
+            decl_cap = decl_cap + 1;
+        }
+        i = i + 1;
+    }
+    if decl_cap > max_decls { decl_cap = max_decls; }
+    let mut ref_cap: i64 = 64 + counts.tokens;
+    if ref_cap > 16384 {
+        ref_cap = 1088 + counts.tokens / 2;
+    }
+    if ref_cap > max_refs { ref_cap = max_refs; }
+    let mut skip_refs: bool = false;
+    if qkind == 1 && decl_cap > len(p_sd) {
+        ref_cap = 1;
+        skip_refs = true;
+    }
+    let mut sd: own []SemDecl = alloc [empty_sem_decl(); decl_cap] else e5 {
+        return ls_send_exhausted(mut out[..], b[..], id);
+    }
+    let mut sr: own []SemRef = alloc [empty_sem_ref(); ref_cap] else e6 {
+        return ls_send_exhausted(mut out[..], b[..], id);
+    }
+    let mut ss: [1]SemState = [empty_sem_state()];
+    let mut sym_cap: i64 = 1024;
+    loop {
+        dcount[0] = 0;
+        dover[0] = false;
+        ss[0] = empty_sem_state();
+        ss[0].enabled = true;
+        ss[0].skip_refs = skip_refs;
+        let mut cs: [1]CheckState = [make_check_state(sym_cap, z, st_p[0].tnames)];
+        cs[0].general = general;
+        let mut sy: own []Sym = alloc [empty_sym(); sym_cap] else e7 {
+            return ls_send_exhausted(mut out[..], b[..], id);
+        }
+        let total: i64 = work_size(cs[..]);
+        let mut wk: own []i64 = alloc [0 - 1; total] else e8 {
+            return ls_send_exhausted(mut out[..], b[..], id);
+        }
+        check_items_recover_obs(source[..], mut nd[..], mut tn[..], mut sy[..], mut wk[..], mut cs[..],
+                                root, false, mut diags[..], mut dcount[..], mut dover[..],
+                                mut sd[..], mut sr[..], mut ss[..]);
+        if cs[0].err == capacity_code() {
+            drop sy;
+            drop wk;
+            sym_cap = sym_cap * 2;
+            continue;
+        }
+        if cs[0].err == host_limit_code() || ss[0].overflow {
+            drop sy;
+            drop wk;
+            return ls_send_exhausted(mut out[..], b[..], id);
+        }
+        // Try atomic publication into the persistent snapshot pool (only when full refs were recorded).
+        let mut pub_slot: i64 = 0 - 1;
+        if !skip_refs {
+            pub_slot = ls_snap_publish(mut snaps[..], mut pused[..], mut st[..],
+                                       mut p_sd[..], mut p_dm[..], mut p_didx[..],
+                                       mut p_sr[..], mut p_ridx[..], mut p_rmax[..],
+                                       mut p_tn[..], mut p_tni[..], mut p_sigs[..], mut p_lines[..],
+                                       mut pp_files[..], mut pp_segs[..], mut pp_pstr[..], mut pp_osrc[..],
+                                       doc_id, doc_ver, doc_gen, src_hash, general,
+                                       source[..], nd[..], tn[..], cs[0].tnames, sy[..], wk[..], cs[..],
+                                       sd[..], ss[0].ndecls, sr[..], ss[0].nrefs);
+        }
+        if pub_slot >= 0 {
+            // Drop ALL transient frontend allocations BEFORE answering (frees heap for documentSymbol growth!).
+            drop sy;
+            drop wk;
+            drop diags;
+            drop nd;
+            drop tn;
+            drop sd;
+            drop sr;
+            return ls_answer_from_snap(mut out[..], b[..], id, uri, source[..], qkind, qline, qcol, utf8_pos,
+                                       snaps[pub_slot], p_sd[..], p_dm[..], p_didx[..], p_sr[..], p_ridx[..], p_rmax[..],
+                                       p_tn[..], p_tni[..], p_sigs[..], p_lines[..]);
+        }
+        // Fallback: document exceeds bounded snapshot pool capacity; answer directly from transient tables.
+        let limit: i64 = len(out) - 256;
+        if qkind == 1 {  // textDocument/documentSymbol
+            drop sy;
+            drop wk;
+            drop diags;
+            drop sr;
+            // The response is complete or not sent: grow the buffer up to the transport limit,
+            // then report RequestFailed rather than a silent prefix (A5.10 R2-02).
+            let n: i64 = ls_emit_doc_syms(mut out[..], limit, source[..], nd[..], tn[..], sd[..], ss[0].ndecls, utf8_pos);
+            if n >= 0 {
+                return ls_send_with_id(out[..], n, b[..], id);
+            }
+            // Steps: 1 MiB, 4 MiB, then 2 MiB increments up to the transport limit. A failed
+            // allocation ends the search: a larger buffer cannot fit the heap either (R3-07).
+            let mut cap: i64 = len(out) * 4;
+            let mut status: i64 = 1;
+            while status == 1 {
+                if cap > ls_max_message() - 1024 { cap = ls_max_message() - 1024; }
+                status = ls_send_doc_syms_grown(b[..], id, cap, source[..], nd[..], tn[..], sd[..], ss[0].ndecls, utf8_pos);
+                if status == 1 && cap >= ls_max_message() - 1024 { status = 3; }
+                if cap < 4194304 { cap = cap * 4; } else { cap = cap + 2097152; }
+            }
+            if status == 0 { return 0; }
+            if status == 2 {
+                return ls_send_error(mut out[..], b[..], id, 0 - 32803, "documentSymbol response exceeds the memory left in the server's 16 MiB heap");
+            }
+            return ls_send_error(mut out[..], b[..], id, 0 - 32803, "documentSymbol response exceeds the 16 MiB transport limit");
+        }
+        if qkind == 4 {  // $/bag/semanticRecords (qualification instrument)
+            drop sy;
+            drop wk;
+            drop diags;
+            drop nd;
+            let n: i64 = ls_emit_sem_records(mut out[..], limit, source[..], tn[..], sd[..], ss[0].ndecls, sr[..], ss[0].nrefs);
+            if n >= 0 {
+                return ls_send_with_id(out[..], n, b[..], id);
+            }
+            // Steps: 1 MiB, 4 MiB, then 2 MiB increments up to the transport limit. A failed
+            // allocation ends the search: a larger buffer cannot fit the heap either (R3-07).
+            let mut cap: i64 = len(out) * 4;
+            let mut status: i64 = 1;
+            while status == 1 {
+                if cap > ls_max_message() - 1024 { cap = ls_max_message() - 1024; }
+                status = ls_send_sem_records_grown(b[..], id, cap, source[..], tn[..], sd[..], ss[0].ndecls, sr[..], ss[0].nrefs);
+                if status == 1 && cap >= ls_max_message() - 1024 { status = 3; }
+                if cap < 4194304 { cap = cap * 4; } else { cap = cap + 2097152; }
+            }
+            if status == 0 { return 0; }
+            if status == 2 {
+                return ls_send_error(mut out[..], b[..], id, 0 - 32803, "semantic records exceeds the memory left in the server's 16 MiB heap");
+            }
+            return ls_send_error(mut out[..], b[..], id, 0 - 32803, "semantic records exceeds the 16 MiB transport limit");
+        }
+        let qbyte: i64 = ls_query_byte_offset(source[..], qline, qcol, utf8_pos);
+        if qbyte < 0 {
+            drop sy;
+            drop wk;
+            return ls_send_result(mut out[..], b[..], id, "null");
+        }
+        // 1. Find narrowest reference covering qbyte (first recorded wins exact span ties).
+        let mut best_ref: i64 = 0 - 1;
+        let mut best_span: i64 = 9223372036854775807;
+        let mut rk: i64 = 0;
+        while rk < ss[0].nrefs {
+            if qbyte >= sr[rk].pos && qbyte < sr[rk].end_pos {
+                let sp: i64 = sr[rk].end_pos - sr[rk].pos;
+                if best_ref < 0 || sp < best_span {
+                    best_ref = rk;
+                    best_span = sp;
+                }
+            }
+            rk = rk + 1;
+        }
+        // 2. If no reference matched, check non-builtin declaration selection ranges.
+        let mut best_decl: i64 = 0 - 1;
+        if best_ref < 0 {
+            let mut dk: i64 = 0;
+            while dk < ss[0].ndecls {
+                if (sd[dk].flags / 2) % 2 == 0 && sd[dk].name_pos >= 0 && !ls_decl_rejected(sd[..], dk) {
+                    let dend: i64 = name_end(source[..], sd[dk].name_pos);
+                    if qbyte >= sd[dk].name_pos && qbyte < dend {
+                        best_decl = dk;
+                        break;
+                    }
+                }
+                dk = dk + 1;
+            }
+        }
+        let mut target: i64 = best_decl;
+        if best_ref >= 0 { target = sr[best_ref].decl_id; }
+        if target >= 0 && target < ss[0].ndecls && ls_decl_rejected(sd[..], target) { target = 0 - 1; }
+        if qkind == 2 {  // textDocument/definition
+            if target < 0 || target >= ss[0].ndecls || (sd[target].flags / 2) % 2 == 1 || sd[target].name_pos < 0 {
+                drop sy;
+                drop wk;
+                return ls_send_result(mut out[..], b[..], id, "null");
+            }
+            let uri_end: i64 = j_string_end(b[..], uri);
+            let tpos: i64 = sd[target].name_pos;
+            let tend: i64 = name_end(source[..], tpos);
+            let mut n: i64 = ls_put(mut out[..], 0, ",\"result\":{\"uri\":");
+            n = ls_put_lim(mut out[..], n, limit, b[uri..uri_end]);
+            n = ls_put_lim(mut out[..], n, limit, ",\"range\":");
+            n = ls_put_range(mut out[..], n, source[..], tpos, tend, utf8_pos);
+            n = ls_put(mut out[..], n, "}}");
+            drop sy;
+            drop wk;
+            return ls_send_with_id(out[..], n, b[..], id);
+        }
+        // qkind == 3: textDocument/hover
+        if target >= 0 && target < ss[0].ndecls {
+            let mut md: [2048]u8 = [0; 2048];
+            let mlim: i64 = 2000;  // every piece below is bounded (signature 503, type 403), so none is dropped
+            let mut m: i64 = ls_put_lim(mut md[..], 0, mlim, "```bag\n");
+            let mut sig: [512]u8 = [0; 512];
+            let slen: i64 = ls_format_decl_sig(mut sig[..], 500, source[..], nd[..], tn[..], sd[..], target);
+            m = ls_put_lim(mut md[..], m, mlim, sig[0..slen]);
+            m = ls_put_lim(mut md[..], m, mlim, "\n```\n- **Kind:** `");
+            m = ls_put_decl_kind_str(mut md[..], m, mlim, sd[target].kind);
+            m = ls_put_lim(mut md[..], m, mlim, "`");
+            let is_bi: bool = (sd[target].flags / 2) % 2 == 1;
+            if is_bi { m = ls_put_lim(mut md[..], m, mlim, " (built-in)"); }
+            m = ls_put_lim(mut md[..], m, mlim, "\n- **Type:** `");
+            let mut hty: i64 = sd[target].ty;
+            if hty >= 0 && best_ref >= 0 && sr[best_ref].ty >= 0 { hty = sr[best_ref].ty; }
+            m = ls_put_hover_type(mut md[..], m, mlim, source[..], tn[..], hty);
+            m = ls_put_lim(mut md[..], m, mlim, "`\n");
+            let sz: i64 = ls_type_size_bytes(source[..], tn[..], sy[..], wk[..], cs[..], hty);
+            if sz >= 0 && (sd[target].kind == 2 || sd[target].kind == 3 || sd[target].kind == 4 || sd[target].kind == 7 || sd[target].kind == 9) {
+                m = ls_put_lim(mut md[..], m, mlim, "- **Size:** ");
+                m = ls_put_int_lim(mut md[..], m, mlim, sz);
+                m = ls_put_lim(mut md[..], m, mlim, " byte(s)\n");
+            }
+            if sd[target].kind == 5 {
+                m = ls_put_lim(mut md[..], m, mlim, "- **Value:** ");
+                if is_bi {
+                    m = ls_put_lim(mut md[..], m, mlim, "1\n");
+                } else {
+                    let lv: LitValue = literal_value(source[..], nd[sd[target].node].b);
+                    m = ls_put_u64_lim(mut md[..], m, mlim, lv.value);
+                    m = ls_put_lim(mut md[..], m, mlim, "\n");
+                }
+            } else if sd[target].kind == 6 {
+                let ord: i64 = ls_enum_variant_ordinal(nd[..], sd[..], target);
+                if ord >= 0 {
+                    m = ls_put_lim(mut md[..], m, mlim, "- **Value:** ");
+                    m = ls_put_int_lim(mut md[..], m, mlim, ord);
+                    m = ls_put_lim(mut md[..], m, mlim, "\n");
+                }
+            }
+            if !is_bi && sd[target].name_pos >= 0 {
+                m = ls_put_lim(mut md[..], m, mlim, "- **Defined at:** `line ");
+                m = ls_put_int_lim(mut md[..], m, mlim, line_of(source[..], sd[target].name_pos));
+                m = ls_put_lim(mut md[..], m, mlim, ", col ");
+                m = ls_put_int_lim(mut md[..], m, mlim, column_of(source[..], sd[target].name_pos));
+                m = ls_put_lim(mut md[..], m, mlim, "`\n");
+            }
+            let mut r0: i64 = sd[target].name_pos;
+            let mut r1: i64 = 0;
+            if best_ref >= 0 {
+                r0 = sr[best_ref].pos;
+                r1 = sr[best_ref].end_pos;
+            } else {
+                r1 = name_end(source[..], r0);
+            }
+            let mut n: i64 = ls_put(mut out[..], 0, ",\"result\":{\"contents\":{\"kind\":\"markdown\",\"value\":\"");
+            n = ls_put_json_escaped(mut out[..], n, limit, md[0..m]);
+            n = ls_put_lim(mut out[..], n, limit, "\"},\"range\":");
+            n = ls_put_range(mut out[..], n, source[..], r0, r1, utf8_pos);
+            n = ls_put(mut out[..], n, "}}");
+            drop sy;
+            drop wk;
+            return ls_send_with_id(out[..], n, b[..], id);
+        }
+        // Unresolved reference hover (matches analysis_index.cpp:716-724). A reference whose valid
+        // target was suppressed because it lies in a rejected declaration is not unresolved (R2-01).
+        if best_ref >= 0 && sr[best_ref].decl_id < 0 && sr[best_ref].kind != 0 {
+            let r0: i64 = sr[best_ref].pos;
+            let r1: i64 = sr[best_ref].end_pos;
+            let mut md: [512]u8 = [0; 512];
+            let mlim: i64 = 500;
+            let mut m: i64 = ls_put_lim(mut md[..], 0, mlim, "```bag\n");
+            if r1 - r0 > 400 {
+                m = ls_put_lim(mut md[..], m, mlim, source[r0..r0 + 400]);
+                m = ls_put_lim(mut md[..], m, mlim, "...");
+            } else {
+                m = ls_put_lim(mut md[..], m, mlim, source[r0..r1]);
+            }
+            m = ls_put_lim(mut md[..], m, mlim, " (unresolved)\n```\n- **Status:** unresolved symbol reference\n");
+            let mut n: i64 = ls_put(mut out[..], 0, ",\"result\":{\"contents\":{\"kind\":\"markdown\",\"value\":\"");
+            n = ls_put_json_escaped(mut out[..], n, limit, md[0..m]);
+            n = ls_put_lim(mut out[..], n, limit, "\"},\"range\":");
+            n = ls_put_range(mut out[..], n, source[..], r0, r1, utf8_pos);
+            n = ls_put(mut out[..], n, "}}");
+            drop sy;
+            drop wk;
+            return ls_send_with_id(out[..], n, b[..], id);
+        }
+        drop sy;
+        drop wk;
+        return ls_send_result(mut out[..], b[..], id, "null");
+    }
+}
+
+// Negotiate positionEncoding from initialize.params.capabilities.general.positionEncodings.
+fn ls_negotiate_utf8(b: []u8, init_params: i64) -> bool {
+    let caps: i64 = j_get(b[..], init_params, "capabilities");
+    let gen: i64 = j_get(b[..], caps, "general");
+    let encs: i64 = j_get(b[..], gen, "positionEncodings");
+    if encs < 0 || b[encs] != '[' { return false; }
+    let mut elem: i64 = j_ws(b[..], encs + 1);
+    if b[elem] == ']' { return false; }
+    loop {
+        if j_is(b[..], elem, "utf-8") { return true; }
+        if j_is(b[..], elem, "utf-16") { return false; }
+        let after: i64 = j_ws(b[..], j_value_end(b[..], elem, 0));
+        if b[after] == ']' { return false; }
+        if b[after] != ',' { return false; }
+        elem = j_ws(b[..], after + 1);
+    }
+}
+
+// ---- Dispatch.
+
+fn ls_uri_hash(b: []u8, uri: i64) -> i64 {
+    let end: i64 = j_string_end(b[..], uri);
+    if end <= uri { return 1; }
+    let h: i64 = ls_hash_source(b[uri..end]);
+    if h == 0 { return 1; }
+    return h;
+}
+
+fn ls_ov_has(ov: []i64, h: i64) -> bool {
+    let mut k: i64 = 0;
+    while k < len(ov) {
+        if ov[k] == h { return true; }
+        k = k + 1;
+    }
+    return false;
+}
+
+fn ls_ov_add(ov: []mut i64, h: i64) -> i64 {
+    if ls_ov_has(ov[..], h) { return 0; }
+    let mut k: i64 = 0;
+    while k < len(ov) {
+        if ov[k] == 0 {
+            ov[k] = h;
+            return 0;
+        }
+        k = k + 1;
+    }
+    ov[len(ov) - 1] = h;
+    return 0;
+}
+
+fn ls_ov_del(ov: []mut i64, h: i64) -> i64 {
+    let mut k: i64 = 0;
+    while k < len(ov) {
+        if ov[k] == h { ov[k] = 0; }
+        k = k + 1;
+    }
+    return 0;
+}
+
+fn ls_handle(b: []u8, out: []mut u8, text: []mut u8, docs: []mut LsDoc, names: []mut u8, doc_buf: []mut u8, st: []mut LsState,
+             proj_cfg: []mut u8, pub_uris: []mut u8, pub_lens: []mut i64, pub_keys: []mut i64, npub: []mut i64,
+             ov_hashes: []mut i64,
+             snaps: []mut SnapMeta, pused: []mut SnapPoolUsed,
+             p_sd: []mut SemDecl, p_dm: []mut SnapDeclMeta, p_didx: []mut i64,
+             p_sr: []mut SemRef, p_ridx: []mut i64, p_rmax: []mut i64,
+             p_tn: []mut TName, p_tni: []mut i64, p_sigs: []mut u8, p_lines: []mut i64,
+             pp_files: []mut ProjFile, pp_segs: []mut SrcMapSeg, pp_pstr: []mut u8, pp_osrc: []mut u8) -> i64 {
+    let top: i64 = j_ws(b[..], 0);
+    let value_end: i64 = j_value_end(b[..], 0, 0);
+    if value_end < 0 || j_ws(b[..], value_end) != len(b) {
+        return ls_send_error(mut out[..], b[..], 0 - 1, 0 - 32700, "Parse error");
+    }
+    if b[top] != '{' || !j_is(b[..], j_get(b[..], top, "jsonrpc"), "2.0") {
+        return ls_send_error(mut out[..], b[..], 0 - 1, 0 - 32600, "Invalid Request");
+    }
+    let id: i64 = j_get(b[..], top, "id");
+    if id >= 0 && !ls_valid_id(b[..], id) {
+        return ls_send_error(mut out[..], b[..], 0 - 1, 0 - 32600, "Invalid Request");
+    }
+    let method: i64 = j_get(b[..], top, "method");
+    if method < 0 {
+        let has_result: bool = j_get(b[..], top, "result") >= 0;
+        let has_error: bool = j_get(b[..], top, "error") >= 0;
+        if id < 0 || has_result == has_error {
+            return ls_send_error(mut out[..], b[..], id, 0 - 32600, "Invalid Request");
+        }
+        return 0;
+    }
+    if j_is(b[..], method, "exit") {
+        st[0].exit_status = 1;
+        if st[0].shutting_down { st[0].exit_status = 0; }
+        return 0;
+    }
+    if j_is(b[..], method, "initialize") {
+        if id < 0 { return 0; }
+        if st[0].initialized {
+            return ls_send_error(mut out[..], b[..], id, 0 - 32600, "initialize may only be requested once");
+        }
+        st[0].initialized = true;
+        let init_params: i64 = j_get(b[..], top, "params");
+        let init_opts: i64 = j_get(b[..], init_params, "initializationOptions");
+        let prof: i64 = j_get(b[..], init_opts, "profile");
+        if j_is(b[..], prof, "general") { st[0].general = true; st[0].prof_override = 2; }
+        if j_is(b[..], prof, "bounded") { st[0].prof_override = 1; }
+        let qm: i64 = j_get(b[..], init_opts, "qualification");
+        if qm >= 0 && b[qm] == 't' { st[0].qual_mode = true; }
+        let qfh: i64 = j_get(b[..], init_opts, "qualForceSameHash");
+        if st[0].qual_mode && qfh >= 0 && b[qfh] == 't' { st[0].qual_force_hash = true; }
+        let qfie: i64 = j_get(b[..], init_opts, "qualForceInternalError");
+        if st[0].qual_mode && qfie >= 0 && b[qfie] == 't' { st[0].qual_force_internal_err = true; }
+        let af: i64 = j_get(b[..], init_opts, "allowFiles");
+        if af >= 0 && b[af] == 'f' { st[0].allow_files = false; }
+        let proj_opt: i64 = j_get(b[..], init_opts, "project");
+        if proj_opt >= 0 && b[proj_opt] == 34 {
+            if j_is(b[..], proj_opt, "none") {
+                st[0].proj_mode = 1;
+            } else if j_is(b[..], proj_opt, "auto") {
+                st[0].proj_mode = 0;
+            } else {
+                let plen: i64 = pm_decode_str(b[..], proj_opt, mut proj_cfg[0..1024]);
+                if plen > 0 {
+                    st[0].proj_mode = 2;
+                    st[0].proj_path_len = plen;
+                }
+            }
+        }
+        let targ_opt: i64 = j_get(b[..], init_opts, "target");
+        if targ_opt >= 0 && b[targ_opt] == 34 {
+            let tlen: i64 = pm_decode_str(b[..], targ_opt, mut proj_cfg[1024..2048]);
+            if tlen > 0 { st[0].proj_target_len = tlen; }
+        }
+        st[0].utf8_pos = ls_negotiate_utf8(b[..], init_params);
+        if st[0].utf8_pos {
+            return ls_send_result(mut out[..], b[..], id,
+                "{\"capabilities\":{\"positionEncoding\":\"utf-8\",\"textDocumentSync\":{\"openClose\":true,\"change\":1,\"save\":{\"includeText\":false}},\"documentSymbolProvider\":true,\"definitionProvider\":true,\"hoverProvider\":true},\"serverInfo\":{\"name\":\"bag-lsp-native\",\"version\":\"0.1.0\"}}");
+        }
+        return ls_send_result(mut out[..], b[..], id,
+            "{\"capabilities\":{\"positionEncoding\":\"utf-16\",\"textDocumentSync\":{\"openClose\":true,\"change\":1,\"save\":{\"includeText\":false}},\"documentSymbolProvider\":true,\"definitionProvider\":true,\"hoverProvider\":true},\"serverInfo\":{\"name\":\"bag-lsp-native\",\"version\":\"0.1.0\"}}");
+    }
+    if !st[0].initialized {
+        if id >= 0 { return ls_send_error(mut out[..], b[..], id, 0 - 32002, "Server not initialized"); }
+        return 0;
+    }
+    if st[0].shutting_down {
+        if id >= 0 { return ls_send_error(mut out[..], b[..], id, 0 - 32600, "Invalid request after shutdown"); }
+        return 0;
+    }
+    if j_is(b[..], method, "shutdown") {
+        st[0].shutting_down = true;
+        if id >= 0 { return ls_send_result(mut out[..], b[..], id, "null"); }
+        return 0;
+    }
+    if id >= 0 && j_is(b[..], method, "$/bag/snapshotStats") {
+        if !st[0].qual_mode {
+            return ls_send_error(mut out[..], b[..], id, 0 - 32601, "Method not found");
+        }
+        return ls_send_snap_stats(mut out[..], b[..], id, snaps[..], pused[..], st[..]);
+    }
+    if id < 0 && j_is(b[..], method, "workspace/didChangeWatchedFiles") {
+        proj_snap_invalidate_all(mut snaps[..], mut st[..]);
+        return 0;
+    }
+    let params: i64 = j_get(b[..], top, "params");
+    let doc: i64 = j_get(b[..], params, "textDocument");
+    let uri: i64 = j_get(b[..], doc, "uri");
+    if id < 0 && uri >= 0 && b[uri] == 34 {
+        if j_is(b[..], method, "textDocument/didOpen") {
+            let source_at: i64 = j_get(b[..], doc, "text");
+            if source_at < 0 || b[source_at] != 34 { return 0; }
+            let version: i64 = j_int(b[..], j_get(b[..], doc, "version"));
+            let slot: i64 = ls_doc_set(b[..], uri, version, mut docs[..], mut names[..], mut st[..]);
+            let uh: i64 = ls_uri_hash(b[..], uri);
+            if slot >= 0 {
+                ls_ov_del(mut ov_hashes[..], uh);
+                ls_snap_invalidate_doc(mut snaps[..], docs[slot].doc_id, mut st[..]);
+            } else {
+                ls_ov_add(mut ov_hashes[..], uh);
+            }
+            let used: i64 = j_decode(b[..], source_at, mut text[..]);
+            ls_doc_put_text(slot, text[0..used], mut docs[..], mut doc_buf[..], mut st[..]);
+            let uri_end: i64 = j_string_end(b[..], uri);
+            proj_snap_invalidate_path(mut snaps[..], pp_files[..], pp_pstr[..], b[uri..uri_end], mut st[..]);
+            let mut routed: [64]bool = [false; 64];
+            if proj_publish_diags(mut out[..], b[uri..uri_end], version, text[0..used], true,
+                                  mut st[..], proj_cfg[..], docs[..], names[..], doc_buf[..],
+                                  mut pub_uris[..], mut pub_lens[..], mut pub_keys[..], mut npub[..], false, mut routed[..]) == 0 {
+                ls_publish(mut out[..], b[..], uri, version, text[0..used], true, st[0].general, st[0].utf8_pos);
+            }
+            if slot < 0 { return 0; }
+            routed[slot] = true;
+            proj_refresh_open_programs(mut out[..], b[uri..uri_end], false, mut routed[..], mut st[..], proj_cfg[..], docs[..], names[..], doc_buf[..],
+                                       snaps[..], pp_files[..], pp_pstr[..],
+                                       mut pub_uris[..], mut pub_lens[..], mut pub_keys[..], mut npub[..]);
+            return 0;
+        }
+        if j_is(b[..], method, "textDocument/didChange") {
+            let slot: i64 = ls_doc_find(b[..], uri, docs[..], names[..], st[0].docs);
+            let version: i64 = j_int(b[..], j_get(b[..], doc, "version"));
+            if slot < 0 || version <= docs[slot].version { return 0; }  // unopened, or stale
+            let changes: i64 = j_get(b[..], params, "contentChanges");
+            if changes < 0 || b[changes] != '[' { return 0; }
+            let mut elem: i64 = j_ws(b[..], changes + 1);
+            if b[elem] == ']' { return 0; }
+            let mut have_buf: bool = docs[slot].has_text;
+            let mut cur_len: i64 = 0;
+            if have_buf {
+                let base: i64 = docs[slot].text_off;
+                cur_len = docs[slot].text_len;
+                let mut k: i64 = 0;
+                while k < cur_len {
+                    text[k] = doc_buf[base + k];
+                    k = k + 1;
+                }
+            }
+            let mut valid: bool = true;
+            loop {
+                if b[elem] != '{' { valid = false; break; }
+                let source_at: i64 = j_get(b[..], elem, "text");
+                if source_at < 0 || b[source_at] != 34 { valid = false; break; }
+                let rng: i64 = j_get(b[..], elem, "range");
+                if rng >= 0 {
+                    if !have_buf || b[rng] != '{' { valid = false; break; }
+                    let rstart: i64 = j_get(b[..], rng, "start");
+                    let rend: i64 = j_get(b[..], rng, "end");
+                    if rstart < 0 || rend < 0 || b[rstart] != '{' || b[rend] != '{' { valid = false; break; }
+                    let sl: i64 = j_int(b[..], j_get(b[..], rstart, "line"));
+                    let sc: i64 = j_int(b[..], j_get(b[..], rstart, "character"));
+                    let el: i64 = j_int(b[..], j_get(b[..], rend, "line"));
+                    let ec: i64 = j_int(b[..], j_get(b[..], rend, "character"));
+                    if sl < 0 || sc < 0 || el < 0 || ec < 0 { valid = false; break; }
+                    if el < sl || (el == sl && ec < sc) { valid = false; break; }
+                    let b0: i64 = ls_pos_to_byte_enc(text[0..cur_len], sl, sc, st[0].utf8_pos);
+                    let b1: i64 = ls_pos_to_byte_enc(text[0..cur_len], el, ec, st[0].utf8_pos);
+                    if b0 > b1 || b1 > cur_len { valid = false; break; }
+                    let next_len: i64 = ls_apply_ranged_edit(b[..], source_at, mut text[..], cur_len, b0, b1);
+                    if next_len < 0 { valid = false; break; }
+                    cur_len = next_len;
+                } else {
+                    cur_len = j_decode(b[..], source_at, mut text[..]);
+                    have_buf = true;
+                }
+                let after: i64 = j_ws(b[..], j_value_end(b[..], elem, 0));
+                if b[after] == ']' { break; }
+                if b[after] != ',' { valid = false; break; }
+                elem = j_ws(b[..], after + 1);
+            }
+            if !valid || !have_buf { return 0; }
+            docs[slot].version = version;
+            st[0].next_gen = st[0].next_gen + 1;
+            docs[slot].gen = st[0].next_gen;
+            ls_snap_invalidate_doc(mut snaps[..], docs[slot].doc_id, mut st[..]);
+            ls_doc_put_text(slot, text[0..cur_len], mut docs[..], mut doc_buf[..], mut st[..]);
+            let uri_end: i64 = j_string_end(b[..], uri);
+            proj_snap_invalidate_path(mut snaps[..], pp_files[..], pp_pstr[..], b[uri..uri_end], mut st[..]);
+            let mut routed: [64]bool = [false; 64];
+            if proj_publish_diags(mut out[..], b[uri..uri_end], version, text[0..cur_len], true,
+                                  mut st[..], proj_cfg[..], docs[..], names[..], doc_buf[..],
+                                  mut pub_uris[..], mut pub_lens[..], mut pub_keys[..], mut npub[..], false, mut routed[..]) == 0 {
+                ls_publish(mut out[..], b[..], uri, version, text[0..cur_len], true, st[0].general, st[0].utf8_pos);
+            }
+            routed[slot] = true;
+            proj_refresh_open_programs(mut out[..], b[uri..uri_end], true, mut routed[..], mut st[..], proj_cfg[..], docs[..], names[..], doc_buf[..],
+                                       snaps[..], pp_files[..], pp_pstr[..],
+                                       mut pub_uris[..], mut pub_lens[..], mut pub_keys[..], mut npub[..]);
+            return 0;
+        }
+        if j_is(b[..], method, "textDocument/didSave") {
+            let slot: i64 = ls_doc_find(b[..], uri, docs[..], names[..], st[0].docs);
+            if slot < 0 { return 0; }
+            let save_uri_end: i64 = j_string_end(b[..], uri);
+            proj_snap_invalidate_path(mut snaps[..], pp_files[..], pp_pstr[..], b[uri..save_uri_end], mut st[..]);
+            let save_txt: i64 = j_get(b[..], params, "text");
+            if save_txt >= 0 && b[save_txt] == 34 {
+                let used: i64 = j_decode(b[..], save_txt, mut text[..]);
+                st[0].next_gen = st[0].next_gen + 1;
+                docs[slot].gen = st[0].next_gen;
+                ls_snap_invalidate_doc(mut snaps[..], docs[slot].doc_id, mut st[..]);
+                ls_doc_put_text(slot, text[0..used], mut docs[..], mut doc_buf[..], mut st[..]);
+                let uri_end: i64 = j_string_end(b[..], uri);
+                let mut routed: [64]bool = [false; 64];
+                if proj_publish_diags(mut out[..], b[uri..uri_end], docs[slot].version, text[0..used], true,
+                                      mut st[..], proj_cfg[..], docs[..], names[..], doc_buf[..],
+                                      mut pub_uris[..], mut pub_lens[..], mut pub_keys[..], mut npub[..], false, mut routed[..]) == 0 {
+                    ls_publish(mut out[..], b[..], uri, docs[slot].version, text[0..used], true, st[0].general, st[0].utf8_pos);
+                }
+                routed[slot] = true;
+                proj_refresh_open_programs(mut out[..], b[uri..uri_end], false, mut routed[..], mut st[..], proj_cfg[..], docs[..], names[..], doc_buf[..],
+                                           snaps[..], pp_files[..], pp_pstr[..],
+                                           mut pub_uris[..], mut pub_lens[..], mut pub_keys[..], mut npub[..]);
+                return 0;
+            }
+            return 0;
+        }
+        if j_is(b[..], method, "textDocument/didClose") {
+            ls_ov_del(mut ov_hashes[..], ls_uri_hash(b[..], uri));
+            let slot: i64 = ls_doc_find(b[..], uri, docs[..], names[..], st[0].docs);
+            if slot >= 0 { ls_snap_invalidate_doc(mut snaps[..], docs[slot].doc_id, mut st[..]); }
+            let close_uri_end: i64 = j_string_end(b[..], uri);
+            proj_snap_invalidate_path(mut snaps[..], pp_files[..], pp_pstr[..], b[uri..close_uri_end], mut st[..]);
+            let version: i64 = ls_doc_close(b[..], uri, mut docs[..], mut names[..], mut doc_buf[..], mut st[..]);
+            ls_publish(mut out[..], b[..], uri, version, text[0..0], false, st[0].general, st[0].utf8_pos);
+            // H4: refresh ALL remaining open project documents against disk fallback after overlay removal
+            let mut close_routed: [64]bool = [false; 64];
+            let mut dk: i64 = 0;
+            while dk < st[0].docs {
+                let u0: i64 = dk * ls_max_doc_uri();
+                let ulen: i64 = docs[dk].uri_len;
+                let b0: i64 = docs[dk].text_off;
+                let l0: i64 = docs[dk].text_len;
+                proj_publish_diags(mut out[..], names[u0..u0 + ulen], docs[dk].version, doc_buf[b0..b0 + l0], docs[dk].has_text,
+                                   mut st[..], proj_cfg[..], docs[..], names[..], doc_buf[..],
+                                   mut pub_uris[..], mut pub_lens[..], mut pub_keys[..], mut npub[..], false, mut close_routed[..]);
+                dk = dk + 1;
+            }
+            return 0;
+        }
+    }
+    if id >= 0 {
+        if j_is(b[..], method, "textDocument/documentSymbol") || j_is(b[..], method, "$/bag/semanticRecords") {
+            let mut skind: i64 = 1;
+            if j_is(b[..], method, "$/bag/semanticRecords") {
+                if !st[0].qual_mode {
+                    return ls_send_error(mut out[..], b[..], id, 0 - 32601, "Method not found");
+                }
+                skind = 4;
+            }
+            if doc < 0 || uri < 0 || b[uri] != 34 {
+                return ls_send_error(mut out[..], b[..], id, 0 - 32602, "Missing textDocument");
+            }
+            // FA-01: Production internal-error guard (PROTOCOL.md -32603; session continues).
+            // Qualification-only `qualForceInternalError` feeds the exact same negative-status path.
+            let mut hrc: i64 = 0 - 1;
+            if !(st[0].qual_mode && st[0].qual_force_internal_err) {
+                let slot: i64 = ls_doc_find(b[..], uri, docs[..], names[..], st[0].docs);
+                let mut has_ft: bool = false;
+                let mut base: i64 = 0;
+                let mut slen: i64 = 0;
+                if slot >= 0 && docs[slot].has_text {
+                    has_ft = true;
+                    base = docs[slot].text_off;
+                    slen = docs[slot].text_len;
+                }
+                // A10.7 (R2-01): enforce -32803 for overflowed / text-store-exhausted open docs BEFORE proj_sem_query
+                if !has_ft {
+                    if slot >= 0 {
+                        return ls_send_error(mut out[..], b[..], id, 0 - 32803, "open document text exceeds server open-text store budget");
+                    }
+                    if ls_ov_has(ov_hashes[..], ls_uri_hash(b[..], uri)) {
+                        return ls_send_error(mut out[..], b[..], id, 0 - 32803, "open document exceeds server 64-document table limit");
+                    }
+                }
+                let prc: i64 = proj_sem_query(mut out[..], b[..], id, uri, doc_buf[base..base + slen], has_ft, skind, 0, 0,
+                                              mut st[..], proj_cfg[..], docs[..], names[..], doc_buf[..],
+                                              mut snaps[..], mut pused[..],
+                                              mut p_sd[..], mut p_dm[..], mut p_didx[..],
+                                              mut p_sr[..], mut p_ridx[..], mut p_rmax[..],
+                                              mut p_tn[..], mut p_tni[..], mut p_sigs[..], mut p_lines[..],
+                                              mut pp_files[..], mut pp_segs[..], mut pp_pstr[..], mut pp_osrc[..]);
+                if prc >= 0 {
+                    hrc = prc;
+                } else if !has_ft {
+                    hrc = ls_send_result(mut out[..], b[..], id, "[]");
+                } else {
+                    hrc = ls_sem_query(mut out[..], b[..], id, uri, doc_buf[base..base + slen], skind, 0, 0,
+                                       docs[slot].doc_id, docs[slot].version, docs[slot].gen,
+                                       mut st[..], mut snaps[..], mut pused[..],
+                                       mut p_sd[..], mut p_dm[..], mut p_didx[..],
+                                       mut p_sr[..], mut p_ridx[..], mut p_rmax[..],
+                                       mut p_tn[..], mut p_tni[..], mut p_sigs[..], mut p_lines[..],
+                                       mut pp_files[..], mut pp_segs[..], mut pp_pstr[..], mut pp_osrc[..]);
+                }
+            }
+            if hrc < 0 {
+                write_stderr("bag-lsp-native: internal error while handling request\n");
+                return ls_send_error(mut out[..], b[..], id, 0 - 32603, "Internal error");
+            }
+            return hrc;
+        }
+        if j_is(b[..], method, "baglang/context") {
+            if doc < 0 || uri < 0 || b[uri] != 34 {
+                return ctx_send_error(mut out[..], b[..], id, "no source files specified for compilation context");
+            }
+            let slot: i64 = ls_doc_find(b[..], uri, docs[..], names[..], st[0].docs);
+            let mut has_ft: bool = false;
+            let mut base: i64 = 0;
+            let mut slen: i64 = 0;
+            if slot >= 0 && docs[slot].has_text {
+                has_ft = true;
+                base = docs[slot].text_off;
+                slen = docs[slot].text_len;
+            }
+            // FA continuation (RA-02): R2-01 forbids disk fallback for overflowed open documents;
+            // apply the same -32803 checks as documentSymbol/hover before composing the context.
+            if !has_ft {
+                if slot >= 0 {
+                    return ls_send_error(mut out[..], b[..], id, 0 - 32803, "open document text exceeds server open-text store budget");
+                }
+                if ls_ov_has(ov_hashes[..], ls_uri_hash(b[..], uri)) {
+                    return ls_send_error(mut out[..], b[..], id, 0 - 32803, "open document exceeds server 64-document table limit");
+                }
+            }
+            return proj_send_context(mut out[..], b[..], id, uri, doc_buf[base..base + slen], has_ft,
+                                     st[..], proj_cfg[..], docs[..], names[..], doc_buf[..]);
+        }
+        if j_is(b[..], method, "textDocument/definition") || j_is(b[..], method, "textDocument/hover") {
+            let pos: i64 = j_get(b[..], params, "position");
+            if doc < 0 || uri < 0 || b[uri] != 34 || pos < 0 || b[pos] != '{' {
+                return ls_send_error(mut out[..], b[..], id, 0 - 32602, "Missing textDocument or position");
+            }
+            let qline: i64 = j_int(b[..], j_get(b[..], pos, "line"));
+            let qcol: i64 = j_int(b[..], j_get(b[..], pos, "character"));
+            if qline < 0 || qcol < 0 {
+                return ls_send_result(mut out[..], b[..], id, "null");
+            }
+            // FA-01: Production internal-error guard (PROTOCOL.md -32603; session continues).
+            // Qualification-only `qualForceInternalError` feeds the exact same negative-status path.
+            let mut hrc: i64 = 0 - 1;
+            if !(st[0].qual_mode && st[0].qual_force_internal_err) {
+                let slot: i64 = ls_doc_find(b[..], uri, docs[..], names[..], st[0].docs);
+                let mut has_ft: bool = false;
+                let mut base: i64 = 0;
+                let mut slen: i64 = 0;
+                if slot >= 0 && docs[slot].has_text {
+                    has_ft = true;
+                    base = docs[slot].text_off;
+                    slen = docs[slot].text_len;
+                }
+                // A10.7 (R2-01): enforce -32803 for overflowed / text-store-exhausted open docs BEFORE proj_sem_query
+                if !has_ft {
+                    if slot >= 0 {
+                        return ls_send_error(mut out[..], b[..], id, 0 - 32803, "open document text exceeds server open-text store budget");
+                    }
+                    if ls_ov_has(ov_hashes[..], ls_uri_hash(b[..], uri)) {
+                        return ls_send_error(mut out[..], b[..], id, 0 - 32803, "open document exceeds server 64-document table limit");
+                    }
+                }
+                let mut qkind: i64 = 2;
+                if j_is(b[..], method, "textDocument/hover") { qkind = 3; }
+                let prc: i64 = proj_sem_query(mut out[..], b[..], id, uri, doc_buf[base..base + slen], has_ft, qkind, qline, qcol,
+                                              mut st[..], proj_cfg[..], docs[..], names[..], doc_buf[..],
+                                              mut snaps[..], mut pused[..],
+                                              mut p_sd[..], mut p_dm[..], mut p_didx[..],
+                                              mut p_sr[..], mut p_ridx[..], mut p_rmax[..],
+                                              mut p_tn[..], mut p_tni[..], mut p_sigs[..], mut p_lines[..],
+                                              mut pp_files[..], mut pp_segs[..], mut pp_pstr[..], mut pp_osrc[..]);
+                if prc >= 0 {
+                    hrc = prc;
+                } else if !has_ft {
+                    hrc = ls_send_result(mut out[..], b[..], id, "null");
+                } else {
+                    hrc = ls_sem_query(mut out[..], b[..], id, uri, doc_buf[base..base + slen], qkind, qline, qcol,
+                                       docs[slot].doc_id, docs[slot].version, docs[slot].gen,
+                                       mut st[..], mut snaps[..], mut pused[..],
+                                       mut p_sd[..], mut p_dm[..], mut p_didx[..],
+                                       mut p_sr[..], mut p_ridx[..], mut p_rmax[..],
+                                       mut p_tn[..], mut p_tni[..], mut p_sigs[..], mut p_lines[..],
+                                       mut pp_files[..], mut pp_segs[..], mut pp_pstr[..], mut pp_osrc[..]);
+                }
+            }
+            if hrc < 0 {
+                write_stderr("bag-lsp-native: internal error while handling request\n");
+                return ls_send_error(mut out[..], b[..], id, 0 - 32603, "Internal error");
+            }
+            return hrc;
+        }
+        return ls_send_error(mut out[..], b[..], id, 0 - 32601, "Method not found");
+    }
+    return 0;
+}
+
+// PROTOCOL.md: an `id` must be a JSON string, integer (no fraction/exponent), or null (W6, D-35).
+fn ls_valid_id(b: []u8, id: i64) -> bool {
+    if b[id] == 34 { return true; }
+    if b[id] == 'n' { return true; }
+    if b[id] == 't' || b[id] == 'f' || b[id] == '[' || b[id] == '{' { return false; }
+    let end: i64 = j_value_end(b[..], id, 0);
+    if end <= id { return false; }
+    let mut k: i64 = id;
+    if b[k] == '-' { k = k + 1; }
+    if k >= end { return false; }
+    while k < end {
+        if b[k] < '0' || b[k] > '9' { return false; }
+        k = k + 1;
+    }
+    return true;
+}
+
+fn ls_probe_general_heap() -> bool {
+    // Probe 48 MiB (F-03): guarantees >= 48 MiB available before committing to ~29.3 MiB general-profile pools.
+    let mut probe: own []u8 = alloc [0; 50331648] else e { return false; }
+    drop probe;
+    return true;
+}
+
+fn main() -> i64 {
+    let gen_heap: bool = ls_probe_general_heap();
+    let mut frame_cap: i64 = ls_frame_cap();
+    let mut text_cap: i64 = source_limit() + 1;
+    let mut doc_cap: i64 = ls_doc_buf_cap();
+    let mut p_dcap: i64 = 6400;
+    let mut p_rcap: i64 = 20480;
+    let mut p_tcap: i64 = 512;
+    let mut p_scap: i64 = 327680;
+    let mut p_lcap: i64 = 16384;
+    let mut pp_fcap: i64 = 64;
+    let mut pp_gcap: i64 = 4096;
+    let mut pp_pscap: i64 = 32768;
+    let mut pp_oscap: i64 = 262144;
+    if gen_heap {
+        // A6.3/A6.7 explicitly budgeted general-profile pools (~24 MiB snapshots + 4 MiB doc store).
+        // Keep permanent frame buffer at 2 MiB; frames in (2 MiB, 16 MiB] are allocated on demand.
+        frame_cap = ls_frame_cap();
+        text_cap = 2097153;
+        doc_cap = 4194304;
+        p_dcap = 65536;
+        p_rcap = 163840;
+        p_tcap = 8192;
+        p_scap = 2621440;
+        p_lcap = 131072;
+        pp_fcap = 256;
+        pp_gcap = 32768;
+        pp_pscap = 262144;
+        pp_oscap = 2621440;
+    }
+    let mut frame: own []u8 = alloc [0; frame_cap] else e1 { return 2; }
+    let mut out: own []u8 = alloc [0; ls_out_cap()] else e2 { return 2; }
+    let mut text: own []u8 = alloc [0; text_cap] else e3 { return 2; }
+    let mut names: own []u8 = alloc [0; ls_max_docs() * ls_max_doc_uri()] else e4 { return 2; }
+    let mut doc_buf: own []u8 = alloc [0; doc_cap] else e6 { return 2; }
+    let mut docs: own []LsDoc = alloc [LsDoc { doc_id: 0, gen: 0, uri_len: 0, version: 0, text_off: 0, text_len: 0, has_text: false }; ls_max_docs()] else e5 { return 2; }
+    let mut snaps: own []SnapMeta = alloc [empty_snap_meta(); ls_max_snaps()] else e7 { return 2; }
+    let mut pused: [1]SnapPoolUsed = [SnapPoolUsed { decls: 0, refs: 0, tns: 0, sigs: 0, lines: 0, files: 0, segs: 0, pstr: 0, osrc: 0 }];
+    let mut p_sd: own []SemDecl = alloc [empty_sem_decl(); p_dcap] else e8 { return 2; }
+    let mut p_dm: own []SnapDeclMeta = alloc [empty_snap_dmeta(); p_dcap] else e9 { return 2; }
+    let mut p_didx: own []i64 = alloc [0; p_dcap] else e10 { return 2; }
+    let mut p_sr: own []SemRef = alloc [empty_sem_ref(); p_rcap] else e11 { return 2; }
+    let mut p_ridx: own []i64 = alloc [0; p_rcap] else e12 { return 2; }
+    let mut p_rmax: own []i64 = alloc [0; p_rcap] else e13 { return 2; }
+    let mut p_tn: own []TName = alloc [empty_tname(); p_tcap] else e14 { return 2; }
+    let mut p_tni: own []i64 = alloc [0; p_tcap * 2] else e15 { return 2; }
+    let mut p_sigs: own []u8 = alloc [0; p_scap] else e16 { return 2; }
+    let mut p_lines: own []i64 = alloc [0; p_lcap] else e17 { return 2; }
+    let mut pp_files: own []ProjFile = alloc [empty_proj_file(); pp_fcap] else e18 { return 2; }
+    let mut pp_segs: own []SrcMapSeg = alloc [empty_src_seg(); pp_gcap] else e19 { return 2; }
+    let mut pp_pstr: own []u8 = alloc [0; pp_pscap] else e20 { return 2; }
+    let mut pp_osrc: own []u8 = alloc [0; pp_oscap] else e21 { return 2; }
+    let mut proj_cfg: own []u8 = alloc [0; 2048] else e22 { return 2; }
+    let mut pub_uris: own []u8 = alloc [0; 64 * 1024] else e23 { return 2; }
+    let mut pub_lens: [64]i64 = [0; 64];
+    let mut pub_keys: [64]i64 = [0; 64];
+    let mut npub: [1]i64 = [0];
+    let mut ov_hashes: [64]i64 = [0; 64];
+    let mut st: [1]LsState = [LsState {
+        initialized: false, shutting_down: false, general: false, general_heap: gen_heap, prof_override: 0, qual_mode: false,
+        qual_force_hash: false, qual_force_internal_err: false,
+        utf8_pos: false, exit_status: 0 - 1, frame_len: 0, docs: 0, doc_buf_used: 0,
+        next_doc_id: 0, next_gen: 0, lru_clock: 0, sem_analyses: 0,
+        snap_hits: 0, snap_misses: 0, snap_evictions: 0, snap_invalidations: 0,
+        proj_mode: 0, proj_path_len: 0, proj_target_len: 0, allow_files: true,
+        proj_analyses: 0, proj_snap_hits: 0, proj_snap_misses: 0,
+        pub_diags_analyses: 0, pub_refresh_skipped: 0
+    }];
+    loop {
+        let status: i64 = ls_read_header(mut st[..]);
+        if status == 1 {
+            if st[0].shutting_down { return 0; }
+            return 1;
+        }
+        if status == 2 {
+            write_stderr("bag-lsp-native: broken frame; ending the session\n");
+            return 1;
+        }
+        let flen: i64 = st[0].frame_len;
+        if flen <= len(frame) {
+            if !ls_read_exact(mut frame[..], flen) {
+                write_stderr("bag-lsp-native: broken frame; ending the session\n");
+                return 1;
+            }
+            let nlen: i64 = j_normalize(mut frame[0..flen]);
+            ls_handle(frame[0..nlen], mut out[..], mut text[..], mut docs[..], mut names[..], mut doc_buf[..], mut st[..],
+                      mut proj_cfg[..], mut pub_uris[..], mut pub_lens[..], mut pub_keys[..], mut npub[..],
+                      mut ov_hashes[..],
+                      mut snaps[..], mut pused[..], mut p_sd[..], mut p_dm[..], mut p_didx[..],
+                      mut p_sr[..], mut p_ridx[..], mut p_rmax[..], mut p_tn[..], mut p_tni[..], mut p_sigs[..], mut p_lines[..],
+                      mut pp_files[..], mut pp_segs[..], mut pp_pstr[..], mut pp_osrc[..]);
+        } else if !st[0].general_heap {
+            if !ls_drain_stdin(mut frame[..], flen) {
+                write_stderr("bag-lsp-native: broken frame; ending the session\n");
+                return 1;
+            }
+            ls_send_error(mut out[..], frame[0..0], 0 - 1, 0 - 32803, "message exceeds bounded profile 2 MiB frame limit");
+            continue;
+        } else {
+            let mut big_frame: own []u8 = alloc [0; flen] else e_bf {
+                if !ls_drain_stdin(mut frame[..], flen) {
+                    write_stderr("bag-lsp-native: broken frame; ending the session\n");
+                    return 1;
+                }
+                ls_send_error(mut out[..], frame[0..0], 0 - 1, 0 - 32803, "message exceeds server memory budget");
+                continue;
+            }
+            if !ls_read_exact(mut big_frame[..], flen) {
+                drop big_frame;
+                write_stderr("bag-lsp-native: broken frame; ending the session\n");
+                return 1;
+            }
+            let big_nlen: i64 = j_normalize(mut big_frame[0..flen]);
+            ls_handle(big_frame[0..big_nlen], mut out[..], mut text[..], mut docs[..], mut names[..], mut doc_buf[..], mut st[..],
+                      mut proj_cfg[..], mut pub_uris[..], mut pub_lens[..], mut pub_keys[..], mut npub[..],
+                      mut ov_hashes[..],
+                      mut snaps[..], mut pused[..], mut p_sd[..], mut p_dm[..], mut p_didx[..],
+                      mut p_sr[..], mut p_ridx[..], mut p_rmax[..], mut p_tn[..], mut p_tni[..], mut p_sigs[..], mut p_lines[..],
+                      mut pp_files[..], mut pp_segs[..], mut pp_pstr[..], mut pp_osrc[..]);
+            drop big_frame;
+        }
+        if st[0].exit_status >= 0 { return st[0].exit_status; }
+    }
+}

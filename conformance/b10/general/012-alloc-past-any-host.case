@@ -1,0 +1,13 @@
+// case: b10-general-alloc-past-any-host
+// expect: return 7
+// profile: general
+// spec: proposed ADR-0026; docs/spec/B10-GENERAL.md
+// why: a count past the i64 range is Alloc.EXHAUSTED, the old owner intact
+// ---
+fn main() -> i64 {
+    let keep: own []u8 = alloc [7; 1] else e0 { return 0 - 1; }
+    let n: size = 9223372036854775809;
+    let big: own []u8 = alloc [0; n] else e { return keep[0] as i64; }
+    drop big;
+    return 0;
+}

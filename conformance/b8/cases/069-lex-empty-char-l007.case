@@ -1,0 +1,5 @@
+// case: b8-069
+// expect: reject L007
+// spec: B8-CORE §2.3
+// ---
+fn main() -> i64 { let c: u8 = ''; return 0; }

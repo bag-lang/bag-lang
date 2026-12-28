@@ -1,0 +1,12 @@
+// case: b302-090
+// expect: reject T003
+// spec: B3-02 §4.7
+// why: an owner name is not a slice argument: write x[..]
+// ---
+fn f(s: []u8) -> i64 {
+    return len(s);
+}
+fn main() -> i64 {
+    let x: own []u8 = alloc [1; 2] else e { return 99; }
+    return f(x);
+}

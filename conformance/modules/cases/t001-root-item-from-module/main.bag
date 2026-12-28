@@ -1,0 +1,3 @@
+use a;
+fn secret() -> i64 { return 1; }
+fn main() -> i64 { return a::f(); }

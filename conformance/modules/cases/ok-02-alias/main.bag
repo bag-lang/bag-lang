@@ -1,0 +1,2 @@
+use lib as l;
+fn main() -> i64 { return l::one() + 1; }

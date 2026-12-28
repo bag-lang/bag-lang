@@ -1,0 +1,228 @@
+// B-04 window conformance program, built with --allow window,clock and driven
+// by tools/io/window_conformance.py. It opens a W x H window (W, H and the
+// title come on stdin), presents frame 0, says "F 0", then polls: every event
+// becomes a line "E <kind> <key>"; a KEY_DOWN of SPACE presents the next
+// frame ("F n"); CLOSE_REQUESTED closes the window and returns the frame count.
+// Pixel (x, y) of frame n is 0x00RRGGBB with R = x * 8 + n, G = y * 8, B = 255 - x - y
+// (each byte mod 256), so a reader can check every pixel of every frame.
+//
+// Error probes (stdin first byte 'e'): each line "P <name> <result>" with the
+// primitive's result (-k: category k), then return 0.
+//
+// Lifecycle (first byte r, t or x): open a 2 x 2 window, say "O", read one byte,
+// then return 7 with the window open (r), trap (t), or write until standard
+// output fails (x, exit 4 once the harness has closed the pipe).
+//
+// Queue (first byte q): open, say "O", read one byte while the harness posts
+// messages, then drain in polls of 5 events: "E <kind> <key>" each, "N <count>".
+//
+// Modal (first byte m, #118): open a 64 x 40 window (with room in its title bar), say "O", then every 2 ms poll, say
+// "E <kind> <key>" per event, present, and say "T <n>": the harness times these lines while
+// Windows moves or sizes the window. CLOSE_REQUESTED closes the window, says "C", returns 0.
+
+fn put_dec(v: i64) -> i64 {
+    let mut d: [20]u8 = [0; 20];
+    let mut n: i64 = 0;
+    let mut x: i64 = v;
+    if x < 0 {
+        write_stdout("-");
+        x = 0 - x;
+    }
+    loop {
+        d[19 - n] = (48 + x % 10) as u8;
+        n = n + 1;
+        x = x / 10;
+        if x == 0 { break; }
+    }
+    write_stdout(d[20 - n..20]);
+    return 0;
+}
+
+fn probe(name: []u8, r: i64) -> i64 {
+    write_stdout("P ");
+    write_stdout(name[..]);
+    write_stdout(" ");
+    put_dec(r);
+    write_stdout("\n");
+    return 0;
+}
+
+fn fill(px: []mut u32, w: i64, h: i64, n: i64) -> i64 {
+    let mut y: i64 = 0;
+    while y < h {
+        let mut x: i64 = 0;
+        while x < w {
+            let r: i64 = (x * 8 + n) % 256;
+            let g: i64 = (y * 8) % 256;
+            let b: i64 = ((255 - x - y) % 256 + 256) % 256;
+            px[y * w + x] = (r * 65536 + g * 256 + b) as u32;
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    return 0;
+}
+
+fn kind_no(k: EventKind) -> i64 {
+    match k {
+        EventKind.KEY_DOWN => { return 0; }
+        EventKind.KEY_UP => { return 1; }
+        EventKind.CLOSE_REQUESTED => { return 2; }
+        EventKind.FOCUS_LOST => { return 3; }
+    }
+}
+
+fn read_i64(h: []mut u8) -> i64 {
+    if read_stdin(mut h[0..4]) != 4 { return 0 - 1; }
+    return (h[0] as i64) + (h[1] as i64) * 256 + (h[2] as i64) * 65536 + (h[3] as i64) * 16777216;
+}
+
+fn errors() -> i64 {
+    let mut one: [4]u32 = [0; 4];
+    let mut raw: [8]u8 = [0; 8];
+    probe("present-closed", sys_window_present(one[..]));
+    probe("poll-closed", sys_window_poll(mut raw[..]));
+    probe("close-closed", sys_window_close());
+    probe("open-zero", sys_window_open(0, 10, "x"));
+    probe("open-negative", sys_window_open(10, 0 - 1, "x"));
+    probe("open-too-wide", sys_window_open(4097, 10, "x"));
+    probe("open-nul-title", sys_window_open(2, 2, "a\0b"));
+    probe("open-bad-utf8", sys_window_open(2, 2, "\xff\xfe"));
+    probe("open-surrogate", sys_window_open(2, 2, "\xed\xa0\x80"));
+    probe("open-overlong", sys_window_open(2, 2, "\xc0\x80"));
+    // The next byte would complete the character: a check that runs past the slice finds it valid.
+    let cut: [5]u8 = [97, 98, 226, 130, 172];
+    probe("open-truncated", sys_window_open(2, 2, cut[0..4]));
+    probe("open-above-range", sys_window_open(2, 2, "\xf4\x90\x80\x80"));
+    probe("open", sys_window_open(2, 2, "bag-wincheck-errors"));
+    probe("open-again", sys_window_open(2, 2, "x"));
+    probe("present-short", sys_window_present(one[0..3]));
+    probe("present", sys_window_present(one[..]));
+    probe("poll-zero", sys_window_poll(mut raw[0..0]));
+    probe("close", sys_window_close());
+    probe("close-again", sys_window_close());
+    probe("poll-odd-closed", sys_window_poll(mut raw[0..3]));
+    probe("reopen", sys_window_open(2, 2, "bag-wincheck-errors"));
+    probe("poll-odd", sys_window_poll(mut raw[0..3]));
+    probe("reclose", sys_window_close());
+    return 0;
+}
+
+fn lifecycle(how: u8) -> i64 {
+    let mut one: [1]u8 = [0];
+    let r: i64 = window_open(2, 2, "bag-wincheck-lifecycle") else e0 { return 93; }
+    write_stdout("O\n");
+    read_stdin(mut one[..]);
+    if how == 'r' { return 7 + r; }
+    if how == 't' { return 1 / r; }
+    let fill_out: [4096]u8 = ['.'; 4096];
+    loop {
+        write_stdout(fill_out[..]);
+    }
+}
+
+fn queue() -> i64 {
+    let mut one: [1]u8 = [0];
+    let r: i64 = window_open(2, 2, "bag-wincheck-queue") else e0 { return 93; }
+    write_stdout("O\n");
+    read_stdin(mut one[..]);
+    let mut ev: [5]Event = [Event { kind: EventKind.KEY_DOWN, key: Key.NONE }; 5];
+    let mut total: i64 = 0;
+    loop {
+        let k: i64 = window_poll(mut ev[..]) else e1 { return 95; }
+        if k == 0 { break; }
+        let mut j: i64 = 0;
+        while j < k {
+            write_stdout("E ");
+            put_dec(kind_no(ev[j].kind));
+            write_stdout(" ");
+            put_dec(ev[j].key as i64);
+            write_stdout("\n");
+            j = j + 1;
+        }
+        total = total + k;
+    }
+    write_stdout("N ");
+    put_dec(total);
+    write_stdout("\n");
+    let ok: i64 = window_close() else e2 { return 96; }
+    return r + ok;
+}
+
+fn modal() -> i64 {
+    let px: [2560]u32 = [255; 2560];
+    let r: i64 = window_open(64, 40, "bag-wincheck-modal") else e0 { return 93; }
+    write_stdout("O\n");
+    let mut ev: [16]Event = [Event { kind: EventKind.KEY_DOWN, key: Key.NONE }; 16];
+    let mut n: i64 = r;
+    loop {
+        let k: i64 = window_poll(mut ev[..]) else e1 { return 95; }
+        let mut j: i64 = 0;
+        while j < k {
+            write_stdout("E ");
+            put_dec(kind_no(ev[j].kind));
+            write_stdout(" ");
+            put_dec(ev[j].key as i64);
+            write_stdout("\n");
+            if ev[j].kind == EventKind.CLOSE_REQUESTED {
+                let ok_e2: i64 = window_close() else e2 { return 96; }
+                write_stdout("C\n");
+                return ok_e2;
+            }
+            j = j + 1;
+        }
+        let ok_e3: i64 = window_present(px[..]) else e3 { return 97; }
+        write_stdout("T ");
+        put_dec(n + ok_e3);
+        write_stdout("\n");
+        n = n + 1;
+        sleep_until_ns(clock_ns() + 2000000);
+    }
+}
+
+fn main() -> i64 {
+    let mut h: [8]u8 = [0; 8];
+    if read_stdin(mut h[0..1]) != 1 { return 90; }
+    if h[0] == 'e' { return errors(); }
+    if h[0] == 'q' { return queue(); }
+    if h[0] == 'm' { return modal(); }
+    if h[0] == 'r' || h[0] == 't' || h[0] == 'x' { return lifecycle(h[0]); }
+    let w: i64 = read_i64(mut h[..]);
+    let ht: i64 = read_i64(mut h[..]);
+    let mut title: [64]u8 = [0; 64];
+    let tl: i64 = read_i64(mut h[..]);
+    if w <= 0 || ht <= 0 || tl < 0 || tl > 64 || read_stdin(mut title[0..tl]) != tl { return 91; }
+    let mut px: own []u32 = alloc [0; w * ht] else e0 { return 92; }
+    let r: i64 = window_open(w, ht, title[0..tl]) else e1 { drop px; write_stdout("open failed\n"); return 93; }
+    let mut n: i64 = 0;
+    fill(mut px[..], w, ht, n);
+    let ok_e2: i64 = window_present(px[..]) else e2 { drop px; return 94; }
+    write_stdout("F 0\n");
+    let mut ev: [16]Event = [Event { kind: EventKind.KEY_DOWN, key: Key.NONE }; 16];
+    loop {
+        let k: i64 = window_poll(mut ev[..]) else e3 { drop px; return 95; }
+        let mut j: i64 = 0;
+        while j < k {
+            write_stdout("E ");
+            put_dec(kind_no(ev[j].kind));
+            write_stdout(" ");
+            put_dec(ev[j].key as i64);
+            write_stdout("\n");
+            if ev[j].kind == EventKind.CLOSE_REQUESTED {
+                let ok_e4: i64 = window_close() else e4 { drop px; return 96; }
+                drop px;
+                return n + r;
+            }
+            if ev[j].kind == EventKind.KEY_DOWN && ev[j].key == Key.SPACE {
+                n = n + 1;
+                fill(mut px[..], w, ht, n);
+                let ok_e5: i64 = window_present(px[..]) else e5 { drop px; return 97; }
+                write_stdout("F ");
+                put_dec(n);
+                write_stdout("\n");
+            }
+            j = j + 1;
+        }
+        sleep_until_ns(clock_ns() + 2000000);
+    }
+}

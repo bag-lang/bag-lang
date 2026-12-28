@@ -1,0 +1,2767 @@
+// Static checker (B8-03b): compiler/src/checker.cpp, rule for rule and in the
+// same order, so that the first diagnostic (code and position) is the one
+// bagc reports. Each function returns as soon as CheckState.err is set; a
+// failed rule records the first diagnostic and returns -1 (or a dummy value).
+//
+// Names are interned once (Sym, through an open-addressing hash table in wk),
+// so that every lookup of an item or a local is a hash probe. Locals live in
+// their name's Sym: B1-CORE §5.3 forbids shadowing, so at most one binding of
+// a name is visible at any point, and a scope stack in wk switches them off
+// at the end of their block. Expression types are recorded in Node.ty (bagc's
+// TypeTable), for the ownership pass and for lowering.
+//
+// Call depth (B1-CORE §7.10): at most three calls per level of expression
+// nesting (value -> call -> argument -> value), two per block level.
+
+struct Sym {
+    start: i64,
+    end: i64,
+    item_kind: i64,  // 0 none, 1 function, 2 error, 3 struct, 4 enum
+    item: i64,       // the declaring node; built-ins: -1 Alloc, -2/-3/-4 read_stdin/write_stdout/write_stderr,
+                     // -5 .. -15 the B8-CORE §4.9 host primitives (ids 4 .. 14; functions only when allowed)
+    item_decl: i64,  // N3: SemDecl index of top-level item or built-in, else -1
+    local_on: bool,  // a visible local (parameter, let, for or let-else binding)
+    local_mut: bool,
+    local_ty: i64,
+    local_decl: i64, // N3: SemDecl index of currently visible local, else -1
+    size: i64,       // struct: its abstract size once computed (B8 §4.3), else -1
+    active: bool,    // struct sizing: on the stack
+    slot: i64,       // ownership: owner index while the name is a visible owner, else -1
+    index: i64,      // lowering: a function's position, or a struct's id (ADR-0024 D1)
+    lslot: i64,      // lowering: the IR slot bound to the name, or -1
+    uses: i64        // lowering: slots named after it so far in the function (unique names)
+}
+
+fn empty_sym() -> Sym {
+    return Sym { start: 0 - 1, end: 0 - 1, item_kind: 0, item: 0, item_decl: 0 - 1,
+                 local_on: false, local_mut: false, local_ty: 0, local_decl: 0 - 1,
+                 size: 0 - 1, active: false, slot: 0 - 1,
+                 index: 0 - 1, lslot: 0 - 1, uses: 0 };
+}
+
+// wk layout: [0, hsize) the name hash table (sym id or -1); [sc0, sc0 + sc_cap)
+// the scope stack of declared syms; [st0, st0 + 2 * st_cap) the struct sizing
+// stack; [ps0, ps0 + 2 * ps_size) the match pattern set (generation, value bits);
+// [mt0, mt0 + 3 * mt_size) the variant table (enum or error sym, variant node, ordinal; -1 when empty).
+struct CheckState {
+    err: i64,
+    err_pos: i64,
+    loops: i64,
+    fn_node: i64,
+    nsyms: i64,
+    sym_cap: i64,
+    hsize: i64,
+    sc0: i64,
+    nscope: i64,
+    sc_cap: i64,
+    st0: i64,
+    st_cap: i64,
+    ps0: i64,
+    ps_size: i64,
+    ps_gen: i64,
+    ps_count: i64,
+    tnames: i64,
+    mt0: i64,
+    mt_size: i64,
+    allowed: i64,    // B8-CORE §4.9: the host services the build allows (1 files, 2 clock, 4 console, 8 window, 16 foreign)
+    general: bool,   // ADR-0026 (proposed)
+    library: bool    // B5 (proposed, A2): embedded library build (no main required, stdio/host services disallowed)
+}
+
+// ADR-0026: not a language diagnostic. Something this implementation cannot represent;
+// the driver reports it as a host resource failure.
+fn host_limit_code() -> i64 { return 9998; }
+// Both backends address a frame with signed 32-bit displacements (compiler/src/checker.cpp).
+fn frame_encoding_bytes() -> i64 { return 2147483647; }
+
+// The diagnostic code for "a table is too small": the driver retries with larger tables.
+fn capacity_code() -> i64 { return 9999; }
+
+fn c_fail(cs: []mut CheckState, code: i64, pos: i64) -> i64 {
+    if cs[0].err == 0 {
+        cs[0].err = code;
+        cs[0].err_pos = pos;
+    }
+    return 0 - 1;
+}
+
+fn failed(cs: []CheckState) -> bool {
+    return cs[0].err != 0;
+}
+
+// Intra-function recovery helper (N3): records only the first non-capacity error in the
+// current function and clears cs[0].err so subsequent statements/bindings remain observable.
+// Always returns false when SemState.recover_in_fn is false (ordinary compilation).
+fn sem_stash_err(cs: []mut CheckState, ss: []mut SemState) -> bool {
+    if !ss[0].recover_in_fn || cs[0].err == 0 || cs[0].err == capacity_code() || cs[0].err == host_limit_code() {
+        return false;
+    }
+    if ss[0].fn_first_err == 0 {
+        ss[0].fn_first_err = cs[0].err;
+        ss[0].fn_first_pos = cs[0].err_pos;
+    }
+    cs[0].err = 0;
+    cs[0].err_pos = 0;
+    return true;
+}
+
+fn sem_register_builtins(sy: []mut Sym, sd: []mut SemDecl, ss: []mut SemState) -> i64 {
+    if !ss[0].enabled { return 0; }
+    // Built-in error Alloc { EXHAUSTED = 1 } (decl_id 0 and 1).
+    let alloc_id: i64 = sem_push_decl(mut sd[..], mut ss[..], 2, 0 - 1, 0 - 1, 0 - 1, 0 - 1, 0 - 1, ty_error_named(1), 2);
+    sy[0].item_decl = alloc_id;
+    sem_push_decl(mut sd[..], mut ss[..], 5, 0 - 100, 0 - 1, 0 - 1, alloc_id, 0 - 100, ty_error_named(1), 2);
+    // Built-in stdio and allowed host primitives.
+    let mut k: i64 = 1;
+    while k < builtin_count() {
+        if sy[k].item_kind == 1 {
+            let bid: i64 = sem_push_decl(mut sd[..], mut ss[..], 1, 0 - 1 - k, 0 - 1, 0 - 1, 0 - 1, 0 - 1 - k, ty_i64(), 2);
+            sy[k].item_decl = bid;
+        }
+        k = k + 1;
+    }
+    return 0;
+}
+
+// ---- names ----
+
+fn name_end(source: []u8, start: i64) -> i64 {
+    let mut k: i64 = start;
+    while k < len(source) && is_identifier_continue(source[k]) {
+        k = k + 1;
+    }
+    return k;
+}
+
+fn name_hash(text: []u8) -> i64 {
+    let mut h: i64 = 0;
+    let mut k: i64 = 0;
+    while k < len(text) {
+        h = (h * 31 + (text[k] as i64)) % 1000000007;
+        k = k + 1;
+    }
+    return h;
+}
+
+// The first probe for hash h (0 <= h < 2^31) in a table of `size` entries. The hash is mixed first: similar
+// names have nearby hashes, which would form long linear-probing runs.
+fn hash_slot(h: i64, size: i64) -> i64 {
+    return (h * 2654435761 % 4294967291) % size;
+}
+
+fn builtin_is(id: i64, text: []u8) -> bool {
+    match id {
+        0 => { return bytes_equal(text[..], "Alloc"); }
+        1 => { return bytes_equal(text[..], "read_stdin"); }
+        2 => { return bytes_equal(text[..], "write_stdout"); }
+        3 => { return bytes_equal(text[..], "write_stderr"); }
+        4 => { return bytes_equal(text[..], "sys_file_size"); }
+        5 => { return bytes_equal(text[..], "sys_file_read"); }
+        6 => { return bytes_equal(text[..], "sys_file_write"); }
+        7 => { return bytes_equal(text[..], "sys_clock_ns"); }
+        8 => { return bytes_equal(text[..], "sys_sleep_until_ns"); }
+        9 => { return bytes_equal(text[..], "sys_console_raw"); }
+        10 => { return bytes_equal(text[..], "sys_console_poll"); }
+        11 => { return bytes_equal(text[..], "sys_window_open"); }
+        12 => { return bytes_equal(text[..], "sys_window_present"); }
+        13 => { return bytes_equal(text[..], "sys_window_poll"); }
+        else => { return bytes_equal(text[..], "sys_window_close"); }
+    }
+}
+
+fn builtin_count() -> i64 { return 15; }
+
+// B8-CORE §4.9 (checker.cpp host_primitives): the service of host primitive sym id (4 .. 14).
+fn host_service(id: i64) -> i64 {
+    if id <= 6 { return 1; }
+    if id <= 8 { return 2; }
+    if id <= 10 { return 4; }
+    return 8;  // window (B-04)
+}
+
+// The service of a primitive or surface name (checker.cpp host_service_of), or 0.
+fn host_service_of(text: []u8) -> i64 {
+    let mut k: i64 = 4;
+    while k < builtin_count() {
+        if builtin_is(k, text[..]) { return host_service(k); }
+        k = k + 1;
+    }
+    if bytes_equal(text[..], "file_size") || bytes_equal(text[..], "file_read") || bytes_equal(text[..], "file_write") {
+        return 1;
+    }
+    if bytes_equal(text[..], "clock_ns") || bytes_equal(text[..], "sleep_until_ns") { return 2; }
+    if bytes_equal(text[..], "console_raw") || bytes_equal(text[..], "console_poll") { return 4; }
+    if bytes_equal(text[..], "window_open") || bytes_equal(text[..], "window_present") || bytes_equal(text[..], "window_poll")
+       || bytes_equal(text[..], "window_close") {
+        return 8;
+    }
+    return 0;
+}
+
+fn builtin_sym(text: []u8) -> i64 {
+    let mut k: i64 = 0;
+    while k < builtin_count() {
+        if builtin_is(k, text[..]) {
+            return k;
+        }
+        k = k + 1;
+    }
+    return 0 - 1;
+}
+
+fn sym_is(source: []u8, sy: []Sym, id: i64, text: []u8) -> bool {
+    if sy[id].start < 0 {
+        return builtin_is(id, text[..]);
+    }
+    return bytes_equal(source[sy[id].start..sy[id].end], text[..]);
+}
+
+// The hash slot holding text's sym, or the empty slot where it would go.
+fn sym_slot(source: []u8, sy: []Sym, wk: []i64, cs: []CheckState, text: []u8) -> i64 {
+    let size: i64 = cs[0].hsize;
+    let mut k: i64 = hash_slot(name_hash(text[..]), size);
+    while wk[k] >= 0 {
+        if sym_is(source[..], sy[..], wk[k], text[..]) {
+            return k;
+        }
+        k = (k + 1) % size;
+    }
+    return k;
+}
+
+fn sym_find(source: []u8, sy: []Sym, wk: []i64, cs: []CheckState, text: []u8) -> i64 {
+    let b: i64 = builtin_sym(text[..]);
+    if b >= 0 && (b < 4 || sy[b].item_kind == 1) {  // a primitive of a service not allowed is an ordinary name
+        return b;
+    }
+    return wk[sym_slot(source[..], sy[..], wk[..], cs[..], text[..])];
+}
+
+fn sym_intern(source: []u8, sy: []mut Sym, wk: []mut i64, cs: []mut CheckState, start: i64, end: i64) -> i64 {
+    let b: i64 = builtin_sym(source[start..end]);
+    if b >= 0 && (b < 4 || sy[b].item_kind == 1) {
+        return b;
+    }
+    let k: i64 = sym_slot(source[..], sy[..], wk[..], cs[..], source[start..end]);
+    if wk[k] >= 0 {
+        return wk[k];
+    }
+    let id: i64 = cs[0].nsyms;
+    if id >= cs[0].sym_cap {
+        return c_fail(mut cs[..], capacity_code(), 0);
+    }
+    let mut s: Sym = empty_sym();
+    s.start = start;
+    s.end = end;
+    sy[id] = s;
+    wk[k] = id;
+    cs[0].nsyms = id + 1;
+    return id;
+}
+
+// The sym of the name at offset pos (every IDENT was interned beforehand).
+fn sym_at(source: []u8, sy: []Sym, wk: []i64, cs: []CheckState, pos: i64) -> i64 {
+    return sym_find(source[..], sy[..], wk[..], cs[..], source[pos..name_end(source[..], pos)]);
+}
+
+// The sym of type name id tid.
+fn tsym(source: []u8, tn: []TName, sy: []Sym, wk: []i64, cs: []CheckState, tid: i64) -> i64 {
+    if tid == 1 {
+        return 0;
+    }
+    return sym_find(source[..], sy[..], wk[..], cs[..], source[tn[tid].start..tn[tid].end]);
+}
+
+// The type name id of the name at offset pos, interning it if new.
+fn tid_at(source: []u8, tn: []mut TName, cs: []mut CheckState, pos: i64) -> i64 {
+    let end: i64 = name_end(source[..], pos);
+    let mut count: [1]i64 = [cs[0].tnames];
+    if count[0] >= len(tn) && tname_find(source[..], tn[..], count[0], pos, end) < 0 {
+        return c_fail(mut cs[..], capacity_code(), pos);
+    }
+    let id: i64 = tname_intern(source[..], mut tn[..], mut count[..], pos, end);
+    cs[0].tnames = count[0];
+    return id;
+}
+
+// Interns every identifier of the source, and the built-in names (ids 0-10).
+fn intern_all(source: []u8, sy: []mut Sym, wk: []mut i64, cs: []mut CheckState) -> i64 {
+    let mut k: i64 = 0;
+    while k < builtin_count() {
+        sy[k] = empty_sym();
+        if k >= 4 {  // B8-CORE §4.9: a function only when its service is allowed
+            if (cs[0].allowed / host_service(k)) % 2 == 1 { sy[k].item_kind = 1; }
+            sy[k].item = 0 - 1 - k;
+        }
+        k = k + 1;
+    }
+    sy[0].item_kind = 2;
+    sy[0].item = 0 - 1;
+    sy[1].item_kind = 1;
+    sy[1].item = 0 - 2;
+    sy[2].item_kind = 1;
+    sy[2].item = 0 - 3;
+    sy[3].item_kind = 1;
+    sy[3].item = 0 - 4;
+    cs[0].nsyms = builtin_count();
+    let mut t: Token = next_token(source[..], 0, 1, 1);
+    while t.kind != TokenKind.Eof {
+        if t.kind == TokenKind.Ident {
+            sym_intern(source[..], mut sy[..], mut wk[..], mut cs[..], t.start, t.end);
+            if failed(cs[..]) { return 0 - 1; }
+        }
+        t = next_token(source[..], t.next, t.next_line, t.next_column);
+    }
+    return 0;
+}
+
+// The names at a and b are equal (stops at the first byte that differs).
+fn same_text(source: []u8, a: i64, b: i64) -> bool {
+    if a < 0 || b < 0 { return false; }
+    let mut k: i64 = 0;
+    loop {
+        let in_a: bool = a + k < len(source) && is_identifier_continue(source[a + k]);
+        let in_b: bool = b + k < len(source) && is_identifier_continue(source[b + k]);
+        if !in_a || !in_b {
+            return in_a == in_b;
+        }
+        if source[a + k] != source[b + k] {
+            return false;
+        }
+        k = k + 1;
+    }
+}
+
+// ---- functions, including the B8-CORE §4.7 built-ins ----
+
+fn fn_ret(nd: []Node, sy: []Sym, s: i64) -> i64 {
+    if sy[s].item < 0 { return ty_i64(); }
+    return nd[sy[s].item].b;
+}
+
+// The offset of the function's error type name, or -1.
+fn fn_err(nd: []Node, sy: []Sym, s: i64) -> i64 {
+    if sy[s].item < 0 { return 0 - 1; }
+    return nd[sy[s].item].c;
+}
+
+// Parameter k of built-in function `item` (checker.cpp builtin_io_functions, host_primitives).
+fn builtin_param(item: i64, k: i64) -> i64 {
+    let bytes: i64 = ty_sequence(3, ty_of(1));
+    if item == 0 - 2 || (item == 0 - 6 && k == 2) || item == 0 - 11 || item == 0 - 14 {
+        return ty_with_mut(bytes);
+    }
+    if (item == 0 - 6 && k == 1) || (item == 0 - 7 && k == 2) || item == 0 - 9 || item == 0 - 10
+       || (item == 0 - 12 && k <= 1) {
+        return ty_i64();
+    }
+    if item == 0 - 13 { return ty_sequence(3, ty_of(3)); }  // []u32 pixels (B-04)
+    return bytes;
+}
+
+fn builtin_param_count(item: i64) -> i64 {
+    if item == 0 - 6 || item == 0 - 7 || item == 0 - 12 { return 3; }
+    if item == 0 - 8 || item == 0 - 15 { return 0; }
+    return 1;
+}
+
+fn list_count(nd: []Node, first: i64) -> i64 {
+    let mut n: i64 = 0;
+    let mut k: i64 = first;
+    while k >= 0 {
+        n = n + 1;
+        k = nd[k].next;
+    }
+    return n;
+}
+
+fn fn_param_count(nd: []Node, sy: []Sym, s: i64) -> i64 {
+    if sy[s].item < 0 { return builtin_param_count(sy[s].item); }
+    return list_count(nd[..], nd[sy[s].item].a);
+}
+
+// ---- scopes ----
+
+fn is_item(sy: []Sym, s: i64) -> bool {
+    return sy[s].item_kind != 0;
+}
+
+// B1 §5.3: no shadowing of any visible parameter, local, function or error type.
+fn c_declare(source: []u8, sy: []mut Sym, wk: []mut i64, cs: []mut CheckState,
+             sd: []mut SemDecl, ss: []mut SemState, s: i64, pos: i64, full_start: i64,
+             t: i64, is_mut: bool, decl_kind: i64, existing_decl: i64) -> i64 {
+    let mut did: i64 = existing_decl;
+    if ss[0].enabled && decl_kind > 0 && did < 0 {
+        let mut fl: i64 = 0;
+        if is_mut { fl = fl + 1; }
+        if ty_kind(t) == 4 { fl = fl + 4; }
+        let nend: i64 = name_end(source[..], pos);
+        let mut rstart: i64 = full_start;
+        if rstart < 0 { rstart = pos; }
+        did = sem_push_decl(mut sd[..], mut ss[..], decl_kind, pos, rstart, nend, ss[0].cur_fn_decl, 0 - 1, t, fl);
+    }
+    if sy[s].local_on || is_item(sy[..], s) {
+        if ss[0].enabled && did >= 0 { sd[did].flags = sd[did].flags + 8; }
+        return c_fail(mut cs[..], 3002, pos);
+    }
+    if cs[0].nscope >= cs[0].sc_cap {
+        return c_fail(mut cs[..], capacity_code(), pos);
+    }
+    sy[s].local_on = true;
+    sy[s].local_mut = is_mut;
+    sy[s].local_ty = t;
+    sy[s].local_decl = did;
+    wk[cs[0].sc0 + cs[0].nscope] = s;
+    cs[0].nscope = cs[0].nscope + 1;
+    return 0;
+}
+
+fn pop_scope(sy: []mut Sym, wk: []i64, cs: []mut CheckState, mark: i64) -> i64 {
+    while cs[0].nscope > mark {
+        cs[0].nscope = cs[0].nscope - 1;
+        let s: i64 = wk[cs[0].sc0 + cs[0].nscope];
+        sy[s].local_on = false;
+        sy[s].local_decl = 0 - 1;
+    }
+    return 0;
+}
+
+// ---- types ----
+
+fn max_of(scalar: i64) -> u64 {
+    match scalar {
+        0 => { return 9223372036854775807; }
+        1 => { return 255; }
+        2 => { return 65535; }
+        3 => { return 4294967295; }
+        4 => { return 18446744073709551615; }
+        6 => { return 18446744073709551615; }  // of this representation; the domain is unbounded
+        else => { return 0; }
+    }
+}
+
+fn ty_error_named(tid: i64) -> i64 { return ty_named(1, tid); }
+
+fn c_record(nd: []mut Node, e: i64, t: i64) -> i64 {
+    nd[e].ty = t;
+    return t;
+}
+
+// B8-CORE §4.3: the abstract size of a value type.
+fn size_of(source: []u8, nd: []Node, tn: []TName, sy: []mut Sym, wk: []mut i64, cs: []mut CheckState, t: i64) -> i64 {
+    let k: i64 = ty_kind(t);
+    if k == 0 {
+        let s: i64 = ty_scalar(t);
+        if s == 1 || s == 5 { return 1; }
+        if s == 2 { return 2; }
+        if s == 3 { return 4; }
+        return 8;
+    }
+    if k == 1 { return 1; }
+    if k == 6 { return 2; }
+    if k == 5 {
+        return struct_size(source[..], nd[..], tn[..], mut sy[..], mut wk[..], mut cs[..], tsym(source[..], tn[..], sy[..], wk[..], cs[..], ty_name(t)));
+    }
+    return 0;
+}
+
+// Unwind active struct-sizing markers on error return (prevents leaked cycle markers in recovery).
+fn unwind_struct_active(sy: []mut Sym, wk: []i64, base: i64, n: i64) -> i64 {
+    let mut k: i64 = 0;
+    while k < n {
+        sy[wk[base + 2 * k]].active = false;
+        k = k + 1;
+    }
+    return 0;
+}
+
+// T025 for a cycle or a struct over 65 536 bytes. Iterative, as in bagc.
+fn struct_size(source: []u8, nd: []Node, tn: []TName, sy: []mut Sym, wk: []mut i64, cs: []mut CheckState, s: i64) -> i64 {
+    if s < 0 || sy[s].item_kind != 3 || sy[s].item < 0 {
+        return c_fail(mut cs[..], 3001, 0);
+    }
+    if sy[s].size >= 0 {
+        return sy[s].size;
+    }
+    let base: i64 = cs[0].st0;
+    let mut n: i64 = 1;
+    wk[base] = s;
+    wk[base + 1] = nd[sy[s].item].a;
+    sy[s].active = true;
+    while n > 0 {
+        let top: i64 = base + 2 * (n - 1);
+        let cur: i64 = wk[top];
+        let f: i64 = wk[top + 1];
+        if f >= 0 {
+            wk[top + 1] = nd[f].next;
+            let ft: i64 = nd[f].b;
+            if ty_kind(ft) == 5 {
+                let fs: i64 = tsym(source[..], tn[..], sy[..], wk[..], cs[..], ty_name(ft));
+                if fs < 0 || sy[fs].item_kind != 3 || sy[fs].item < 0 {
+                    unwind_struct_active(mut sy[..], wk[..], base, n);
+                    return c_fail(mut cs[..], 3001, nd[f].pos);
+                }
+                if sy[fs].size < 0 {
+                    if sy[fs].active {
+                        unwind_struct_active(mut sy[..], wk[..], base, n);
+                        return c_fail(mut cs[..], 3025, nd[f].pos);
+                    }
+                    if n >= cs[0].st_cap {
+                        unwind_struct_active(mut sy[..], wk[..], base, n);
+                        return c_fail(mut cs[..], capacity_code(), nd[f].pos);
+                    }
+                    sy[fs].active = true;
+                    wk[base + 2 * n] = fs;
+                    wk[base + 2 * n + 1] = nd[sy[fs].item].a;
+                    n = n + 1;
+                }
+            }
+        } else {
+            let d: i64 = sy[cur].item;
+            let mut total: i64 = 0;
+            let mut g: i64 = nd[d].a;
+            while g >= 0 {
+                total = total + size_of(source[..], nd[..], tn[..], mut sy[..], mut wk[..], mut cs[..], nd[g].b);
+                if failed(cs[..]) {
+                    unwind_struct_active(mut sy[..], wk[..], base, n);
+                    return 0 - 1;
+                }
+                g = nd[g].next;
+            }
+            if cs[0].general {
+                if total > frame_encoding_bytes() {
+                    unwind_struct_active(mut sy[..], wk[..], base, n);
+                    return c_fail(mut cs[..], host_limit_code(), nd[d].pos);
+                }
+            } else if total > 65536 {
+                unwind_struct_active(mut sy[..], wk[..], base, n);
+                return c_fail(mut cs[..], 3025, nd[d].pos);
+            }
+            sy[cur].size = total;
+            sy[cur].active = false;
+            n = n - 1;
+        }
+    }
+    return sy[s].size;
+}
+
+// A named type must name a declaration of its kind.
+fn resolve_name(source: []u8, tn: []TName, sy: []Sym, wk: []i64, cs: []mut CheckState,
+                sr: []mut SemRef, ss: []mut SemState, kind: i64, tid: i64, pos: i64, tpos: i64) -> i64 {
+    let s: i64 = tsym(source[..], tn[..], sy[..], wk[..], cs[..], tid);
+    if s >= 0 {
+        if (kind == 5 && sy[s].item_kind == 3) || (kind == 6 && sy[s].item_kind == 4) || (kind == 1 && sy[s].item_kind == 2) {
+            if ss[0].enabled && tpos >= 0 {
+                sem_push_ref(mut sr[..], mut ss[..], tpos, name_end(source[..], tpos), sy[s].item_decl, 1, ty_named(kind, tid));
+            }
+            return 0;
+        }
+    }
+    if ss[0].enabled && tpos >= 0 {
+        sem_push_ref(mut sr[..], mut ss[..], tpos, name_end(source[..], tpos), 0 - 1, 1, ty_named(kind, tid));
+    }
+    return c_fail(mut cs[..], 3001, pos);
+}
+
+// A type written in a parameter, annotation, field or return must name something that exists.
+fn c_resolve(source: []u8, nd: []Node, tn: []TName, sy: []mut Sym, wk: []mut i64, cs: []mut CheckState,
+             sr: []mut SemRef, ss: []mut SemState, t: i64, pos: i64, tpos: i64) -> i64 {
+    let k: i64 = ty_kind(t);
+    if k == 1 || k == 5 || k == 6 {
+        resolve_name(source[..], tn[..], sy[..], wk[..], mut cs[..], mut sr[..], mut ss[..], k, ty_name(t), pos, tpos);
+        if failed(cs[..]) { return 0 - 1; }
+    }
+    if ty_is_sequence(t) && ty_elem(t) != 0 {
+        resolve_name(source[..], tn[..], sy[..], wk[..], mut cs[..], mut sr[..], mut ss[..], ty_elem(t), ty_name(t), pos, tpos);
+        if failed(cs[..]) { return 0 - 1; }
+        if ty_elem(t) == 1 {
+            return c_fail(mut cs[..], 3003, pos);
+        }
+    }
+    if k == 2 {
+        if !cs[0].general && ty_len(t) > 65536 {
+            return c_fail(mut cs[..], 3018, pos);
+        }
+        let size: i64 = size_of(source[..], nd[..], tn[..], mut sy[..], mut wk[..], mut cs[..], ty_element(t));
+        if failed(cs[..]) { return 0 - 1; }
+        if cs[0].general {
+            if ty_len(t) * size > frame_encoding_bytes() { return c_fail(mut cs[..], host_limit_code(), pos); }
+        } else if ty_len(t) * size > 524288 {
+            return c_fail(mut cs[..], 3018, pos);
+        }
+    }
+    return 0;
+}
+
+// ---- reachability (ast.cpp) ----
+
+fn block_can_complete(nd: []Node, b: i64) -> bool {
+    let mut last: i64 = nd[b].a;
+    if last < 0 {
+        return true;
+    }
+    while nd[last].next >= 0 {
+        last = nd[last].next;
+    }
+    return can_complete(nd[..], last);
+}
+
+fn can_complete(nd: []Node, s: i64) -> bool {
+    let k: NodeKind = nd[s].kind;
+    if k == NodeKind.SReturn || k == NodeKind.SFail || k == NodeKind.SBreak || k == NodeKind.SContinue {
+        return false;
+    }
+    if k == NodeKind.SBlock {
+        return block_can_complete(nd[..], s);
+    }
+    if k == NodeKind.SIf {
+        return nd[s].c < 0 || block_can_complete(nd[..], nd[s].b) || can_complete(nd[..], nd[s].c);
+    }
+    if k == NodeKind.SMatch {
+        let mut a: i64 = nd[s].b;
+        if a < 0 {
+            return true;
+        }
+        while a >= 0 {
+            if block_can_complete(nd[..], nd[a].b) {
+                return true;
+            }
+            a = nd[a].next;
+        }
+        return false;
+    }
+    if k == NodeKind.SLoop {
+        return has_break(nd[..], nd[s].b);
+    }
+    return true;
+}
+
+// A `break` in s belonging to the enclosing loop.
+fn breaks_out(nd: []Node, s: i64) -> bool {
+    let k: NodeKind = nd[s].kind;
+    if k == NodeKind.SBreak {
+        return true;
+    }
+    if k == NodeKind.SBlock {
+        return has_break(nd[..], s);
+    }
+    if k == NodeKind.SLetElse {
+        return has_break(nd[..], nd[s].b);
+    }
+    if k == NodeKind.SIf {
+        return has_break(nd[..], nd[s].b) || (nd[s].c >= 0 && breaks_out(nd[..], nd[s].c));
+    }
+    if k == NodeKind.SMatch {
+        let mut a: i64 = nd[s].b;
+        while a >= 0 {
+            if has_break(nd[..], nd[a].b) {
+                return true;
+            }
+            a = nd[a].next;
+        }
+    }
+    return false;
+}
+
+fn has_break(nd: []Node, b: i64) -> bool {
+    let mut s: i64 = nd[b].a;
+    while s >= 0 {
+        if breaks_out(nd[..], s) {
+            return true;
+        }
+        s = nd[s].next;
+    }
+    return false;
+}
+
+// ---- declarations ----
+
+fn error_decl(source: []u8, nd: []Node, cs: []mut CheckState, d: i64) -> i64 {
+    let mut v: i64 = nd[d].a;
+    while v >= 0 {
+        let mut w: i64 = nd[d].a;
+        while w != v {
+            if same_text(source[..], nd[w].pos, nd[v].pos) {
+                return c_fail(mut cs[..], 3002, nd[v].pos);
+            }
+            w = nd[w].next;
+        }
+        let value: LitValue = literal_value(source[..], nd[v].b);
+        if !value.ok || value.value < 1 || value.value > 255 {
+            return c_fail(mut cs[..], 3017, nd[v].b);
+        }
+        w = nd[d].a;
+        while w != v {
+            if literal_value(source[..], nd[w].b).value == value.value {
+                return c_fail(mut cs[..], 3017, nd[v].b);
+            }
+            w = nd[w].next;
+        }
+        v = nd[v].next;
+    }
+    return 0;
+}
+
+// B8 §4.5 (enums) and §4.3 (structs, with each field's type resolved).
+fn member_decl(source: []u8, nd: []Node, tn: []TName, sy: []mut Sym, wk: []mut i64, cs: []mut CheckState,
+               sr: []mut SemRef, ss: []mut SemState, d: i64) -> i64 {
+    let mut v: i64 = nd[d].a;
+    while v >= 0 {
+        let mut w: i64 = nd[d].a;
+        while w != v {
+            if same_text(source[..], nd[w].pos, nd[v].pos) {
+                return c_fail(mut cs[..], 3002, nd[v].pos);
+            }
+            w = nd[w].next;
+        }
+        if nd[d].kind == NodeKind.IStruct {
+            c_resolve(source[..], nd[..], tn[..], mut sy[..], mut wk[..], mut cs[..], mut sr[..], mut ss[..], nd[v].b, nd[v].pos, nd[v].d);
+            if failed(cs[..]) { return 0 - 1; }
+        }
+        v = nd[v].next;
+    }
+    return 0;
+}
+
+// ---- statements ----
+
+// The type of field `name_pos` of a value of type t; T003/T001 at pos.
+fn c_field_type(source: []u8, nd: []Node, tn: []TName, sy: []Sym, wk: []i64, cs: []mut CheckState,
+                sr: []mut SemRef, ss: []mut SemState, t: i64, name_pos: i64, pos: i64, ref_kind: i64) -> i64 {
+    if ty_kind(t) != 5 {
+        if ss[0].enabled {
+            sem_push_ref(mut sr[..], mut ss[..], name_pos, name_end(source[..], name_pos), 0 - 1, ref_kind, 0 - 1);
+        }
+        return c_fail(mut cs[..], 3003, pos);
+    }
+    let s: i64 = tsym(source[..], tn[..], sy[..], wk[..], cs[..], ty_name(t));
+    if s < 0 || sy[s].item_kind != 3 || sy[s].item < 0 {
+        if ss[0].enabled {
+            sem_push_ref(mut sr[..], mut ss[..], name_pos, name_end(source[..], name_pos), 0 - 1, ref_kind, 0 - 1);
+        }
+        return c_fail(mut cs[..], 3001, pos);
+    }
+    let mut f: i64 = nd[sy[s].item].a;
+    while f >= 0 {
+        if same_text(source[..], nd[f].pos, name_pos) {
+            if ss[0].enabled {
+                sem_push_ref(mut sr[..], mut ss[..], name_pos, name_end(source[..], name_pos), nd[f].ty, ref_kind, nd[f].b);
+            }
+            return nd[f].b;
+        }
+        f = nd[f].next;
+    }
+    if ss[0].enabled {
+        sem_push_ref(mut sr[..], mut ss[..], name_pos, name_end(source[..], name_pos), 0 - 1, ref_kind, 0 - 1);
+    }
+    return c_fail(mut cs[..], 3001, pos);
+}
+
+fn c_field_path(source: []u8, nd: []Node, tn: []TName, sy: []Sym, wk: []i64, cs: []mut CheckState,
+                sr: []mut SemRef, ss: []mut SemState, t0: i64, path: i64) -> i64 {
+    let mut t: i64 = t0;
+    let mut p: i64 = path;
+    while p >= 0 {
+        t = c_field_type(source[..], nd[..], tn[..], sy[..], wk[..], mut cs[..], mut sr[..], mut ss[..], t, nd[p].pos, nd[p].pos, 6);
+        if failed(cs[..]) { return 0 - 1; }
+        p = nd[p].next;
+    }
+    return t;
+}
+
+fn check_block(source: []u8, nd: []mut Node, tn: []mut TName, sy: []mut Sym, wk: []mut i64, cs: []mut CheckState,
+               sd: []mut SemDecl, sr: []mut SemRef, ss: []mut SemState,
+               b: i64, bind_pos: i64, bind_ty: i64, bind_kind: i64) -> i64 {
+    let mark: i64 = cs[0].nscope;
+    if bind_pos >= 0 {
+        let sym: i64 = sym_at(source[..], sy[..], wk[..], cs[..], bind_pos);
+        let mut checker_ty: i64 = bind_ty;
+        if checker_ty < 0 { checker_ty = ty_error_named(1); }
+        c_declare(source[..], mut sy[..], mut wk[..], mut cs[..], mut sd[..], mut ss[..],
+                  sym, bind_pos, bind_pos, checker_ty, false, bind_kind, 0 - 1);
+        if failed(cs[..]) {
+            if !sem_stash_err(mut cs[..], mut ss[..]) { return 0 - 1; }
+        } else if bind_ty < 0 && sy[sym].local_decl >= 0 {
+            sd[sy[sym].local_decl].ty = 0 - 1;
+        }
+    }
+    let mut prev: i64 = 0 - 1;
+    let mut s: i64 = nd[b].a;
+    while s >= 0 {
+        if prev >= 0 && !can_complete(nd[..], prev) {
+            c_fail(mut cs[..], 3007, nd[s].pos);
+            if !sem_stash_err(mut cs[..], mut ss[..]) { return 0 - 1; }
+        }
+        c_statement(source[..], mut nd[..], mut tn[..], mut sy[..], mut wk[..], mut cs[..], mut sd[..], mut sr[..], mut ss[..], s);
+        if failed(cs[..]) {
+            if !sem_stash_err(mut cs[..], mut ss[..]) { return 0 - 1; }
+        }
+        prev = s;
+        s = nd[s].next;
+    }
+    pop_scope(mut sy[..], wk[..], mut cs[..], mark);
+    return 0;
+}
+
+// The local named at pos: T003 if it names an item, else T001 if unknown. -1 on failure.
+fn local_at(source: []u8, sy: []Sym, wk: []i64, cs: []mut CheckState,
+            sr: []mut SemRef, ss: []mut SemState, pos: i64, ref_kind: i64) -> i64 {
+    let s: i64 = sym_at(source[..], sy[..], wk[..], cs[..], pos);
+    if sy[s].local_on {
+        if ss[0].enabled {
+            sem_push_ref(mut sr[..], mut ss[..], pos, name_end(source[..], pos), sy[s].local_decl, ref_kind, sy[s].local_ty);
+        }
+        return s;
+    }
+    if ss[0].enabled {
+        sem_push_ref(mut sr[..], mut ss[..], pos, name_end(source[..], pos), 0 - 1, ref_kind, 0 - 1);
+    }
+    if is_item(sy[..], s) {
+        return c_fail(mut cs[..], 3003, pos);
+    }
+    return c_fail(mut cs[..], 3001, pos);
+}
+
+fn c_expect(source: []u8, nd: []mut Node, tn: []mut TName, sy: []mut Sym, wk: []mut i64, cs: []mut CheckState,
+            sr: []mut SemRef, ss: []mut SemState, e: i64, want: i64) -> i64 {
+    let got: i64 = c_value(source[..], mut nd[..], mut tn[..], mut sy[..], mut wk[..], mut cs[..], mut sr[..], mut ss[..], e, want, true);
+    if failed(cs[..]) { return 0 - 1; }
+    if got != want {
+        return c_fail(mut cs[..], 3003, nd[e].pos);
+    }
+    return 0;
+}
+
+fn c_statement(source: []u8, nd: []mut Node, tn: []mut TName, sy: []mut Sym, wk: []mut i64, cs: []mut CheckState,
+               sd: []mut SemDecl, sr: []mut SemRef, ss: []mut SemState, s: i64) -> i64 {
+    let k: NodeKind = nd[s].kind;
+    let fnode: i64 = cs[0].fn_node;
+    if k == NodeKind.SLet {  // B1 §5.2, §6.1; B3 §4.4, §4.5
+        let init: i64 = nd[s].a;
+        let ann: i64 = nd[s].c;
+        let first_ref: i64 = ss[0].nrefs;
+        let mut t: i64 = 0;
+        let mut init_failed: bool = false;
+        if ann >= 0 {
+            c_resolve(source[..], nd[..], tn[..], mut sy[..], mut wk[..], mut cs[..], mut sr[..], mut ss[..], ann, nd[s].ts, nd[s].depth);
+            if failed(cs[..]) {
+                if !sem_stash_err(mut cs[..], mut ss[..]) { return 0 - 1; }
+            }
+            t = ann;
+            if ty_kind(t) == 2 {
+                c_array_init(source[..], mut nd[..], mut tn[..], mut sy[..], mut wk[..], mut cs[..], mut sr[..], mut ss[..], init, t, true);
+            } else {
+                c_expect(source[..], mut nd[..], mut tn[..], mut sy[..], mut wk[..], mut cs[..], mut sr[..], mut ss[..], init, t);
+            }
+            if failed(cs[..]) {
+                if !sem_stash_err(mut cs[..], mut ss[..]) { return 0 - 1; }
+            }
+        } else if nd[init].kind == NodeKind.EArrayRep || nd[init].kind == NodeKind.EArrayList {
+            t = c_array_init(source[..], mut nd[..], mut tn[..], mut sy[..], mut wk[..], mut cs[..], mut sr[..], mut ss[..], init, 0, false);
+            if failed(cs[..]) {
+                if !sem_stash_err(mut cs[..], mut ss[..]) { return 0 - 1; }
+                init_failed = true;
+                t = ty_i64();
+            }
+        } else {
+            t = c_value(source[..], mut nd[..], mut tn[..], mut sy[..], mut wk[..], mut cs[..], mut sr[..], mut ss[..], init, 0, false);
+            if failed(cs[..]) {
+                if !sem_stash_err(mut cs[..], mut ss[..]) { return 0 - 1; }
+                init_failed = true;
+                t = ty_i64();
+            } else if ty_kind(t) == 2 || ty_kind(t) == 3 {
+                c_fail(mut cs[..], 3003, nd[init].pos);
+                if !sem_stash_err(mut cs[..], mut ss[..]) { return 0 - 1; }
+                init_failed = true;
+                t = ty_i64();
+            }
+        }
+        if failed(cs[..]) { return 0 - 1; }
+        nd[s].ty = t;
+        let sym: i64 = sym_at(source[..], sy[..], wk[..], cs[..], nd[s].ts);
+        let status: i64 = c_declare(source[..], mut sy[..], mut wk[..], mut cs[..], mut sd[..], mut ss[..],
+                                   sym, nd[s].ts, nd[s].pos, t, has_flag(nd[s], f_mut()), 9, 0 - 1);
+        if status == 0 && ann < 0 && sy[sym].local_decl >= 0 {
+            if init_failed {
+                sd[sy[sym].local_decl].ty = 0 - 1;
+            } else {
+                // Recovery can supply checker-only fallback types. An inferred
+                // declaration that depends on an untyped reference shares its uncertainty.
+                let mut i: i64 = first_ref;
+                while i < ss[0].nrefs {
+                    let target: i64 = sr[i].decl_id;
+                    if target < 0 || sd[target].ty < 0 {
+                        sd[sy[sym].local_decl].ty = 0 - 1;
+                        break;
+                    }
+                    i = i + 1;
+                }
+            }
+        }
+        return status;
+    }
+    if k == NodeKind.SLetElse {  // B3 §6.2, §6.3; B3-02 §3.1
+        let init: i64 = nd[s].a;
+        let ann: i64 = nd[s].c;
+        let first_ref: i64 = ss[0].nrefs;
+        let mut result: i64 = 0;
+        let mut err_tid: i64 = 1;
+        let mut unresolved_callee: bool = false;
+        let mut failed_alloc: bool = false;
+        let mut resolved_ann: bool = false;
+        let mut alloc_end_ref: i64 = first_ref;
+        if nd[init].kind == NodeKind.EAlloc {
+            if ann >= 0 {
+                c_resolve(source[..], nd[..], tn[..], mut sy[..], mut wk[..], mut cs[..], mut sr[..], mut ss[..], ann, nd[s].ts, nd[s].depth);
+                resolved_ann = true;
+                if failed(cs[..]) {
+                    if !sem_stash_err(mut cs[..], mut ss[..]) { return 0 - 1; }
+                }
+            }
+            result = c_alloc_expr(source[..], mut nd[..], mut tn[..], mut sy[..], mut wk[..], mut cs[..], mut sr[..], mut ss[..], init, ann, ann >= 0);
+            alloc_end_ref = ss[0].nrefs;
+            if failed(cs[..]) {
+                if !sem_stash_err(mut cs[..], mut ss[..]) { return 0 - 1; }
+                failed_alloc = true;
+                if ann >= 0 { result = ann; } else { result = ty_sequence(4, ty_i64()); }
+            }
+        } else {
+            let callee: i64 = c_fallible_call(source[..], mut nd[..], mut tn[..], mut sy[..], mut wk[..], mut cs[..], mut sr[..], mut ss[..], init);
+            if failed(cs[..]) {
+                if !sem_stash_err(mut cs[..], mut ss[..]) { return 0 - 1; }
+                unresolved_callee = true;
+                if ann >= 0 { result = ann; } else { result = ty_i64(); }
+            } else {
+                result = fn_ret(nd[..], sy[..], callee);
+                err_tid = tid_at(source[..], mut tn[..], mut cs[..], fn_err(nd[..], sy[..], callee));
+                if failed(cs[..]) { return 0 - 1; }
+            }
+        }
+        if ann >= 0 {
+            let mut ann_tpos: i64 = nd[s].depth;
+            if resolved_ann { ann_tpos = 0 - 1; }
+            c_resolve(source[..], nd[..], tn[..], mut sy[..], mut wk[..], mut cs[..], mut sr[..], mut ss[..], ann, nd[s].ts, ann_tpos);
+            if failed(cs[..]) {
+                if !sem_stash_err(mut cs[..], mut ss[..]) { return 0 - 1; }
+            }
+            if ann != result {
+                c_fail(mut cs[..], 3003, nd[init].pos);
+                if !sem_stash_err(mut cs[..], mut ss[..]) { return 0 - 1; }
+                result = ann;
+            }
+        }
+        let mut err_ty: i64 = ty_error_named(err_tid);
+        if unresolved_callee { err_ty = 0 - 1; }
+        check_block(source[..], mut nd[..], mut tn[..], mut sy[..], mut wk[..], mut cs[..], mut sd[..], mut sr[..], mut ss[..],
+                    nd[s].b, nd[s].d, err_ty, 11);
+        if failed(cs[..]) { return 0 - 1; }
+        if block_can_complete(nd[..], nd[s].b) {
+            c_fail(mut cs[..], 3016, nd[s].pos);
+            if !sem_stash_err(mut cs[..], mut ss[..]) { return 0 - 1; }
+        }
+        nd[s].ty = result;
+        let sym: i64 = sym_at(source[..], sy[..], wk[..], cs[..], nd[s].ts);
+        let status: i64 = c_declare(source[..], mut sy[..], mut wk[..], mut cs[..], mut sd[..], mut ss[..],
+                                   sym, nd[s].ts, nd[s].pos, result, has_flag(nd[s], f_mut()), 9, 0 - 1);
+        // A checker-only fallback type is never published as the binding's type (H-01, R2-03, A6.1 F-04).
+        if status == 0 && ann < 0 && sy[sym].local_decl >= 0 {
+            if unresolved_callee || failed_alloc {
+                sd[sy[sym].local_decl].ty = 0 - 1;
+            } else if nd[init].kind == NodeKind.EAlloc {
+                let elem_lo: i64 = nd[nd[init].a].pos;
+                let elem_hi: i64 = nd[nd[init].b].pos;
+                let mut ri: i64 = first_ref;
+                while ri < alloc_end_ref {
+                    if sr[ri].pos >= elem_lo && sr[ri].pos < elem_hi {
+                        let target: i64 = sr[ri].decl_id;
+                        if target < 0 || sd[target].ty < 0 {
+                            sd[sy[sym].local_decl].ty = 0 - 1;
+                            break;
+                        }
+                    }
+                    ri = ri + 1;
+                }
+            }
+        }
+        return status;
+    }
+    if k == NodeKind.SAssign {  // B1 §6.2; B8 §4.4
+        let at: i64 = nd[s].ts;
+        let target: i64 = local_at(source[..], sy[..], wk[..], mut cs[..], mut sr[..], mut ss[..], at, 4);
+        if failed(cs[..]) {
+            if !sem_stash_err(mut cs[..], mut ss[..]) { return 0 - 1; }
+            c_value(source[..], mut nd[..], mut tn[..], mut sy[..], mut wk[..], mut cs[..], mut sr[..], mut ss[..], nd[s].a, 0, false);
+            return 0;
+        }
+        let t: i64 = sy[target].local_ty;
+        if ty_kind(t) == 2 || ty_kind(t) == 3 {
+            c_fail(mut cs[..], 3003, at);
+            if !sem_stash_err(mut cs[..], mut ss[..]) { return 0 - 1; }
+            c_value(source[..], mut nd[..], mut tn[..], mut sy[..], mut wk[..], mut cs[..], mut sr[..], mut ss[..], nd[s].a, 0, false);
+            return 0;
+        }
+        if nd[s].b >= 0 && ty_kind(t) != 5 {
+            c_fail(mut cs[..], 3003, at);
+            if !sem_stash_err(mut cs[..], mut ss[..]) { return 0 - 1; }
+            c_value(source[..], mut nd[..], mut tn[..], mut sy[..], mut wk[..], mut cs[..], mut sr[..], mut ss[..], nd[s].a, 0, false);
+            return 0;
+        }
+        let place: i64 = c_field_path(source[..], nd[..], tn[..], sy[..], wk[..], mut cs[..], mut sr[..], mut ss[..], t, nd[s].b);
+        if failed(cs[..]) {
+            if !sem_stash_err(mut cs[..], mut ss[..]) { return 0 - 1; }
+            c_value(source[..], mut nd[..], mut tn[..], mut sy[..], mut wk[..], mut cs[..], mut sr[..], mut ss[..], nd[s].a, 0, false);
+            return 0;
+        }
+        if !sy[target].local_mut {
+            c_fail(mut cs[..], 3004, at);
+            if !sem_stash_err(mut cs[..], mut ss[..]) { return 0 - 1; }
+        }
+        return c_expect(source[..], mut nd[..], mut tn[..], mut sy[..], mut wk[..], mut cs[..], mut sr[..], mut ss[..], nd[s].a, place);
+    }
+    if k == NodeKind.SAssignIndex {  // B3 §5.4, §7.2
+        let at: i64 = nd[s].ts;
+        let target: i64 = local_at(source[..], sy[..], wk[..], mut cs[..], mut sr[..], mut ss[..], at, 4);
+        if failed(cs[..]) {
+            if !sem_stash_err(mut cs[..], mut ss[..]) { return 0 - 1; }
+            c_extent(source[..], mut nd[..], mut tn[..], mut sy[..], mut wk[..], mut cs[..], mut sr[..], mut ss[..], nd[s].c);
+            if failed(cs[..]) {
+                if !sem_stash_err(mut cs[..], mut ss[..]) { return 0 - 1; }
+            }
+            c_value(source[..], mut nd[..], mut tn[..], mut sy[..], mut wk[..], mut cs[..], mut sr[..], mut ss[..], nd[s].a, 0, false);
+            return 0;
+        }
+        let t: i64 = sy[target].local_ty;
+        if !ty_is_sequence(t) {
+            c_fail(mut cs[..], 3003, at);
+            if !sem_stash_err(mut cs[..], mut ss[..]) { return 0 - 1; }
+            c_extent(source[..], mut nd[..], mut tn[..], mut sy[..], mut wk[..], mut cs[..], mut sr[..], mut ss[..], nd[s].c);
+            if failed(cs[..]) {
+                if !sem_stash_err(mut cs[..], mut ss[..]) { return 0 - 1; }
+            }
+            c_value(source[..], mut nd[..], mut tn[..], mut sy[..], mut wk[..], mut cs[..], mut sr[..], mut ss[..], nd[s].a, 0, false);
+            return 0;
+        }
+        let place: i64 = c_field_path(source[..], nd[..], tn[..], sy[..], wk[..], mut cs[..], mut sr[..], mut ss[..], ty_element(t), nd[s].b);
+        if failed(cs[..]) {
+            if !sem_stash_err(mut cs[..], mut ss[..]) { return 0 - 1; }
+            c_extent(source[..], mut nd[..], mut tn[..], mut sy[..], mut wk[..], mut cs[..], mut sr[..], mut ss[..], nd[s].c);
+            if failed(cs[..]) {
+                if !sem_stash_err(mut cs[..], mut ss[..]) { return 0 - 1; }
+            }
+            c_value(source[..], mut nd[..], mut tn[..], mut sy[..], mut wk[..], mut cs[..], mut sr[..], mut ss[..], nd[s].a, 0, false);
+            return 0;
+        }
+        let mut writable: bool = sy[target].local_mut;
+        if ty_kind(t) == 3 {
+            writable = ty_is_mut(t);
+        }
+        if !writable {
+            c_fail(mut cs[..], 3004, at);
+            if !sem_stash_err(mut cs[..], mut ss[..]) { return 0 - 1; }
+        }
+        c_extent(source[..], mut nd[..], mut tn[..], mut sy[..], mut wk[..], mut cs[..], mut sr[..], mut ss[..], nd[s].c);
+        if failed(cs[..]) {
+            if !sem_stash_err(mut cs[..], mut ss[..]) { return 0 - 1; }
+        }
+        return c_expect(source[..], mut nd[..], mut tn[..], mut sy[..], mut wk[..], mut cs[..], mut sr[..], mut ss[..], nd[s].a, place);
+    }
+    if k == NodeKind.SIf || k == NodeKind.SWhile {  // B1 §6.4, B8 §6.1
+        let cond: i64 = nd[s].a;
+        let t: i64 = c_value(source[..], mut nd[..], mut tn[..], mut sy[..], mut wk[..], mut cs[..], mut sr[..], mut ss[..], cond, 0, false);
+        if failed(cs[..]) {
+            if !sem_stash_err(mut cs[..], mut ss[..]) { return 0 - 1; }
+        } else if t != ty_bool() {
+            c_fail(mut cs[..], 3010, nd[cond].pos);
+            if !sem_stash_err(mut cs[..], mut ss[..]) { return 0 - 1; }
+        }
+        if k == NodeKind.SWhile {
+            cs[0].loops = cs[0].loops + 1;
+        }
+        check_block(source[..], mut nd[..], mut tn[..], mut sy[..], mut wk[..], mut cs[..], mut sd[..], mut sr[..], mut ss[..], nd[s].b, 0 - 1, 0, 0);
+        if failed(cs[..]) { return 0 - 1; }
+        if k == NodeKind.SWhile {
+            cs[0].loops = cs[0].loops - 1;
+            return 0;
+        }
+        if nd[s].c >= 0 {
+            return c_statement(source[..], mut nd[..], mut tn[..], mut sy[..], mut wk[..], mut cs[..], mut sd[..], mut sr[..], mut ss[..], nd[s].c);
+        }
+        return 0;
+    }
+    if k == NodeKind.SFor {  // B3 §5.2, §6.4
+        c_expect(source[..], mut nd[..], mut tn[..], mut sy[..], mut wk[..], mut cs[..], mut sr[..], mut ss[..], nd[s].a, ty_i64());
+        if failed(cs[..]) {
+            if !sem_stash_err(mut cs[..], mut ss[..]) { return 0 - 1; }
+        }
+        c_expect(source[..], mut nd[..], mut tn[..], mut sy[..], mut wk[..], mut cs[..], mut sr[..], mut ss[..], nd[s].b, ty_i64());
+        if failed(cs[..]) {
+            if !sem_stash_err(mut cs[..], mut ss[..]) { return 0 - 1; }
+        }
+        cs[0].loops = cs[0].loops + 1;
+        check_block(source[..], mut nd[..], mut tn[..], mut sy[..], mut wk[..], mut cs[..], mut sd[..], mut sr[..], mut ss[..], nd[s].c, nd[s].ts, ty_i64(), 10);
+        if failed(cs[..]) { return 0 - 1; }
+        cs[0].loops = cs[0].loops - 1;
+        return 0;
+    }
+    if k == NodeKind.SLoop {
+        cs[0].loops = cs[0].loops + 1;
+        check_block(source[..], mut nd[..], mut tn[..], mut sy[..], mut wk[..], mut cs[..], mut sd[..], mut sr[..], mut ss[..], nd[s].b, 0 - 1, 0, 0);
+        if failed(cs[..]) { return 0 - 1; }
+        cs[0].loops = cs[0].loops - 1;
+        return 0;
+    }
+    if k == NodeKind.SBreak || k == NodeKind.SContinue {
+        if cs[0].loops == 0 {
+            return c_fail(mut cs[..], 3023, nd[s].pos);
+        }
+        return 0;
+    }
+    if k == NodeKind.SMatch {
+        return c_check_match(source[..], mut nd[..], mut tn[..], mut sy[..], mut wk[..], mut cs[..], mut sd[..], mut sr[..], mut ss[..], s);
+    }
+    if k == NodeKind.SReturn {  // B1 §6.5, B3 §6.1
+        return c_expect(source[..], mut nd[..], mut tn[..], mut sy[..], mut wk[..], mut cs[..], mut sr[..], mut ss[..], nd[s].a, nd[fnode].b);
+    }
+    if k == NodeKind.SFail {  // B3 §6.1
+        if nd[fnode].c < 0 {
+            c_fail(mut cs[..], 3015, nd[s].pos);
+            if !sem_stash_err(mut cs[..], mut ss[..]) { return 0 - 1; }
+            c_value(source[..], mut nd[..], mut tn[..], mut sy[..], mut wk[..], mut cs[..], mut sr[..], mut ss[..], nd[s].a, 0, false);
+            return 0;
+        }
+        let tid: i64 = tid_at(source[..], mut tn[..], mut cs[..], nd[fnode].c);
+        if failed(cs[..]) { return 0 - 1; }
+        return c_expect(source[..], mut nd[..], mut tn[..], mut sy[..], mut wk[..], mut cs[..], mut sr[..], mut ss[..], nd[s].a, ty_error_named(tid));
+    }
+    if k == NodeKind.SCall {  // B1 §6.3; B3 §6.2; B3-02 §4.4
+        let e: i64 = nd[s].a;
+        let mut t: i64 = 0;
+        if nd[e].kind == NodeKind.ETry {
+            t = c_try_expr(source[..], mut nd[..], mut tn[..], mut sy[..], mut wk[..], mut cs[..], mut sr[..], mut ss[..], e, 0, false);
+        } else {
+            t = c_call(source[..], mut nd[..], mut tn[..], mut sy[..], mut wk[..], mut cs[..], mut sr[..], mut ss[..], e, false);
+        }
+        if failed(cs[..]) { return 0 - 1; }
+        if ty_kind(t) == 4 {
+            return c_fail(mut cs[..], 3019, nd[e].pos);
+        }
+        return 0;
+    }
+    if k == NodeKind.SDrop {  // B3-02 §3, §5.2
+        let at: i64 = nd[s].ts;
+        let l: i64 = local_at(source[..], sy[..], wk[..], mut cs[..], mut sr[..], mut ss[..], at, 5);
+        if failed(cs[..]) { return 0 - 1; }
+        if ty_kind(sy[l].local_ty) != 4 {
+            return c_fail(mut cs[..], 3003, at);
+        }
+        return 0;
+    }
+    // SBlock: a nested block.
+    return check_block(source[..], mut nd[..], mut tn[..], mut sy[..], mut wk[..], mut cs[..], mut sd[..], mut sr[..], mut ss[..], s, 0 - 1, 0, 0);
+}
+
+// B8 §6.3: the value of an enum variant (its ordinal) or of an error variant (its number).
+fn c_variant_number(source: []u8, nd: []Node, tn: []TName, sy: []Sym, wk: []i64, cs: []CheckState, t: i64, member: i64) -> u64 {
+    let s: i64 = tsym(source[..], tn[..], sy[..], wk[..], cs[..], ty_name(t));
+    if sy[s].item < 0 {
+        return 1;  // Alloc.EXHAUSTED
+    }
+    let at: i64 = variant_find(source[..], nd[..], wk[..], cs[..], s, member);
+    if at < 0 {
+        return 0;
+    }
+    if ty_kind(t) == 6 {
+        return wk[at + 2] as u64;
+    }
+    return literal_value(source[..], nd[wk[at + 1]].b).value;
+}
+
+fn variant_slot(source: []u8, cs: []CheckState, s: i64, member: i64) -> i64 {
+    return hash_slot(s * 31 + name_hash(source[member..name_end(source[..], member)]), cs[0].mt_size);
+}
+
+// The variant table entry of variant `member` (a source offset) of enum or error s, or -1.
+fn variant_find(source: []u8, nd: []Node, wk: []i64, cs: []CheckState, s: i64, member: i64) -> i64 {
+    let mut k: i64 = variant_slot(source[..], cs[..], s, member);
+    loop {
+        let at: i64 = cs[0].mt0 + 3 * k;
+        if wk[at] < 0 {
+            return 0 - 1;
+        }
+        if wk[at] == s && same_text(source[..], nd[wk[at + 1]].pos, member) {
+            return at;
+        }
+        k = (k + 1) % cs[0].mt_size;
+    }
+}
+
+// Enters the variants of enum or error declaration d (sym s); a repeated name keeps its first entry (T002 is
+// reported later by the declaration's own check).
+fn variant_insert_all(source: []u8, nd: []Node, wk: []mut i64, cs: []CheckState, s: i64, d: i64) -> i64 {
+    let mut v: i64 = nd[d].a;
+    let mut ordinal: i64 = 0;
+    while v >= 0 {
+        if variant_find(source[..], nd[..], wk[..], cs[..], s, nd[v].pos) < 0 {
+            let mut k: i64 = variant_slot(source[..], cs[..], s, nd[v].pos);
+            while wk[cs[0].mt0 + 3 * k] >= 0 {
+                k = (k + 1) % cs[0].mt_size;
+            }
+            let at: i64 = cs[0].mt0 + 3 * k;
+            wk[at] = s;
+            wk[at + 1] = v;
+            wk[at + 2] = ordinal;
+        }
+        ordinal = ordinal + 1;
+        v = nd[v].next;
+    }
+    return 0;
+}
+
+// Preserve all 64 bits in the signed work array without a trapping cast.
+fn signed_bits(value: u64) -> i64 {
+    if value <= 9223372036854775807 { return value as i64; }
+    return (0 - 1) - ((18446744073709551615 - value) as i64);
+}
+
+fn unsigned_bits(value: i64) -> u64 {
+    if value >= 0 { return value as u64; }
+    return 18446744073709551615 - (((0 - 1) - value) as u64);
+}
+
+// Adds a typed scalar's canonical bits to the current match's pattern set.
+fn pattern_insert(wk: []mut i64, cs: []mut CheckState, value: u64) -> bool {
+    let size: i64 = cs[0].ps_size;
+    let gen: i64 = cs[0].ps_gen;
+    let key: i64 = signed_bits(value);
+    let m1: u64 = ((value & 4294967295) * 2654435761) ^ ((value >> 32) * 2246822519);
+    let m2: u64 = ((m1 & 4294967295) * 2246822519) ^ ((m1 >> 32) * 3266489917);
+    let mask: u64 = (size as u64) - 1;
+    let mut k: i64 = ((m2 ^ (m2 >> 32)) & mask) as i64;
+    let step: i64 = (((m1 ^ (m1 >> 29)) & mask) | 1) as i64;
+    loop {
+        let at: i64 = cs[0].ps0 + 2 * k;
+        if wk[at] != gen {
+            wk[at] = gen;
+            wk[at + 1] = key;
+            cs[0].ps_count = cs[0].ps_count + 1;
+            return true;
+        }
+        if wk[at + 1] == key {
+            return false;
+        }
+        k = (((k as u64) + (step as u64)) & mask) as i64;
+    }
+}
+
+fn c_check_match(source: []u8, nd: []mut Node, tn: []mut TName, sy: []mut Sym, wk: []mut i64, cs: []mut CheckState,
+                 sd: []mut SemDecl, sr: []mut SemRef, ss: []mut SemState, s: i64) -> i64 {
+    let scrutinee: i64 = nd[s].a;
+    let t: i64 = c_value(source[..], mut nd[..], mut tn[..], mut sy[..], mut wk[..], mut cs[..], mut sr[..], mut ss[..], scrutinee, 0, false);
+    if failed(cs[..]) {
+        // Recovery: the scrutinee's error is stashed and the arm bodies are still checked, as for
+        // a failing `if`/`while` head; patterns and exhaustiveness are skipped (A5.10 R2-06).
+        if !sem_stash_err(mut cs[..], mut ss[..]) { return 0 - 1; }
+        let mut rarm: i64 = nd[s].b;
+        while rarm >= 0 {
+            check_block(source[..], mut nd[..], mut tn[..], mut sy[..], mut wk[..], mut cs[..], mut sd[..], mut sr[..], mut ss[..], nd[rarm].b, 0 - 1, 0, 0);
+            if failed(cs[..]) { return 0 - 1; }
+            rarm = nd[rarm].next;
+        }
+        return 0;
+    }
+    let named: bool = ty_kind(t) == 6 || ty_kind(t) == 1;
+    if !named && !ty_is_integer(t) {
+        return c_fail(mut cs[..], 3003, nd[scrutinee].pos);
+    }
+    cs[0].ps_gen = cs[0].ps_gen + 1;
+    cs[0].ps_count = 0;
+    let mut has_else: bool = false;
+    let mut arm: i64 = nd[s].b;
+    while arm >= 0 {
+        if has_flag(nd[arm], f_else()) {
+            has_else = true;
+        }
+        let mut p: i64 = nd[arm].a;
+        while p >= 0 {
+            let mut negative: bool = false;
+            let mut v: u64 = 0;
+            let mut pat_ok: bool = true;
+            if nd[p].kind == NodeKind.EVariant {
+                let pt: i64 = c_value(source[..], mut nd[..], mut tn[..], mut sy[..], mut wk[..], mut cs[..], mut sr[..], mut ss[..], p, 0, false);
+                if failed(cs[..]) {
+                    if !sem_stash_err(mut cs[..], mut ss[..]) { return 0 - 1; }
+                    pat_ok = false;
+                } else if pt != t {
+                    c_fail(mut cs[..], 3003, nd[p].pos);
+                    if !sem_stash_err(mut cs[..], mut ss[..]) { return 0 - 1; }
+                    pat_ok = false;
+                } else {
+                    v = c_variant_number(source[..], nd[..], tn[..], sy[..], wk[..], cs[..], pt, nd[p].b);
+                }
+            } else if nd[p].kind == NodeKind.EInt {
+                if !ty_is_integer(t) {
+                    c_fail(mut cs[..], 3003, nd[p].pos);
+                    if !sem_stash_err(mut cs[..], mut ss[..]) { return 0 - 1; }
+                    pat_ok = false;
+                } else {
+                    c_flex(source[..], mut nd[..], mut tn[..], mut sy[..], mut wk[..], mut cs[..], mut sr[..], mut ss[..], p, t);
+                    if failed(cs[..]) {
+                        if !sem_stash_err(mut cs[..], mut ss[..]) { return 0 - 1; }
+                        pat_ok = false;
+                    } else {
+                        v = literal_value(source[..], nd[p].ts).value;
+                    }
+                }
+            } else {  // "-" INT
+                if t != ty_i64() {
+                    c_fail(mut cs[..], 3003, nd[p].pos);
+                    if !sem_stash_err(mut cs[..], mut ss[..]) { return 0 - 1; }
+                    pat_ok = false;
+                } else {
+                    c_flex(source[..], mut nd[..], mut tn[..], mut sy[..], mut wk[..], mut cs[..], mut sr[..], mut ss[..], p, t);
+                    if failed(cs[..]) {
+                        if !sem_stash_err(mut cs[..], mut ss[..]) { return 0 - 1; }
+                        pat_ok = false;
+                    } else {
+                        v = literal_value(source[..], nd[nd[p].a].ts).value;
+                        negative = v != 0;
+                    }
+                }
+            }
+            if pat_ok {
+                if negative { v = 18446744073709551615 - (v - 1); }
+                if !pattern_insert(mut wk[..], mut cs[..], v) {
+                    c_fail(mut cs[..], 3027, nd[p].pos);
+                    if !sem_stash_err(mut cs[..], mut ss[..]) { return 0 - 1; }
+                } else {
+                    nd[p].c = signed_bits(v);  // checked constant, kept for lowering
+                }
+            }
+            p = nd[p].next;
+        }
+        arm = nd[arm].next;
+    }
+    if !has_else {
+        let mut all: i64 = 0;
+        if named {
+            let ds: i64 = tsym(source[..], tn[..], sy[..], wk[..], cs[..], ty_name(t));
+            if ds < 0 || (sy[ds].item_kind != 2 && sy[ds].item_kind != 4) {
+                all = 0;
+            } else if sy[ds].item < 0 {
+                all = 1;
+            } else {
+                all = list_count(nd[..], nd[sy[ds].item].a);
+            }
+        } else if ty_is_unsigned(t) && max_of(ty_scalar(t)) < 65536 {
+            all = (max_of(ty_scalar(t)) as i64) + 1;
+        }
+        if all == 0 || cs[0].ps_count < all {
+            c_fail(mut cs[..], 3026, nd[s].pos);
+            if !sem_stash_err(mut cs[..], mut ss[..]) { return 0 - 1; }
+        }
+    }
+    nd[s].c = cs[0].ps_count;
+    arm = nd[s].b;
+    while arm >= 0 {
+        check_block(source[..], mut nd[..], mut tn[..], mut sy[..], mut wk[..], mut cs[..], mut sd[..], mut sr[..], mut ss[..], nd[arm].b, 0 - 1, 0, 0);
+        if failed(cs[..]) { return 0 - 1; }
+        arm = nd[arm].next;
+    }
+    return 0;
+}
+
+// ---- expressions ----
+
+// B3-CORE §4.4: an expression whose type is decided by its context.
+fn flexible(nd: []Node, e: i64) -> bool {
+    let k: NodeKind = nd[e].kind;
+    if k == NodeKind.EInt {
+        return true;
+    }
+    let op: u8 = nd[e].op;
+    if k == NodeKind.EUnary {
+        return (op == 19 || op == 21) && flexible(nd[..], nd[e].a);
+    }
+    if k == NodeKind.EBinary {
+        if op == 12 || op == 13 {
+            return flexible(nd[..], nd[e].a);
+        }
+        return op >= 9 && op != 12 && op != 13 && flexible(nd[..], nd[e].a) && flexible(nd[..], nd[e].b);
+    }
+    return false;
+}
+
+fn is_bare_name(nd: []Node, e: i64) -> bool {
+    return nd[e].kind == NodeKind.EName && !has_flag(nd[e], f_parens());
+}
+
+fn is_literal(nd: []Node, e: i64) -> bool {
+    return nd[e].kind == NodeKind.EInt && !has_flag(nd[e], f_parens()) && !has_flag(nd[e], f_char());
+}
+
+// An integer literal with final type t (B3 §4.4; B1 §6.6).
+fn c_literal(source: []u8, nd: []Node, cs: []mut CheckState, e: i64, t: i64) -> i64 {
+    if !ty_is_integer(t) {
+        return c_fail(mut cs[..], 3003, nd[e].pos);
+    }
+    let v: LitValue = literal_value(source[..], nd[e].ts);
+    if !v.ok && ty_scalar(t) == 6 { return c_fail(mut cs[..], host_limit_code(), nd[e].pos); }
+    if !v.ok || v.value > max_of(ty_scalar(t)) {
+        return c_fail(mut cs[..], 3008, nd[e].pos);
+    }
+    return 0;
+}
+
+// An index, slice bound or allocation count: i64, or in the general profile size (ADR-0026 D3).
+fn c_extent(source: []u8, nd: []mut Node, tn: []mut TName, sy: []mut Sym, wk: []mut i64, cs: []mut CheckState,
+            sr: []mut SemRef, ss: []mut SemState, e: i64) -> i64 {
+    if !cs[0].general || flexible(nd[..], e) {
+        return c_expect(source[..], mut nd[..], mut tn[..], mut sy[..], mut wk[..], mut cs[..], mut sr[..], mut ss[..], e, ty_i64());
+    }
+    let t: i64 = c_value(source[..], mut nd[..], mut tn[..], mut sy[..], mut wk[..], mut cs[..], mut sr[..], mut ss[..], e, 0, false);
+    if failed(cs[..]) { return 0 - 1; }
+    if t != ty_i64() && t != ty_of(6) { return c_fail(mut cs[..], 3003, nd[e].pos); }
+    return 0;
+}
+
+// A flexible expression given type t, down to its literals (B3 §4.4).
+fn c_flex(source: []u8, nd: []mut Node, tn: []mut TName, sy: []mut Sym, wk: []mut i64, cs: []mut CheckState,
+          sr: []mut SemRef, ss: []mut SemState, e: i64, t: i64) -> i64 {
+    c_record(mut nd[..], e, t);
+    let k: NodeKind = nd[e].kind;
+    let op: u8 = nd[e].op;
+    if k == NodeKind.EInt {
+        return c_literal(source[..], nd[..], mut cs[..], e, t);
+    }
+    if k == NodeKind.EUnary {
+        if op == 19 && t != ty_i64() {
+            return c_fail(mut cs[..], 3003, nd[e].pos);
+        }
+        if op == 21 && !ty_is_unsigned(t) {
+            return c_fail(mut cs[..], 3003, nd[e].pos);
+        }
+        return c_flex(source[..], mut nd[..], mut tn[..], mut sy[..], mut wk[..], mut cs[..], mut sr[..], mut ss[..], nd[e].a, t);
+    }
+    if op == 12 || op == 13 {
+        if !ty_is_unsigned(t) {
+            return c_fail(mut cs[..], 3003, nd[e].pos);
+        }
+        c_flex(source[..], mut nd[..], mut tn[..], mut sy[..], mut wk[..], mut cs[..], mut sr[..], mut ss[..], nd[e].a, t);
+        if failed(cs[..]) { return 0 - 1; }
+        return c_expect(source[..], mut nd[..], mut tn[..], mut sy[..], mut wk[..], mut cs[..], mut sr[..], mut ss[..], nd[e].b, ty_of(3));
+    }
+    let bitwise: bool = op == 9 || op == 10 || op == 11;
+    if bitwise && !ty_is_unsigned(t) {
+        return c_fail(mut cs[..], 3003, nd[e].pos);
+    }
+    if !bitwise && !ty_is_integer(t) {
+        return c_fail(mut cs[..], 3003, nd[e].pos);
+    }
+    c_flex(source[..], mut nd[..], mut tn[..], mut sy[..], mut wk[..], mut cs[..], mut sr[..], mut ss[..], nd[e].a, t);
+    if failed(cs[..]) { return 0 - 1; }
+    return c_flex(source[..], mut nd[..], mut tn[..], mut sy[..], mut wk[..], mut cs[..], mut sr[..], mut ss[..], nd[e].b, t);
+}
+
+// The type of an expression whose expected type is `want` (if has_want), recorded in Node.ty.
+// B3-CORE §4.4 for flexible expressions and §4.3 for everything else.
+fn c_value(source: []u8, nd: []mut Node, tn: []mut TName, sy: []mut Sym, wk: []mut i64, cs: []mut CheckState,
+           sr: []mut SemRef, ss: []mut SemState,
+           e: i64, want: i64, has_want: bool) -> i64 {
+    if flexible(nd[..], e) {
+        let mut t: i64 = ty_i64();
+        if has_want { t = want; }
+        c_flex(source[..], mut nd[..], mut tn[..], mut sy[..], mut wk[..], mut cs[..], mut sr[..], mut ss[..], e, t);
+        if failed(cs[..]) { return 0 - 1; }
+        return c_record(mut nd[..], e, t);
+    }
+    let k: NodeKind = nd[e].kind;
+    let pos: i64 = nd[e].pos;
+    let mut t: i64 = 0 - 1;
+    if k == NodeKind.EBool {
+        t = ty_bool();
+    } else if k == NodeKind.EName {  // B1 §5.4, §5.5
+        let npos: i64 = nd[e].ts;
+        let s: i64 = sym_at(source[..], sy[..], wk[..], cs[..], npos);
+        if sy[s].local_on {
+            if ss[0].enabled {
+                sem_push_ref(mut sr[..], mut ss[..], npos, name_end(source[..], npos), sy[s].local_decl, 3, sy[s].local_ty);
+            }
+            if has_flag(nd[e], f_parens()) && ty_kind(sy[s].local_ty) == 4 {
+                return c_fail(mut cs[..], 3003, pos);
+            }
+            t = sy[s].local_ty;
+        } else if is_item(sy[..], s) {
+            if ss[0].enabled {
+                sem_push_ref(mut sr[..], mut ss[..], npos, name_end(source[..], npos), sy[s].item_decl, 3, 0 - 1);
+            }
+            return c_fail(mut cs[..], 3003, pos);
+        } else {
+            if ss[0].enabled {
+                sem_push_ref(mut sr[..], mut ss[..], npos, name_end(source[..], npos), 0 - 1, 3, 0 - 1);
+            }
+            return c_fail(mut cs[..], 3001, pos);
+        }
+    } else if k == NodeKind.EStr {  // B8 §4.6
+        return c_fail(mut cs[..], 3011, pos);
+    } else if k == NodeKind.ESlice {  // B3 §5.3
+        if ss[0].recover_in_fn {
+            c_sequence(source[..], mut nd[..], sy[..], wk[..], mut cs[..], mut sr[..], mut ss[..], nd[e].a);
+            if failed(cs[..]) {
+                sem_stash_err(mut cs[..], mut ss[..]);
+                if !is_bare_name(nd[..], nd[e].a) {
+                    c_value(source[..], mut nd[..], mut tn[..], mut sy[..], mut wk[..], mut cs[..], mut sr[..], mut ss[..], nd[e].a, 0, false);
+                    if failed(cs[..]) { sem_stash_err(mut cs[..], mut ss[..]); }
+                }
+            }
+            if !has_flag(nd[e], f_full()) {
+                c_extent(source[..], mut nd[..], mut tn[..], mut sy[..], mut wk[..], mut cs[..], mut sr[..], mut ss[..], nd[e].b);
+                if failed(cs[..]) { sem_stash_err(mut cs[..], mut ss[..]); }
+                c_extent(source[..], mut nd[..], mut tn[..], mut sy[..], mut wk[..], mut cs[..], mut sr[..], mut ss[..], nd[e].c);
+                if failed(cs[..]) { sem_stash_err(mut cs[..], mut ss[..]); }
+            }
+        }
+        return c_fail(mut cs[..], 3011, pos);
+    } else if k == NodeKind.EField {  // B8 §4.4
+        let base: i64 = c_value(source[..], mut nd[..], mut tn[..], mut sy[..], mut wk[..], mut cs[..], mut sr[..], mut ss[..], nd[e].a, 0, false);
+        if failed(cs[..]) { return 0 - 1; }
+        t = c_field_type(source[..], nd[..], tn[..], sy[..], wk[..], mut cs[..], mut sr[..], mut ss[..], base, nd[e].b, pos, 6);
+    } else if k == NodeKind.EStructLit {
+        t = c_struct_lit(source[..], mut nd[..], mut tn[..], mut sy[..], mut wk[..], mut cs[..], mut sr[..], mut ss[..], e);
+    } else if k == NodeKind.EUnary {
+        if nd[e].op == 20 {
+            c_expect(source[..], mut nd[..], mut tn[..], mut sy[..], mut wk[..], mut cs[..], mut sr[..], mut ss[..], nd[e].a, ty_bool());
+            t = ty_bool();
+        } else {
+            t = c_value(source[..], mut nd[..], mut tn[..], mut sy[..], mut wk[..], mut cs[..], mut sr[..], mut ss[..], nd[e].a, 0, false);
+            if failed(cs[..]) { return 0 - 1; }
+            if nd[e].op == 19 && t != ty_i64() {
+                return c_fail(mut cs[..], 3003, pos);
+            }
+            if nd[e].op == 21 && !ty_is_unsigned(t) {
+                return c_fail(mut cs[..], 3003, pos);
+            }
+        }
+    } else if k == NodeKind.EBinary {
+        t = c_binary(source[..], mut nd[..], mut tn[..], mut sy[..], mut wk[..], mut cs[..], mut sr[..], mut ss[..], e);
+    } else if k == NodeKind.ECall {
+        t = c_call(source[..], mut nd[..], mut tn[..], mut sy[..], mut wk[..], mut cs[..], mut sr[..], mut ss[..], e, false);
+    } else if k == NodeKind.EIndex {
+        let src: i64 = c_sequence(source[..], mut nd[..], sy[..], wk[..], mut cs[..], mut sr[..], mut ss[..], nd[e].a);
+        if failed(cs[..]) {
+            if !sem_stash_err(mut cs[..], mut ss[..]) { return 0 - 1; }
+            if !is_bare_name(nd[..], nd[e].a) {
+                c_value(source[..], mut nd[..], mut tn[..], mut sy[..], mut wk[..], mut cs[..], mut sr[..], mut ss[..], nd[e].a, 0, false);
+                if failed(cs[..]) { sem_stash_err(mut cs[..], mut ss[..]); }
+            }
+            c_extent(source[..], mut nd[..], mut tn[..], mut sy[..], mut wk[..], mut cs[..], mut sr[..], mut ss[..], nd[e].b);
+            if failed(cs[..]) { sem_stash_err(mut cs[..], mut ss[..]); }
+            return c_fail(mut cs[..], 3003, pos);
+        }
+        c_extent(source[..], mut nd[..], mut tn[..], mut sy[..], mut wk[..], mut cs[..], mut sr[..], mut ss[..], nd[e].b);
+        t = ty_element(src);
+    } else if k == NodeKind.ECast {  // B3 §4.3, B8 §4.5
+        let inner: i64 = nd[e].a;
+        let it: i64 = c_value(source[..], mut nd[..], mut tn[..], mut sy[..], mut wk[..], mut cs[..], mut sr[..], mut ss[..], inner, 0, false);
+        if failed(cs[..]) { return 0 - 1; }
+        if !ty_is_integer(it) && ty_kind(it) != 1 && ty_kind(it) != 6 {
+            return c_fail(mut cs[..], 3003, nd[inner].pos);
+        }
+        if nd[e].op == 5 {
+            return c_fail(mut cs[..], 3003, pos);
+        }
+        t = ty_of(nd[e].op as i64);
+    } else if k == NodeKind.ETry {
+        t = c_try_expr(source[..], mut nd[..], mut tn[..], mut sy[..], mut wk[..], mut cs[..], mut sr[..], mut ss[..], e, want, has_want);
+    } else if k == NodeKind.EAlloc {  // B3-02 §4.5
+        return c_fail(mut cs[..], 3014, pos);
+    } else if k == NodeKind.ELen {
+        let inner: i64 = nd[e].a;
+        if nd[inner].kind == NodeKind.ESlice && !has_flag(nd[inner], f_parens()) {
+            if ss[0].recover_in_fn {
+                c_value(source[..], mut nd[..], mut tn[..], mut sy[..], mut wk[..], mut cs[..], mut sr[..], mut ss[..], inner, 0, false);
+                if failed(cs[..]) { sem_stash_err(mut cs[..], mut ss[..]); }
+            }
+            return c_fail(mut cs[..], 3011, nd[inner].pos);
+        }
+        c_sequence(source[..], mut nd[..], sy[..], wk[..], mut cs[..], mut sr[..], mut ss[..], inner);
+        if failed(cs[..]) && ss[0].recover_in_fn && !is_bare_name(nd[..], inner) {
+            sem_stash_err(mut cs[..], mut ss[..]);
+            c_value(source[..], mut nd[..], mut tn[..], mut sy[..], mut wk[..], mut cs[..], mut sr[..], mut ss[..], inner, 0, false);
+            if failed(cs[..]) { sem_stash_err(mut cs[..], mut ss[..]); }
+            return c_fail(mut cs[..], 3003, nd[inner].pos);
+        }
+        t = ty_i64();
+        if has_flag(nd[e], f_sized()) { t = ty_of(6); }
+    } else if k == NodeKind.EVariant {  // B3 §5.1, B8 §4.5
+        t = c_variant_type(source[..], nd[..], mut tn[..], sy[..], wk[..], mut cs[..], mut sr[..], mut ss[..], e);
+    } else {  // EArrayRep, EArrayList
+        return c_fail(mut cs[..], 3003, pos);
+    }
+    if failed(cs[..]) { return 0 - 1; }
+    return c_record(mut nd[..], e, t);
+}
+
+fn c_variant_type(source: []u8, nd: []Node, tn: []mut TName, sy: []Sym, wk: []i64, cs: []mut CheckState,
+                  sr: []mut SemRef, ss: []mut SemState, e: i64) -> i64 {
+    let pos: i64 = nd[e].pos;
+    let tpos: i64 = nd[e].ts;
+    let mpos: i64 = nd[e].b;
+    let s: i64 = sym_at(source[..], sy[..], wk[..], cs[..], tpos);
+    let kind: i64 = sy[s].item_kind;
+    if kind == 3 {
+        if ss[0].enabled {
+            sem_push_ref(mut sr[..], mut ss[..], tpos, name_end(source[..], tpos), sy[s].item_decl, 1, 0 - 1);
+            sem_push_ref(mut sr[..], mut ss[..], mpos, name_end(source[..], mpos), 0 - 1, 9, 0 - 1);
+        }
+        return c_fail(mut cs[..], 3003, pos);
+    }
+    if kind != 2 && kind != 4 {
+        if ss[0].enabled {
+            sem_push_ref(mut sr[..], mut ss[..], tpos, name_end(source[..], tpos), 0 - 1, 1, 0 - 1);
+            sem_push_ref(mut sr[..], mut ss[..], mpos, name_end(source[..], mpos), 0 - 1, 9, 0 - 1);
+        }
+        return c_fail(mut cs[..], 3001, pos);
+    }
+    let tid: i64 = tid_at(source[..], mut tn[..], mut cs[..], tpos);
+    if failed(cs[..]) { return 0 - 1; }
+    let mut vty: i64 = ty_error_named(tid);
+    if kind == 4 { vty = ty_named(6, tid); }
+    if ss[0].enabled {
+        sem_push_ref(mut sr[..], mut ss[..], tpos, name_end(source[..], tpos), sy[s].item_decl, 1, vty);
+    }
+    let mut found: bool = false;
+    let mut mdecl: i64 = 0 - 1;
+    if sy[s].item < 0 {
+        found = bytes_equal(source[mpos..name_end(source[..], mpos)], "EXHAUSTED");
+        if found { mdecl = 1; }  // built-in Alloc.EXHAUSTED
+    } else {
+        let at: i64 = variant_find(source[..], nd[..], wk[..], cs[..], s, mpos);
+        if at >= 0 {
+            found = true;
+            mdecl = nd[wk[at + 1]].ty;
+        }
+    }
+    if ss[0].enabled {
+        sem_push_ref(mut sr[..], mut ss[..], mpos, name_end(source[..], mpos), mdecl, 9, vty);
+    }
+    if !found {
+        return c_fail(mut cs[..], 3001, pos);
+    }
+    return vty;
+}
+
+// B8 §4.4: P { f: e, … }: each field once (T024), unknown names T001, written order.
+fn c_struct_lit(source: []u8, nd: []mut Node, tn: []mut TName, sy: []mut Sym, wk: []mut i64, cs: []mut CheckState,
+                sr: []mut SemRef, ss: []mut SemState, e: i64) -> i64 {
+    let s: i64 = sym_at(source[..], sy[..], wk[..], cs[..], nd[e].ts);
+    if sy[s].item_kind != 3 {
+        if ss[0].enabled {
+            sem_push_ref(mut sr[..], mut ss[..], nd[e].ts, name_end(source[..], nd[e].ts), 0 - 1, 10, 0 - 1);
+        }
+        return c_fail(mut cs[..], 3003, nd[e].pos);
+    }
+    let tid: i64 = tid_at(source[..], mut tn[..], mut cs[..], nd[e].ts);
+    if failed(cs[..]) { return 0 - 1; }
+    let t: i64 = ty_named(5, tid);
+    if ss[0].enabled {
+        sem_push_ref(mut sr[..], mut ss[..], nd[e].ts, name_end(source[..], nd[e].ts), sy[s].item_decl, 10, t);
+    }
+    let mut k: i64 = nd[e].a;
+    while k >= 0 {
+        let ft: i64 = c_field_type(source[..], nd[..], tn[..], sy[..], wk[..], mut cs[..], mut sr[..], mut ss[..], t, nd[k].pos, nd[k].pos, 7);
+        if failed(cs[..]) {
+            if !sem_stash_err(mut cs[..], mut ss[..]) { return 0 - 1; }
+            k = nd[k].next;
+            continue;
+        }
+        let mut j: i64 = nd[e].a;
+        while j != k {
+            if same_text(source[..], nd[j].pos, nd[k].pos) {
+                return c_fail(mut cs[..], 3024, nd[k].pos);
+            }
+            j = nd[j].next;
+        }
+        c_expect(source[..], mut nd[..], mut tn[..], mut sy[..], mut wk[..], mut cs[..], mut sr[..], mut ss[..], nd[k].a, ft);
+        if failed(cs[..]) {
+            if !sem_stash_err(mut cs[..], mut ss[..]) { return 0 - 1; }
+        }
+        k = nd[k].next;
+    }
+    let mut f: i64 = nd[sy[s].item].a;
+    while f >= 0 {
+        let mut given: bool = false;
+        let mut j: i64 = nd[e].a;
+        while j >= 0 && !given {
+            given = same_text(source[..], nd[j].pos, nd[f].pos);
+            j = nd[j].next;
+        }
+        if !given {
+            return c_fail(mut cs[..], 3024, nd[e].pos);
+        }
+        f = nd[f].next;
+    }
+    return t;
+}
+
+// A rigid binary expression (B3 §4.3; unification rule 2 of §4.4).
+fn c_binary(source: []u8, nd: []mut Node, tn: []mut TName, sy: []mut Sym, wk: []mut i64, cs: []mut CheckState,
+            sr: []mut SemRef, ss: []mut SemState, e: i64) -> i64 {
+    let op: u8 = nd[e].op;
+    let l: i64 = nd[e].a;
+    let r: i64 = nd[e].b;
+    if op == 1 || op == 2 {
+        c_expect(source[..], mut nd[..], mut tn[..], mut sy[..], mut wk[..], mut cs[..], mut sr[..], mut ss[..], l, ty_bool());
+        if failed(cs[..]) {
+            if !sem_stash_err(mut cs[..], mut ss[..]) { return 0 - 1; }
+        }
+        c_expect(source[..], mut nd[..], mut tn[..], mut sy[..], mut wk[..], mut cs[..], mut sr[..], mut ss[..], r, ty_bool());
+        return ty_bool();
+    }
+    if op == 12 || op == 13 {
+        let t: i64 = c_value(source[..], mut nd[..], mut tn[..], mut sy[..], mut wk[..], mut cs[..], mut sr[..], mut ss[..], l, 0, false);
+        if failed(cs[..]) {
+            if !sem_stash_err(mut cs[..], mut ss[..]) { return 0 - 1; }
+            c_expect(source[..], mut nd[..], mut tn[..], mut sy[..], mut wk[..], mut cs[..], mut sr[..], mut ss[..], r, ty_of(3));
+            if !failed(cs[..]) { c_fail(mut cs[..], 3003, nd[l].pos); }
+            return 0 - 1;
+        }
+        if !ty_is_unsigned(t) {
+            c_fail(mut cs[..], 3003, nd[l].pos);
+            if !sem_stash_err(mut cs[..], mut ss[..]) { return 0 - 1; }
+            c_expect(source[..], mut nd[..], mut tn[..], mut sy[..], mut wk[..], mut cs[..], mut sr[..], mut ss[..], r, ty_of(3));
+            if !failed(cs[..]) { c_fail(mut cs[..], 3003, nd[l].pos); }
+            return 0 - 1;
+        }
+        c_expect(source[..], mut nd[..], mut tn[..], mut sy[..], mut wk[..], mut cs[..], mut sr[..], mut ss[..], r, ty_of(3));
+        return t;
+    }
+    let mut first: i64 = l;
+    let mut second: i64 = r;
+    if flexible(nd[..], l) && !flexible(nd[..], r) {
+        first = r;
+        second = l;
+    }
+    let t: i64 = c_value(source[..], mut nd[..], mut tn[..], mut sy[..], mut wk[..], mut cs[..], mut sr[..], mut ss[..], first, 0, false);
+    if failed(cs[..]) {
+        if !sem_stash_err(mut cs[..], mut ss[..]) { return 0 - 1; }
+        let t2: i64 = c_value(source[..], mut nd[..], mut tn[..], mut sy[..], mut wk[..], mut cs[..], mut sr[..], mut ss[..], second, 0, false);
+        if failed(cs[..]) { return 0 - 1; }
+        return t2;
+    }
+    c_expect(source[..], mut nd[..], mut tn[..], mut sy[..], mut wk[..], mut cs[..], mut sr[..], mut ss[..], second, t);
+    if failed(cs[..]) { return 0 - 1; }
+    if op == 3 || op == 4 {
+        let tk: i64 = ty_kind(t);
+        if tk != 0 && tk != 1 && tk != 6 {
+            return c_fail(mut cs[..], 3003, nd[e].pos);
+        }
+        return ty_bool();
+    }
+    if op <= 8 {
+        if !ty_is_integer(t) {
+            return c_fail(mut cs[..], 3003, nd[e].pos);
+        }
+        return ty_bool();
+    }
+    if op == 9 || op == 10 || op == 11 {
+        if !ty_is_unsigned(t) {
+            return c_fail(mut cs[..], 3003, nd[e].pos);
+        }
+        return t;
+    }
+    if !ty_is_integer(t) {
+        return c_fail(mut cs[..], 3003, nd[e].pos);
+    }
+    return t;
+}
+
+// B3-CORE §4.5. `ann` is the declared [N]T if has_ann. Returns the array type.
+fn c_array_init(source: []u8, nd: []mut Node, tn: []mut TName, sy: []mut Sym, wk: []mut i64, cs: []mut CheckState,
+                sr: []mut SemRef, ss: []mut SemState,
+                e: i64, ann: i64, has_ann: bool) -> i64 {
+    let k: NodeKind = nd[e].kind;
+    if k != NodeKind.EArrayRep && k != NodeKind.EArrayList {
+        return c_fail(mut cs[..], 3003, nd[e].pos);
+    }
+    let mut count: i64 = 0;
+    if k == NodeKind.EArrayRep {
+        let n: LitValue = literal_value(source[..], nd[e].b);
+        if cs[0].general {
+            if !n.ok || n.value > (frame_encoding_bytes() as u64) { return c_fail(mut cs[..], host_limit_code(), nd[e].b); }
+        } else if !n.ok || n.value > 65536 {
+            return c_fail(mut cs[..], 3018, nd[e].b);
+        }
+        count = n.value as i64;
+    } else {
+        count = nd[e].b;
+    }
+    let mut elem: i64 = 0;
+    if has_ann {
+        elem = ty_element(ann);
+    } else {
+        let mut rigid: i64 = nd[e].a;
+        while rigid >= 0 && flexible(nd[..], rigid) {
+            rigid = nd[rigid].next;
+        }
+        if rigid >= 0 {
+            elem = c_value(source[..], mut nd[..], mut tn[..], mut sy[..], mut wk[..], mut cs[..], mut sr[..], mut ss[..], rigid, 0, false);
+            if failed(cs[..]) { return 0 - 1; }
+            let ek: i64 = ty_kind(elem);
+            if ek != 0 && ek != 5 && ek != 6 {
+                return c_fail(mut cs[..], 3003, nd[rigid].pos);
+            }
+        }
+    }
+    let mut kid: i64 = nd[e].a;
+    while kid >= 0 {
+        c_expect(source[..], mut nd[..], mut tn[..], mut sy[..], mut wk[..], mut cs[..], mut sr[..], mut ss[..], kid, elem);
+        if failed(cs[..]) { return 0 - 1; }
+        kid = nd[kid].next;
+    }
+    let size: i64 = size_of(source[..], nd[..], tn[..], mut sy[..], mut wk[..], mut cs[..], elem);
+    if failed(cs[..]) { return 0 - 1; }
+    if cs[0].general {
+        if count * size > frame_encoding_bytes() { return c_fail(mut cs[..], host_limit_code(), nd[e].pos); }
+    } else if count * size > 524288 {
+        return c_fail(mut cs[..], 3018, nd[e].pos);
+    }
+    if has_ann && ty_len(ann) != count {
+        return c_fail(mut cs[..], 3003, nd[e].pos);
+    }
+    return c_record(mut nd[..], e, ty_with_len(ty_sequence(2, elem), count));
+}
+
+// The type of a bare name used as an index, slice or len source (B3 §3.3a, §4.3).
+fn c_sequence(source: []u8, nd: []mut Node, sy: []Sym, wk: []i64, cs: []mut CheckState,
+              sr: []mut SemRef, ss: []mut SemState, e: i64) -> i64 {
+    if nd[e].kind == NodeKind.EStr && !has_flag(nd[e], f_parens()) {
+        return c_fail(mut cs[..], 3011, nd[e].pos);
+    }
+    if !is_bare_name(nd[..], e) {
+        return c_fail(mut cs[..], 3003, nd[e].pos);
+    }
+    let l: i64 = local_at(source[..], sy[..], wk[..], mut cs[..], mut sr[..], mut ss[..], nd[e].ts, 3);
+    if failed(cs[..]) { return 0 - 1; }
+    if !ty_is_sequence(sy[l].local_ty) {
+        return c_fail(mut cs[..], 3003, nd[e].pos);
+    }
+    return c_record(mut nd[..], e, sy[l].local_ty);
+}
+
+fn fn_fails_with(source: []u8, nd: []Node, cs: []CheckState, err_pos: i64, is_alloc: bool) -> bool {
+    let mine: i64 = nd[cs[0].fn_node].c;
+    if mine < 0 {
+        return false;
+    }
+    if is_alloc {
+        return bytes_equal(source[mine..name_end(source[..], mine)], "Alloc");
+    }
+    return same_text(source[..], mine, err_pos);
+}
+
+// B3 §6.2: try c. B3-02 §4.5: try alloc [v; n], typed by the expected type.
+fn c_try_expr(source: []u8, nd: []mut Node, tn: []mut TName, sy: []mut Sym, wk: []mut i64, cs: []mut CheckState,
+              sr: []mut SemRef, ss: []mut SemState,
+              e: i64, want: i64, has_want: bool) -> i64 {
+    let inner: i64 = nd[e].a;
+    if nd[inner].kind == NodeKind.EAlloc {
+        let t: i64 = c_alloc_expr(source[..], mut nd[..], mut tn[..], mut sy[..], mut wk[..], mut cs[..], mut sr[..], mut ss[..], inner, want, has_want);
+        if failed(cs[..]) { return 0 - 1; }
+        if !fn_fails_with(source[..], nd[..], cs[..], 0, true) {
+            return c_fail(mut cs[..], 3015, nd[e].pos);
+        }
+        return t;
+    }
+    let callee: i64 = c_fallible_call(source[..], mut nd[..], mut tn[..], mut sy[..], mut wk[..], mut cs[..], mut sr[..], mut ss[..], inner);
+    if failed(cs[..]) { return 0 - 1; }
+    if !fn_fails_with(source[..], nd[..], cs[..], fn_err(nd[..], sy[..], callee), false) {
+        return c_fail(mut cs[..], 3015, nd[e].pos);
+    }
+    return fn_ret(nd[..], sy[..], callee);
+}
+
+// Checks call c as consumed (B3 §6.2), then requires its callee to be fallible. Returns the callee's sym.
+fn c_fallible_call(source: []u8, nd: []mut Node, tn: []mut TName, sy: []mut Sym, wk: []mut i64, cs: []mut CheckState,
+                   sr: []mut SemRef, ss: []mut SemState, c: i64) -> i64 {
+    c_call(source[..], mut nd[..], mut tn[..], mut sy[..], mut wk[..], mut cs[..], mut sr[..], mut ss[..], c, true);
+    if failed(cs[..]) { return 0 - 1; }
+    let callee: i64 = sym_at(source[..], sy[..], wk[..], cs[..], nd[c].ts);
+    if sy[callee].item_kind != 1 || fn_err(nd[..], sy[..], callee) < 0 {
+        return c_fail(mut cs[..], 3015, nd[c].pos);
+    }
+    c_record(mut nd[..], c, fn_ret(nd[..], sy[..], callee));
+    return callee;
+}
+
+// B3-02 §4.5: alloc [v; n]. The element type comes from an expected own []T,
+// else from v by B3 §4.4 (default i64); n is i64.
+fn c_alloc_expr(source: []u8, nd: []mut Node, tn: []mut TName, sy: []mut Sym, wk: []mut i64, cs: []mut CheckState,
+                sr: []mut SemRef, ss: []mut SemState,
+                e: i64, want: i64, has_want: bool) -> i64 {
+    let mut elem: i64 = 0;
+    let mut elem_failed: bool = false;
+    if has_want && ty_kind(want) == 4 {
+        elem = ty_element(want);
+        c_expect(source[..], mut nd[..], mut tn[..], mut sy[..], mut wk[..], mut cs[..], mut sr[..], mut ss[..], nd[e].a, elem);
+    } else {
+        elem = c_value(source[..], mut nd[..], mut tn[..], mut sy[..], mut wk[..], mut cs[..], mut sr[..], mut ss[..], nd[e].a, 0, false);
+        if !failed(cs[..]) {
+            let ek: i64 = ty_kind(elem);
+            if ek != 0 && ek != 5 && ek != 6 {
+                c_fail(mut cs[..], 3003, nd[nd[e].a].pos);
+            }
+        }
+    }
+    if failed(cs[..]) {
+        if !sem_stash_err(mut cs[..], mut ss[..]) { return 0 - 1; }
+        elem_failed = true;
+    }
+    c_extent(source[..], mut nd[..], mut tn[..], mut sy[..], mut wk[..], mut cs[..], mut sr[..], mut ss[..], nd[e].b);
+    if failed(cs[..]) { return 0 - 1; }
+    if elem_failed {
+        return c_fail(mut cs[..], 3003, nd[e].pos);
+    }
+    return c_record(mut nd[..], e, ty_sequence(4, elem));
+}
+
+// A call; `consumed` says whether it is under `try` or `let ... else` (B3 §6.2).
+// Observes a recovered call's arguments so their references stay navigable (A5.10 L-01, R2-05).
+fn c_observe_call_args(source: []u8, nd: []mut Node, tn: []mut TName, sy: []mut Sym, wk: []mut i64, cs: []mut CheckState,
+                       sr: []mut SemRef, ss: []mut SemState, e: i64) -> i64 {
+    let mut ua: i64 = nd[e].a;
+    while ua >= 0 {
+        if nd[ua].kind == NodeKind.ESlice {
+            c_sequence(source[..], mut nd[..], sy[..], wk[..], mut cs[..], mut sr[..], mut ss[..], nd[ua].a);
+            if failed(cs[..]) { sem_stash_err(mut cs[..], mut ss[..]); }
+            if !has_flag(nd[ua], f_full()) {
+                c_extent(source[..], mut nd[..], mut tn[..], mut sy[..], mut wk[..], mut cs[..], mut sr[..], mut ss[..], nd[ua].b);
+                if failed(cs[..]) { sem_stash_err(mut cs[..], mut ss[..]); }
+                c_extent(source[..], mut nd[..], mut tn[..], mut sy[..], mut wk[..], mut cs[..], mut sr[..], mut ss[..], nd[ua].c);
+                if failed(cs[..]) { sem_stash_err(mut cs[..], mut ss[..]); }
+            }
+        } else {
+            c_value(source[..], mut nd[..], mut tn[..], mut sy[..], mut wk[..], mut cs[..], mut sr[..], mut ss[..], ua, 0, false);
+            if failed(cs[..]) { sem_stash_err(mut cs[..], mut ss[..]); }
+        }
+        ua = nd[ua].next;
+    }
+    return 0;
+}
+
+fn c_call(source: []u8, nd: []mut Node, tn: []mut TName, sy: []mut Sym, wk: []mut i64, cs: []mut CheckState,
+          sr: []mut SemRef, ss: []mut SemState, e: i64, consumed: bool) -> i64 {
+    let pos: i64 = nd[e].pos;
+    let cpos: i64 = nd[e].ts;
+    let s: i64 = sym_at(source[..], sy[..], wk[..], cs[..], cpos);
+    let kind: i64 = sy[s].item_kind;
+    if sy[s].local_on || kind == 2 || kind == 3 || kind == 4 {
+        // A known non-function used as a callee: the placeholder (kind 0, no target) is never
+        // navigated, but marks the call result as a checker fallback (R2-05).
+        if ss[0].enabled {
+            sem_push_ref(mut sr[..], mut ss[..], cpos, name_end(source[..], cpos), 0 - 1, 0, 0 - 1);
+        }
+        c_fail(mut cs[..], 3003, pos);
+        if ss[0].recover_in_fn && sem_stash_err(mut cs[..], mut ss[..]) {
+            c_observe_call_args(source[..], mut nd[..], mut tn[..], mut sy[..], mut wk[..], mut cs[..], mut sr[..], mut ss[..], e);
+            return ty_i64();
+        }
+        return 0 - 1;
+    }
+    if kind != 1 {
+        if ss[0].enabled {
+            sem_push_ref(mut sr[..], mut ss[..], cpos, name_end(source[..], cpos), 0 - 1, 8, 0 - 1);
+        }
+        let svc: i64 = host_service_of(source[cpos..name_end(source[..], cpos)]);
+        if svc != 0 && (cs[0].allowed / svc) % 2 == 0 {  // B8-CORE §4.9
+            c_fail(mut cs[..], 3028, pos);
+        } else {
+            c_fail(mut cs[..], 3001, pos);
+        }
+        if ss[0].recover_in_fn && sem_stash_err(mut cs[..], mut ss[..]) {
+            c_observe_call_args(source[..], mut nd[..], mut tn[..], mut sy[..], mut wk[..], mut cs[..], mut sr[..], mut ss[..], e);
+            return ty_i64();
+        }
+        return 0 - 1;
+    }
+    if ss[0].enabled {
+        sem_push_ref(mut sr[..], mut ss[..], cpos, name_end(source[..], cpos), sy[s].item_decl, 8, fn_ret(nd[..], sy[..], s));
+    }
+    if cs[0].library && sy[s].item <= 0 - 2 {
+        c_fail(mut cs[..], 5009, pos);
+        if !sem_stash_err(mut cs[..], mut ss[..]) { return 0 - 1; }
+    }
+    if fn_err(nd[..], sy[..], s) >= 0 && !consumed {
+        c_fail(mut cs[..], 3014, pos);
+        if !sem_stash_err(mut cs[..], mut ss[..]) { return 0 - 1; }
+    }
+    if fn_param_count(nd[..], sy[..], s) != nd[e].b {
+        c_fail(mut cs[..], 3005, pos);
+        if !sem_stash_err(mut cs[..], mut ss[..]) { return 0 - 1; }
+    }
+    let mut param: i64 = 0 - 1;
+    if sy[s].item >= 0 {
+        param = nd[sy[s].item].a;
+    }
+    let mut a: i64 = nd[e].a;
+    let mut ak: i64 = 0;
+    while a >= 0 {
+        if sy[s].item >= 0 && param < 0 {
+            // Extra argument beyond user function's parameter list (after T005 recovery): observe expression safely.
+            c_value(source[..], mut nd[..], mut tn[..], mut sy[..], mut wk[..], mut cs[..], mut sr[..], mut ss[..], a, 0, false);
+            if failed(cs[..]) {
+                if !sem_stash_err(mut cs[..], mut ss[..]) { return 0 - 1; }
+            }
+            a = nd[a].next;
+            continue;
+        }
+        let mut pt: i64 = builtin_param(sy[s].item, ak);
+        if param >= 0 {
+            pt = nd[param].b;
+            param = nd[param].next;
+        }
+        ak = ak + 1;
+        c_argument(source[..], mut nd[..], mut tn[..], mut sy[..], mut wk[..], mut cs[..], mut sr[..], mut ss[..], a, pt);
+        if failed(cs[..]) {
+            if !sem_stash_err(mut cs[..], mut ss[..]) { return 0 - 1; }
+        }
+        a = nd[a].next;
+    }
+    c_aliasing(source[..], nd[..], mut cs[..], e);
+    if failed(cs[..]) { return 0 - 1; }
+    return fn_ret(nd[..], sy[..], s);
+}
+
+// B3 §5.3, §5.4: one argument for a parameter of type param.
+fn c_argument(source: []u8, nd: []mut Node, tn: []mut TName, sy: []mut Sym, wk: []mut i64, cs: []mut CheckState,
+              sr: []mut SemRef, ss: []mut SemState, a: i64, param: i64) -> i64 {
+    let k: NodeKind = nd[a].kind;
+    let pos: i64 = nd[a].pos;
+    let parens: bool = has_flag(nd[a], f_parens());
+    let pk: i64 = ty_kind(param);
+    if k == NodeKind.EStr {  // B8 §4.6: only for a []u8 parameter
+        if parens || pk != 3 || ty_is_mut(param) {
+            return c_fail(mut cs[..], 3011, pos);
+        }
+        if ty_element(param) != ty_of(1) {
+            return c_fail(mut cs[..], 3003, pos);
+        }
+        return c_record(mut nd[..], a, param);
+    }
+    if k == NodeKind.ESlice && parens {
+        if ss[0].recover_in_fn {
+            c_value(source[..], mut nd[..], mut tn[..], mut sy[..], mut wk[..], mut cs[..], mut sr[..], mut ss[..], a, 0, false);
+            if failed(cs[..]) { sem_stash_err(mut cs[..], mut ss[..]); }
+        }
+        return c_fail(mut cs[..], 3011, pos);
+    }
+    if pk == 4 {  // B3-02 §4.4: a move of a bare owner name
+        if k == NodeKind.ESlice {
+            if ss[0].recover_in_fn {
+                c_value(source[..], mut nd[..], mut tn[..], mut sy[..], mut wk[..], mut cs[..], mut sr[..], mut ss[..], a, 0, false);
+                if failed(cs[..]) { sem_stash_err(mut cs[..], mut ss[..]); }
+            }
+            return c_fail(mut cs[..], 3003, pos);
+        }
+        if k == NodeKind.EName && parens {
+            let s: i64 = sym_at(source[..], sy[..], wk[..], cs[..], nd[a].ts);
+            if sy[s].local_on && sy[s].local_ty == param {
+                if ss[0].enabled {
+                    sem_push_ref(mut sr[..], mut ss[..], nd[a].ts, name_end(source[..], nd[a].ts), sy[s].local_decl, 3, sy[s].local_ty);
+                }
+                return c_fail(mut cs[..], 3019, pos);
+            }
+        }
+        let got: i64 = c_value(source[..], mut nd[..], mut tn[..], mut sy[..], mut wk[..], mut cs[..], mut sr[..], mut ss[..], a, param, true);
+        if failed(cs[..]) { return 0 - 1; }
+        if got != param {
+            return c_fail(mut cs[..], 3003, pos);
+        }
+        if !is_bare_name(nd[..], a) {
+            return c_fail(mut cs[..], 3019, pos);
+        }
+        return 0;
+    }
+    if pk != 3 {
+        if k == NodeKind.ESlice {
+            if ss[0].recover_in_fn {
+                c_value(source[..], mut nd[..], mut tn[..], mut sy[..], mut wk[..], mut cs[..], mut sr[..], mut ss[..], a, 0, false);
+                if failed(cs[..]) { sem_stash_err(mut cs[..], mut ss[..]); }
+            }
+            return c_fail(mut cs[..], 3003, pos);
+        }
+        // c_value directly, not c_expect: value -> call -> argument -> value is
+        // three calls per level of nested calls (B1-CORE §7.10).
+        let got: i64 = c_value(source[..], mut nd[..], mut tn[..], mut sy[..], mut wk[..], mut cs[..], mut sr[..], mut ss[..], a, param, true);
+        if failed(cs[..]) { return 0 - 1; }
+        if got != param {
+            return c_fail(mut cs[..], 3003, pos);
+        }
+        return 0;
+    }
+    if k != NodeKind.ESlice {
+        if ss[0].recover_in_fn {
+            c_value(source[..], mut nd[..], mut tn[..], mut sy[..], mut wk[..], mut cs[..], mut sr[..], mut ss[..], a, 0, false);
+            if failed(cs[..]) { sem_stash_err(mut cs[..], mut ss[..]); }
+        }
+        return c_fail(mut cs[..], 3003, pos);
+    }
+    let base: i64 = nd[a].a;
+    let mut slice_ok: bool = true;
+    let src: i64 = c_sequence(source[..], mut nd[..], sy[..], wk[..], mut cs[..], mut sr[..], mut ss[..], base);
+    if failed(cs[..]) {
+        if !sem_stash_err(mut cs[..], mut ss[..]) { return 0 - 1; }
+        slice_ok = false;
+        if !is_bare_name(nd[..], base) {
+            c_value(source[..], mut nd[..], mut tn[..], mut sy[..], mut wk[..], mut cs[..], mut sr[..], mut ss[..], base, 0, false);
+            if failed(cs[..]) { sem_stash_err(mut cs[..], mut ss[..]); }
+        }
+    } else {
+        if ty_element(src) != ty_element(param) {
+            c_fail(mut cs[..], 3003, pos);
+            if !sem_stash_err(mut cs[..], mut ss[..]) { return 0 - 1; }
+            slice_ok = false;
+        }
+        let is_mut: bool = has_flag(nd[a], f_mut());
+        if slice_ok && is_mut != ty_is_mut(param) {
+            c_fail(mut cs[..], 3003, pos);
+            if !sem_stash_err(mut cs[..], mut ss[..]) { return 0 - 1; }
+            slice_ok = false;
+        }
+        if slice_ok && is_mut {
+            let l: i64 = sym_at(source[..], sy[..], wk[..], cs[..], nd[base].ts);
+            let mut writable: bool = sy[l].local_mut;
+            if ty_kind(src) == 3 {
+                writable = ty_is_mut(src);
+            }
+            if !writable {
+                c_fail(mut cs[..], 3004, pos);
+                if !sem_stash_err(mut cs[..], mut ss[..]) { return 0 - 1; }
+                slice_ok = false;
+            }
+        }
+    }
+    if !has_flag(nd[a], f_full()) {
+        c_extent(source[..], mut nd[..], mut tn[..], mut sy[..], mut wk[..], mut cs[..], mut sr[..], mut ss[..], nd[a].b);
+        if failed(cs[..]) {
+            if !sem_stash_err(mut cs[..], mut ss[..]) { return 0 - 1; }
+        }
+        c_extent(source[..], mut nd[..], mut tn[..], mut sy[..], mut wk[..], mut cs[..], mut sr[..], mut ss[..], nd[a].c);
+        if failed(cs[..]) { return 0 - 1; }
+    }
+    if !slice_ok { return 0 - 1; }
+    c_record(mut nd[..], base, src);
+    return c_record(mut nd[..], a, param);
+}
+
+// lo and hi of a slice with two plain literal bounds; ok false otherwise.
+struct Range {
+    ok: bool,
+    lo: u64,
+    hi: u64
+}
+
+fn literal_range(source: []u8, nd: []Node, s: i64) -> Range {
+    let none: Range = Range { ok: false, lo: 0, hi: 0 };
+    if has_flag(nd[s], f_full()) || !is_literal(nd[..], nd[s].b) || !is_literal(nd[..], nd[s].c) {
+        return none;
+    }
+    let l: LitValue = literal_value(source[..], nd[nd[s].b].ts);
+    let h: LitValue = literal_value(source[..], nd[nd[s].c].ts);
+    if !l.ok || !h.ok {
+        return none;
+    }
+    return Range { ok: true, lo: l.value, hi: h.value };
+}
+
+// B3-CORE §5.5: a mut slice argument must not share its root with another slice argument.
+fn c_aliasing(source: []u8, nd: []Node, cs: []mut CheckState, c: i64) -> i64 {
+    let mut a: i64 = nd[c].a;
+    while a >= 0 {
+        if nd[a].kind == NodeKind.ESlice && has_flag(nd[a], f_mut()) && is_bare_name(nd[..], nd[a].a) {
+            let mut b: i64 = nd[c].a;
+            while b >= 0 {
+                if b != a && nd[b].kind == NodeKind.ESlice && is_bare_name(nd[..], nd[b].a) &&
+                   same_text(source[..], nd[nd[b].a].ts, nd[nd[a].a].ts) {
+                    let r1: Range = literal_range(source[..], nd[..], a);
+                    let r2: Range = literal_range(source[..], nd[..], b);
+                    if !(r1.ok && r2.ok && (r1.hi <= r2.lo || r2.hi <= r1.lo)) {
+                        return c_fail(mut cs[..], 3013, nd[b].pos);
+                    }
+                }
+                b = nd[b].next;
+            }
+        }
+        a = nd[a].next;
+    }
+    return 0;
+}
+
+// ---- foreign C ABI (experimental B5, A2.1) ----
+
+fn c_decode_ext(source: []u8, nd: []Node, f: i64, buf: []mut u8) -> i64 {
+    if nd[f].ty >= 0 {
+        let start: i64 = nd[f].ty;
+        let end: i64 = token_end(source[..], start);
+        let mut k: i64 = start + 1;
+        let mut n: i64 = 0;
+        while k < end - 1 {
+            if n >= len(buf) { return 0 - 1; }
+            if source[k] == '\\' {
+                let e: Escape = scan_escape(source[..], k);
+                buf[n] = e.value;
+                k = e.next;
+            } else {
+                buf[n] = source[k];
+                k = k + 1;
+            }
+            n = n + 1;
+        }
+        return n;
+    }
+    let start2: i64 = nd[f].ts;
+    let end2: i64 = name_end(source[..], start2);
+    if end2 - start2 > len(buf) { return 0 - 1; }
+    let mut j: i64 = 0;
+    while start2 + j < end2 {
+        buf[j] = source[start2 + j];
+        j = j + 1;
+    }
+    return end2 - start2;
+}
+
+fn c_valid_c_ident(s: []u8) -> bool {
+    if len(s) == 0 { return false; }
+    let c0: u8 = s[0];
+    if !((c0 >= 'A' && c0 <= 'Z') || (c0 >= 'a' && c0 <= 'z') || c0 == '_') { return false; }
+    let mut k: i64 = 1;
+    while k < len(s) {
+        let c: u8 = s[k];
+        if !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_') { return false; }
+        k = k + 1;
+    }
+    return true;
+}
+
+fn c_starts_with(s: []u8, pfx: []u8) -> bool {
+    if len(s) < len(pfx) { return false; }
+    return bytes_equal(s[0..len(pfx)], pfx[..]);
+}
+
+fn c_reserved_ffi_sym(s: []u8) -> bool {
+    return bytes_equal(s[..], "main") || c_starts_with(s[..], "__bag_") ||
+           c_starts_with(s[..], "bag_rt_") || c_starts_with(s[..], "bagffi_") || c_starts_with(s[..], "__imp_");
+}
+
+// R3-F04: in library mode with --lib-prefix P, symbols colliding with P_init, P_shutdown,
+// P_abi_version, P_debug_state, or P_debug_inject_fault are diagnosed as positioned F002.
+fn c_lifecycle_suffix_match(s: []u8, plen: i64, suf: []u8) -> bool {
+    return len(s) == plen + len(suf) && bytes_equal(s[plen..len(s)], suf[..]);
+}
+
+fn c_lifecycle_collision(s: []u8, prefix: []u8) -> bool {
+    let plen: i64 = len(prefix);
+    if plen == 0 || len(s) <= plen || !bytes_equal(s[0..plen], prefix[..]) { return false; }
+    return c_lifecycle_suffix_match(s[..], plen, "_init") ||
+           c_lifecycle_suffix_match(s[..], plen, "_shutdown") ||
+           c_lifecycle_suffix_match(s[..], plen, "_abi_version") ||
+           c_lifecycle_suffix_match(s[..], plen, "_debug_state") ||
+           c_lifecycle_suffix_match(s[..], plen, "_debug_inject_fault");
+}
+
+fn c_in_allowlist(allow: []u8, sym: []u8) -> bool {
+    let mut p: i64 = 0;
+    while p < len(allow) {
+        while p < len(allow) && (allow[p] == ' ' || allow[p] == ',' || allow[p] == 13) { p = p + 1; }
+        if p >= len(allow) { break; }
+        let mut q: i64 = p;
+        while q < len(allow) && allow[q] != ' ' && allow[q] != ',' && allow[q] != 13 { q = q + 1; }
+        if bytes_equal(allow[p..q], sym[..]) { return true; }
+        p = q;
+    }
+    return false;
+}
+
+fn c_is_c_value_ty(source: []u8, nd: []Node, tn: []TName, sy: []Sym, wk: []i64, cs: []CheckState, t: i64) -> bool {
+    let k: i64 = ty_kind(t);
+    if k == 0 { return ty_scalar(t) != 6; }  // i64, u8, u16, u32, u64, bool (NOT size)
+    if k == 5 {
+        let s: i64 = tsym(source[..], tn[..], sy[..], wk[..], cs[..], ty_name(t));
+        if s >= 0 && sy[s].item_kind == 3 {
+            return has_flag(nd[sy[s].item], f_extern_c());
+        }
+    }
+    return false;
+}
+
+fn c_is_c_param_ty(source: []u8, nd: []Node, tn: []TName, sy: []Sym, wk: []i64, cs: []CheckState, t: i64) -> bool {
+    if c_is_c_value_ty(source[..], nd[..], tn[..], sy[..], wk[..], cs[..], t) { return true; }
+    return ty_kind(t) == 3 && ty_element(t) == ty_of(1);  // []u8 or []mut u8
+}
+
+fn c_extern_struct_check(source: []u8, nd: []Node, tn: []TName, sy: []Sym, wk: []i64, cs: []mut CheckState, d: i64) -> i64 {
+    if !has_flag(nd[d], f_extern_c()) { return 0; }
+    let mut f: i64 = nd[d].a;
+    while f >= 0 {
+        if !c_is_c_value_ty(source[..], nd[..], tn[..], sy[..], wk[..], cs[..], nd[f].b) {
+            return c_fail(mut cs[..], 5004, nd[f].pos);
+        }
+        f = nd[f].next;
+    }
+    return 0;
+}
+
+fn c_dup_ext_sym(source: []u8, nd: []Node, first: i64, target: i64, sym: []u8) -> bool {
+    let mut prev: [512]u8 = [0; 512];
+    let mut it: i64 = first;
+    while it >= 0 && it != target {
+        if nd[it].kind == NodeKind.IFn && (has_flag(nd[it], f_extern_import()) || has_flag(nd[it], f_extern_export())) {
+            let n: i64 = c_decode_ext(source[..], nd[..], it, mut prev[..]);
+            if n >= 0 && bytes_equal(prev[0..n], sym[..]) { return true; }
+        }
+        it = nd[it].next;
+    }
+    return false;
+}
+
+// ---- functions and the program ----
+
+fn check_function(source: []u8, nd: []mut Node, tn: []mut TName, sy: []mut Sym, wk: []mut i64, cs: []mut CheckState, f: i64) -> i64 {
+    return check_function_ffi(source[..], mut nd[..], mut tn[..], mut sy[..], mut wk[..], mut cs[..], f, f, "");
+}
+
+fn check_function_ffi(source: []u8, nd: []mut Node, tn: []mut TName, sy: []mut Sym, wk: []mut i64, cs: []mut CheckState,
+                      f: i64, first: i64, ffi_allow: []u8) -> i64 {
+    return check_function_ffi_lib(source[..], mut nd[..], mut tn[..], mut sy[..], mut wk[..], mut cs[..], f, first, ffi_allow[..], "");
+}
+
+fn check_function_ffi_lib(source: []u8, nd: []mut Node, tn: []mut TName, sy: []mut Sym, wk: []mut i64, cs: []mut CheckState,
+                          f: i64, first: i64, ffi_allow: []u8, lib_prefix: []u8) -> i64 {
+    let mut sd: [1]SemDecl = [empty_sem_decl()];
+    let mut sr: [1]SemRef = [empty_sem_ref()];
+    let mut ss: [1]SemState = [empty_sem_state()];
+    return check_function_obs(source[..], mut nd[..], mut tn[..], mut sy[..], mut wk[..], mut cs[..],
+                              mut sd[..], mut sr[..], mut ss[..], f, first, ffi_allow[..], lib_prefix[..]);
+}
+
+fn check_function_obs(source: []u8, nd: []mut Node, tn: []mut TName, sy: []mut Sym, wk: []mut i64, cs: []mut CheckState,
+                      sd: []mut SemDecl, sr: []mut SemRef, ss: []mut SemState,
+                      f: i64, first: i64, ffi_allow: []u8, lib_prefix: []u8) -> i64 {
+    cs[0].fn_node = f;
+    pop_scope(mut sy[..], wk[..], mut cs[..], 0);
+    let is_imp: bool = has_flag(nd[f], f_extern_import());
+    let is_exp: bool = has_flag(nd[f], f_extern_export());
+    let is_ext: bool = is_imp || is_exp;
+    if is_ext {
+        let mut ext_buf: [512]u8 = [0; 512];
+        let ext_len: i64 = c_decode_ext(source[..], nd[..], f, mut ext_buf[..]);
+        let mut sym_pos: i64 = nd[f].pos;
+        if nd[f].ty >= 0 { sym_pos = nd[f].ty; }
+        let fn_end: i64 = name_end(source[..], nd[f].ts);
+        if ext_len < 0 || !c_valid_c_ident(ext_buf[0..ext_len]) || c_reserved_ffi_sym(ext_buf[0..ext_len]) ||
+           (cs[0].library && c_lifecycle_collision(ext_buf[0..ext_len], lib_prefix[..])) ||
+           bytes_equal(source[nd[f].ts..fn_end], "main") {
+            return c_fail(mut cs[..], 5002, sym_pos);
+        }
+        if c_dup_ext_sym(source[..], nd[..], first, f, ext_buf[0..ext_len]) {
+            return c_fail(mut cs[..], 5003, sym_pos);
+        }
+        if is_imp {
+            if nd[f].c >= 0 {
+                c_fail(mut cs[..], 5005, nd[f].c);
+                if !sem_stash_err(mut cs[..], mut ss[..]) { return 0 - 1; }
+            }
+            if (cs[0].allowed / 16) % 2 == 0 {
+                c_fail(mut cs[..], 5007, nd[f].pos);
+                if !sem_stash_err(mut cs[..], mut ss[..]) { return 0 - 1; }
+            }
+            if !c_in_allowlist(ffi_allow[..], ext_buf[0..ext_len]) {
+                c_fail(mut cs[..], 5008, sym_pos);
+                if !sem_stash_err(mut cs[..], mut ss[..]) { return 0 - 1; }
+            }
+            if ss[0].fn_first_err == 0 {
+                nd[f].flags = nd[f].flags | f_extern_authorized();
+            }
+        }
+        if list_count(nd[..], nd[f].a) > 12 {
+            return c_fail(mut cs[..], 5006, nd[f].pos);
+        }
+    }
+    let err: i64 = nd[f].c;
+    if err >= 0 {
+        let es: i64 = sym_at(source[..], sy[..], wk[..], cs[..], err);
+        if sy[es].item_kind != 2 {
+            if ss[0].enabled {
+                sem_push_ref(mut sr[..], mut ss[..], err, name_end(source[..], err), 0 - 1, 2, 0 - 1);
+            }
+            c_fail(mut cs[..], 3001, err);
+            if !sem_stash_err(mut cs[..], mut ss[..]) { return 0 - 1; }
+        } else if ss[0].enabled {
+            let etid: i64 = tid_at(source[..], mut tn[..], mut cs[..], err);
+            if failed(cs[..]) { return 0 - 1; }
+            sem_push_ref(mut sr[..], mut ss[..], err, name_end(source[..], err), sy[es].item_decl, 2, ty_error_named(etid));
+        }
+    }
+    c_resolve(source[..], nd[..], tn[..], mut sy[..], mut wk[..], mut cs[..], mut sr[..], mut ss[..], nd[f].b, nd[f].pos, nd[f].depth);
+    if failed(cs[..]) {
+        if !sem_stash_err(mut cs[..], mut ss[..]) { return 0 - 1; }
+    }
+    if ty_kind(nd[f].b) == 1 {  // B8 §4.2: error types are not returned
+        c_fail(mut cs[..], 3003, nd[f].pos);
+        if !sem_stash_err(mut cs[..], mut ss[..]) { return 0 - 1; }
+    }
+    if is_ext && !c_is_c_value_ty(source[..], nd[..], tn[..], sy[..], wk[..], cs[..], nd[f].b) {
+        c_fail(mut cs[..], 5004, nd[f].pos);
+        if !sem_stash_err(mut cs[..], mut ss[..]) { return 0 - 1; }
+    }
+    let mut p: i64 = nd[f].a;
+    while p >= 0 {  // B1 §5.2, §6.2
+        c_resolve(source[..], nd[..], tn[..], mut sy[..], mut wk[..], mut cs[..], mut sr[..], mut ss[..], nd[p].b, nd[p].pos, nd[p].d);
+        if failed(cs[..]) {
+            if !sem_stash_err(mut cs[..], mut ss[..]) { return 0 - 1; }
+        }
+        if is_ext && !c_is_c_param_ty(source[..], nd[..], tn[..], sy[..], wk[..], cs[..], nd[p].b) {
+            c_fail(mut cs[..], 5004, nd[p].pos);
+            if !sem_stash_err(mut cs[..], mut ss[..]) { return 0 - 1; }
+        }
+        c_declare(source[..], mut sy[..], mut wk[..], mut cs[..], mut sd[..], mut ss[..],
+                  sym_at(source[..], sy[..], wk[..], cs[..], nd[p].pos), nd[p].pos, nd[p].pos, nd[p].b, false, 8, nd[p].ty);
+        if failed(cs[..]) {
+            if !sem_stash_err(mut cs[..], mut ss[..]) { return 0 - 1; }
+        }
+        p = nd[p].next;
+    }
+    if is_imp { return 0; }
+    cs[0].loops = 0;
+    check_block(source[..], mut nd[..], mut tn[..], mut sy[..], mut wk[..], mut cs[..], mut sd[..], mut sr[..], mut ss[..], nd[f].d, 0 - 1, 0, 0);
+    if failed(cs[..]) { return 0 - 1; }
+    if block_can_complete(nd[..], nd[f].d) {  // B8 §6.2
+        return c_fail(mut cs[..], 3006, nd[nd[f].d].pos);
+    }
+    return 0;
+}
+
+fn item_kind_of(k: NodeKind) -> i64 {
+    if k == NodeKind.IFn { return 1; }
+    if k == NodeKind.IError { return 2; }
+    if k == NodeKind.IStruct { return 3; }
+    return 4;
+}
+
+// Every static rule except the ownership states (checker.cpp Checker::run).
+fn check_items(source: []u8, nd: []mut Node, tn: []mut TName, sy: []mut Sym, wk: []mut i64, cs: []mut CheckState, first: i64) -> i64 {
+    return check_items_ffi(source[..], mut nd[..], mut tn[..], mut sy[..], mut wk[..], mut cs[..], first, "");
+}
+
+fn check_items_ffi(source: []u8, nd: []mut Node, tn: []mut TName, sy: []mut Sym, wk: []mut i64, cs: []mut CheckState,
+                   first: i64, ffi_allow: []u8) -> i64 {
+    return check_items_ffi_lib(source[..], mut nd[..], mut tn[..], mut sy[..], mut wk[..], mut cs[..], first, ffi_allow[..], "");
+}
+
+fn check_items_ffi_lib(source: []u8, nd: []mut Node, tn: []mut TName, sy: []mut Sym, wk: []mut i64, cs: []mut CheckState,
+                       first: i64, ffi_allow: []u8, lib_prefix: []u8) -> i64 {
+    let mut sd: [1]SemDecl = [empty_sem_decl()];
+    let mut sr: [1]SemRef = [empty_sem_ref()];
+    let mut ss: [1]SemState = [empty_sem_state()];
+    intern_all(source[..], mut sy[..], mut wk[..], mut cs[..]);
+    if failed(cs[..]) { return 0 - 1; }
+    let mut i: i64 = first;
+    while i >= 0 {  // B1 §5.1, B3 §5.1, B8 §5.1: one namespace for items
+        let s: i64 = sym_at(source[..], sy[..], wk[..], cs[..], nd[i].pos);
+        if is_item(sy[..], s) {
+            return c_fail(mut cs[..], 3002, nd[i].pos);
+        }
+        sy[s].item_kind = item_kind_of(nd[i].kind);
+        sy[s].item = i;
+        if nd[i].kind == NodeKind.IEnum || nd[i].kind == NodeKind.IError {
+            variant_insert_all(source[..], nd[..], mut wk[..], cs[..], s, i);
+        }
+        i = nd[i].next;
+    }
+    let mut pass: i64 = 0;
+    while pass < 6 {
+        i = first;
+        while i >= 0 {
+            let k: NodeKind = nd[i].kind;
+            if pass == 0 && k == NodeKind.IError {
+                error_decl(source[..], nd[..], mut cs[..], i);
+            } else if (pass == 1 && k == NodeKind.IEnum) || (pass == 2 && k == NodeKind.IStruct) {
+                member_decl(source[..], nd[..], tn[..], mut sy[..], mut wk[..], mut cs[..], mut sr[..], mut ss[..], i);
+            } else if pass == 3 && k == NodeKind.IStruct {
+                struct_size(source[..], nd[..], tn[..], mut sy[..], mut wk[..], mut cs[..], sym_at(source[..], sy[..], wk[..], cs[..], nd[i].pos));
+            } else if pass == 4 && k == NodeKind.IStruct {
+                c_extern_struct_check(source[..], nd[..], tn[..], sy[..], wk[..], mut cs[..], i);
+            } else if pass == 5 && k == NodeKind.IFn {
+                check_function_obs(source[..], mut nd[..], mut tn[..], mut sy[..], mut wk[..], mut cs[..],
+                                   mut sd[..], mut sr[..], mut ss[..], i, first, ffi_allow[..], lib_prefix[..]);
+            }
+            if failed(cs[..]) { return 0 - 1; }
+            i = nd[i].next;
+        }
+        pass = pass + 1;
+    }
+    if cs[0].library { return 0; }
+    let m: i64 = sym_find(source[..], sy[..], wk[..], cs[..], "main");  // B1 §6.7, B3 §6.1
+    if m < 0 || sy[m].item_kind != 1 {
+        return c_fail(mut cs[..], 3009, 0);
+    }
+    let f: i64 = sy[m].item;
+    if nd[f].a >= 0 || nd[f].b != ty_i64() || nd[f].c >= 0 {
+        return c_fail(mut cs[..], 3009, nd[f].pos);
+    }
+    return 0;
+}
+
+// Analysis-only checker recovery (N2, A4.3): delegates to check_items_recover_obs with observation disabled.
+fn check_items_recover(source: []u8, nd: []mut Node, tn: []mut TName, sy: []mut Sym, wk: []mut i64, cs: []mut CheckState,
+                       first: i64, require_main: bool,
+                       diags: []mut Diag, dcount: []mut i64, overflow: []mut bool) -> i64 {
+    let mut sd: [1]SemDecl = [empty_sem_decl()];
+    let mut sr: [1]SemRef = [empty_sem_ref()];
+    let mut ss: [1]SemState = [empty_sem_state()];
+    return check_items_recover_obs(source[..], mut nd[..], mut tn[..], mut sy[..], mut wk[..], mut cs[..],
+                                   first, require_main, mut diags[..], mut dcount[..], mut overflow[..],
+                                   mut sd[..], mut sr[..], mut ss[..]);
+}
+
+// Register top-level declaration and its AST-level children (variants, fields, parameters) into SemDecl.
+fn sem_register_item(source: []u8, nd: []mut Node, tn: []mut TName, cs: []mut CheckState,
+                     sd: []mut SemDecl, ss: []mut SemState, i: i64) -> i64 {
+    if !ss[0].enabled { return 0 - 1; }
+    let k: NodeKind = nd[i].kind;
+    let npos: i64 = nd[i].pos;
+    let nend: i64 = name_end(source[..], npos);
+    let mut rstart: i64 = npos;
+    let mut rend: i64 = nend;
+    let mut dkind: i64 = item_kind_of(k);
+    let mut dty: i64 = 0 - 1;
+    let mut dfl: i64 = 0;
+    if k == NodeKind.IFn {
+        dty = nd[i].b;
+        if ty_kind(dty) == 4 { dfl = 4; }
+        if nd[i].d >= 0 && nd[nd[i].d].c > rend { rend = nd[nd[i].d].c; }
+    } else {
+        if nd[i].d >= 0 && nd[i].d < rstart { rstart = nd[i].d; }
+        if nd[i].c > rend { rend = nd[i].c; }
+        let tid: i64 = tid_at(source[..], mut tn[..], mut cs[..], npos);
+        if failed(cs[..]) { return 0 - 1; }
+        if k == NodeKind.IError { dty = ty_error_named(tid); }
+        else if k == NodeKind.IStruct { dty = ty_named(5, tid); }
+        else { dty = ty_named(6, tid); }
+    }
+    let pid: i64 = sem_push_decl(mut sd[..], mut ss[..], dkind, npos, rstart, rend, 0 - 1, i, dty, dfl);
+    let mut m: i64 = nd[i].a;
+    while m >= 0 {
+        let mpos: i64 = nd[m].pos;
+        let mend: i64 = name_end(source[..], mpos);
+        if k == NodeKind.IError {
+            let vend: i64 = token_end(source[..], nd[m].b);
+            let mut mrend: i64 = mend;
+            if vend > mrend { mrend = vend; }
+            let vid: i64 = sem_push_decl(mut sd[..], mut ss[..], 5, mpos, mpos, mrend, pid, m, dty, 0);
+            nd[m].ty = vid;
+        } else if k == NodeKind.IEnum {
+            let vid: i64 = sem_push_decl(mut sd[..], mut ss[..], 6, mpos, mpos, mend, pid, m, dty, 0);
+            nd[m].ty = vid;
+        } else if k == NodeKind.IStruct {
+            let fid: i64 = sem_push_decl(mut sd[..], mut ss[..], 7, mpos, mpos, mend, pid, m, nd[m].b, 0);
+            nd[m].ty = fid;
+        } else if k == NodeKind.IFn {
+            let mut pfl: i64 = 0;
+            if ty_kind(nd[m].b) == 3 && ty_is_mut(nd[m].b) { pfl = pfl + 1; }
+            if ty_kind(nd[m].b) == 4 { pfl = pfl + 4; }
+            let param_id: i64 = sem_push_decl(mut sd[..], mut ss[..], 8, mpos, mpos, mend, pid, m, nd[m].b, pfl);
+            nd[m].ty = param_id;
+        }
+        m = nd[m].next;
+    }
+    return pid;
+}
+
+// Analysis-only checker recovery with optional N3 semantic observation (A5.2).
+// Ordinary compilation never calls this function.
+fn check_items_recover_obs(source: []u8, nd: []mut Node, tn: []mut TName, sy: []mut Sym, wk: []mut i64, cs: []mut CheckState,
+                           first: i64, require_main: bool,
+                           diags: []mut Diag, dcount: []mut i64, overflow: []mut bool,
+                           sd: []mut SemDecl, sr: []mut SemRef, ss: []mut SemState) -> i64 {
+    intern_all(source[..], mut sy[..], mut wk[..], mut cs[..]);
+    if failed(cs[..]) { return 0 - 1; }
+    sem_register_builtins(mut sy[..], mut sd[..], mut ss[..]);
+    // Phase 0: register all top-level items without overwriting earlier valid declarations.
+    let mut has_main_fn: bool = false;
+    let mut i: i64 = first;
+    while i >= 0 {
+        if nd[i].kind == NodeKind.IFn {
+            nd[i].flags = nd[i].flags & (255 - f_fn_clean());
+            if bytes_equal(source[nd[i].ts..name_end(source[..], nd[i].ts)], "main") {
+                has_main_fn = true;
+            }
+        }
+        let decl_id: i64 = sem_register_item(source[..], mut nd[..], mut tn[..], mut cs[..], mut sd[..], mut ss[..], i);
+        if failed(cs[..]) { return 0 - 1; }
+        let s: i64 = sym_at(source[..], sy[..], wk[..], cs[..], nd[i].pos);
+        if is_item(sy[..], s) {
+            if ss[0].enabled && decl_id >= 0 { sd[decl_id].flags = sd[decl_id].flags + 8; }
+            diag_push(mut diags[..], mut dcount[..], mut overflow[..], 3002, nd[i].pos, 0 - 1);
+        } else {
+            sy[s].item_kind = item_kind_of(nd[i].kind);
+            sy[s].item = i;
+            sy[s].item_decl = decl_id;
+            if nd[i].kind == NodeKind.IEnum || nd[i].kind == NodeKind.IError {
+                variant_insert_all(source[..], nd[..], mut wk[..], cs[..], s, i);
+            }
+        }
+        i = nd[i].next;
+    }
+    // Pass 0: error declarations.
+    i = first;
+    while i >= 0 {
+        if nd[i].kind == NodeKind.IError {
+            cs[0].err = 0;
+            cs[0].err_pos = 0;
+            error_decl(source[..], nd[..], mut cs[..], i);
+            if cs[0].err == capacity_code() || cs[0].err == host_limit_code() { return 0 - 1; }
+            if failed(cs[..]) {
+                diag_push(mut diags[..], mut dcount[..], mut overflow[..], cs[0].err, cs[0].err_pos, 0 - 1);
+                cs[0].err = 0;
+                cs[0].err_pos = 0;
+            }
+        }
+        i = nd[i].next;
+    }
+    // Pass 1: enum declarations.
+    i = first;
+    while i >= 0 {
+        if nd[i].kind == NodeKind.IEnum {
+            cs[0].err = 0;
+            cs[0].err_pos = 0;
+            member_decl(source[..], nd[..], tn[..], mut sy[..], mut wk[..], mut cs[..], mut sr[..], mut ss[..], i);
+            if cs[0].err == capacity_code() || cs[0].err == host_limit_code() { return 0 - 1; }
+            if failed(cs[..]) {
+                diag_push(mut diags[..], mut dcount[..], mut overflow[..], cs[0].err, cs[0].err_pos, 0 - 1);
+                cs[0].err = 0;
+                cs[0].err_pos = 0;
+            }
+        }
+        i = nd[i].next;
+    }
+    // Pass 2: struct field declarations.
+    let mut structs_valid: bool = true;
+    i = first;
+    while i >= 0 {
+        if nd[i].kind == NodeKind.IStruct {
+            cs[0].err = 0;
+            cs[0].err_pos = 0;
+            member_decl(source[..], nd[..], tn[..], mut sy[..], mut wk[..], mut cs[..], mut sr[..], mut ss[..], i);
+            if cs[0].err == capacity_code() || cs[0].err == host_limit_code() { return 0 - 1; }
+            if failed(cs[..]) {
+                structs_valid = false;
+                diag_push(mut diags[..], mut dcount[..], mut overflow[..], cs[0].err, cs[0].err_pos, 0 - 1);
+                cs[0].err = 0;
+                cs[0].err_pos = 0;
+            }
+        }
+        i = nd[i].next;
+    }
+    // Passes 3 & 4: struct sizes and extern "C" struct layout (only if all structs passed Pass 2).
+    if structs_valid {
+        i = first;
+        while i >= 0 {
+            if nd[i].kind == NodeKind.IStruct {
+                let s_sym: i64 = sym_at(source[..], sy[..], wk[..], cs[..], nd[i].pos);
+                if s_sym >= 0 && sy[s_sym].item_kind == 3 && sy[s_sym].item == i {
+                    cs[0].err = 0;
+                    cs[0].err_pos = 0;
+                    struct_size(source[..], nd[..], tn[..], mut sy[..], mut wk[..], mut cs[..], s_sym);
+                    if cs[0].err == capacity_code() || cs[0].err == host_limit_code() { return 0 - 1; }
+                    if failed(cs[..]) {
+                        diag_push(mut diags[..], mut dcount[..], mut overflow[..], cs[0].err, cs[0].err_pos, 0 - 1);
+                        cs[0].err = 0;
+                        cs[0].err_pos = 0;
+                        break;
+                    }
+                }
+            }
+            i = nd[i].next;
+        }
+        i = first;
+        while i >= 0 {
+            if nd[i].kind == NodeKind.IStruct {
+                cs[0].err = 0;
+                cs[0].err_pos = 0;
+                c_extern_struct_check(source[..], nd[..], tn[..], sy[..], wk[..], mut cs[..], i);
+                if cs[0].err == capacity_code() || cs[0].err == host_limit_code() { return 0 - 1; }
+                if failed(cs[..]) {
+                    diag_push(mut diags[..], mut dcount[..], mut overflow[..], cs[0].err, cs[0].err_pos, 0 - 1);
+                    cs[0].err = 0;
+                    cs[0].err_pos = 0;
+                }
+            }
+            i = nd[i].next;
+        }
+    }
+    // Pass 5: functions, with full scope and loop-depth rollback on failure.
+    i = first;
+    while i >= 0 {
+        if nd[i].kind == NodeKind.IFn {
+            pop_scope(mut sy[..], wk[..], mut cs[..], 0);
+            cs[0].loops = 0;
+            cs[0].err = 0;
+            cs[0].err_pos = 0;
+            ss[0].recover_in_fn = ss[0].enabled;
+            ss[0].fn_first_err = 0;
+            ss[0].fn_first_pos = 0;
+            let fsym: i64 = sym_at(source[..], sy[..], wk[..], cs[..], nd[i].pos);
+            ss[0].cur_fn_decl = 0 - 1;
+            if ss[0].enabled {
+                if sy[fsym].item_kind == 1 && sy[fsym].item == i {
+                    ss[0].cur_fn_decl = sy[fsym].item_decl;
+                } else {
+                    // Duplicate function: find its own SemDecl by node index.
+                    let mut dk: i64 = 0;
+                    while dk < ss[0].ndecls {
+                        if sd[dk].kind == 1 && sd[dk].node == i {
+                            ss[0].cur_fn_decl = dk;
+                            break;
+                        }
+                        dk = dk + 1;
+                    }
+                }
+            }
+            check_function_obs(source[..], mut nd[..], mut tn[..], mut sy[..], mut wk[..], mut cs[..],
+                               mut sd[..], mut sr[..], mut ss[..], i, first, "", "");
+            ss[0].recover_in_fn = false;
+            ss[0].cur_fn_decl = 0 - 1;
+            if cs[0].err == capacity_code() || cs[0].err == host_limit_code() {
+                pop_scope(mut sy[..], wk[..], mut cs[..], 0);
+                return 0 - 1;
+            }
+            if ss[0].fn_first_err != 0 && cs[0].err == 0 {
+                cs[0].err = ss[0].fn_first_err;
+                cs[0].err_pos = ss[0].fn_first_pos;
+            }
+            if failed(cs[..]) {
+                diag_push(mut diags[..], mut dcount[..], mut overflow[..], cs[0].err, cs[0].err_pos, 0 - 1);
+                cs[0].err = 0;
+                cs[0].err_pos = 0;
+            } else {
+                nd[i].flags = nd[i].flags | f_fn_clean();
+            }
+            pop_scope(mut sy[..], wk[..], mut cs[..], 0);
+            cs[0].loops = 0;
+        }
+        i = nd[i].next;
+    }
+    // Entrypoint check: in component mode (require_main == false), validate `main` if any fn `main` is present.
+    if !cs[0].library && (require_main || has_main_fn) {
+        let m: i64 = sym_find(source[..], sy[..], wk[..], cs[..], "main");
+        if m < 0 || sy[m].item_kind != 1 {
+            diag_push(mut diags[..], mut dcount[..], mut overflow[..], 3009, 0, 0);
+        } else {
+            let f: i64 = sy[m].item;
+            if nd[f].a >= 0 || nd[f].b != ty_i64() || nd[f].c >= 0 {
+                diag_push(mut diags[..], mut dcount[..], mut overflow[..], 3009, nd[f].pos, 0 - 1);
+            }
+        }
+    }
+    return 0;
+}

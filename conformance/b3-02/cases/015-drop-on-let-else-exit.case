@@ -1,0 +1,19 @@
+// case: b302-015
+// expect: return 3
+// spec: B3-02 §6.3
+// why: the let-else block returns while big is live; it is dropped
+// ---
+error E { BAD = 1 }
+fn never() -> i64 ! E {
+    fail E.BAD;
+}
+fn body2() -> i64 {
+    let big: own []u8 = alloc [0; 10000000] else e { return 0 - 5; }
+    let r = never() else e { return 1; }
+    return r + len(big);
+}
+fn main() -> i64 {
+    let mut t = 0;
+    for i in 0..3 { t = t + body2(); }
+    return t;
+}

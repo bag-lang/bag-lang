@@ -1,0 +1,8 @@
+// case: b3-138
+// expect: return 8
+// spec: B3-CORE §7.2, §7.4: x before the count
+// ---
+error E { A = 1 }
+fn c() -> u32 ! E { return 3; }
+fn k() -> u8 ! E { let x: u8 = 1; return x << try c(); }
+fn main() -> i64 { let v = k() else e { return 0; } return v as i64; }

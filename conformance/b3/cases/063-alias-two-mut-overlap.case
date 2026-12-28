@@ -1,0 +1,6 @@
+// case: b3-063
+// expect: reject T013
+// spec: B3-CORE §5.5: [0..3] and [2..4] overlap
+// ---
+fn f(d: []mut u8, s: []mut u8) -> i64 { return 0; }
+fn main() -> i64 { let mut a: [4]u8 = [0; 4]; return f(mut a[0..3], mut a[2..4]); }

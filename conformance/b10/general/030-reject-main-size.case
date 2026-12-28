@@ -1,0 +1,7 @@
+// case: b10-general-reject-main-size
+// expect: reject T009
+// profile: general
+// spec: proposed ADR-0026; docs/spec/B10-GENERAL.md
+// why: main stays fn main() -> i64
+// ---
+fn main() -> size { return 1; }

@@ -1,0 +1,8 @@
+// Foreign result validation: cm_bad_bool returns 2, which is not a C bool. Declared as returning
+// bool, the call must trap INVALID_FOREIGN_VALUE (exit status 3) instead of using the value.
+extern "C" fn cm_bad_bool(n: u64) -> bool;
+
+fn main() -> i64 {
+    if cm_bad_bool(0) { return 1; }
+    return 2;
+}

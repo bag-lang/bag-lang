@@ -1,0 +1,903 @@
+// A6.6 / A6.7: Project context resolution, flat-source & module-target composition,
+// overlay source provider (doc_buf > disk), lib/sys attachment, and project snapshot identity.
+
+fn proj_kind_plain() -> i64 { return 0; }
+fn proj_kind_flat() -> i64 { return 1; }
+fn proj_kind_mod_target() -> i64 { return 2; }
+fn proj_kind_mod_standalone() -> i64 { return 3; }
+fn proj_kind_err() -> i64 { return 4; }
+fn proj_kind_mod_diag() -> i64 { return 5; }
+fn proj_kind_exhausted() -> i64 { return 6; }
+
+struct ProjCtx {
+    kind: i64,
+    is_mod_mode: bool,
+    require_main: bool,
+    allow_mask: i64,
+    allow_order: i64,        // A6.9c: see PmTarget.allow_order
+    library: bool,
+    general: bool,
+    nfiles: i64,
+    root_file_id: i64,
+    focus_file_id: i64,
+    comp_len: i64,
+    comp_hash: i64,
+    proj_key_hash: i64,
+    files_hash: i64,
+    manifest_hash: i64,
+    nsegs: i64,
+    err_len: i64,
+    mod_fail: MFail,
+    mod_fail_path_len: i64,
+    // A6.9c: selected-target metadata for baglang/context, as (offset, length) into pstr.
+    // has_meta is false for standalone documents (no manifest).
+    has_meta: bool,
+    man_off: i64, man_len: i64,
+    root_off: i64, root_len: i64,
+    tname_off: i64, tname_len: i64,
+    pname_off: i64, pname_len: i64,
+    prof_off: i64, prof_len: i64,
+    ep_off: i64, ep_len: i64,    // ep_len -1: manifest has no "entrypoint" ("main")
+    man_osrc_off: i64,           // R2.4: raw manifest bytes offset in osrc
+    man_osrc_len: i64            // R2.4: raw manifest bytes length (0 if standalone)
+}
+
+fn empty_proj_ctx() -> ProjCtx {
+    return ProjCtx {
+        kind: 0, is_mod_mode: false, require_main: false, allow_mask: 0, allow_order: 0, library: false, general: false,
+        nfiles: 0, root_file_id: 0, focus_file_id: 0 - 1, comp_len: 0, comp_hash: 0,
+        proj_key_hash: 0, files_hash: 0, manifest_hash: 0, nsegs: 0, err_len: 0,
+        mod_fail: m_no_fail(), mod_fail_path_len: 0,
+        has_meta: false, man_off: 0, man_len: 0, root_off: 0, root_len: 0,
+        tname_off: 0, tname_len: 0, pname_off: 0, pname_len: 0, prof_off: 0, prof_len: 0,
+        ep_off: 0, ep_len: 0 - 1, man_osrc_off: 0, man_osrc_len: 0
+    };
+}
+
+fn proj_hash_mix(h: i64, v: i64) -> i64 {
+    let mut a: i64 = h % 2147483647;
+    if a < 0 { a = a + 2147483647; }
+    let mut c: i64 = (h / 2147483647) % 2147483629;
+    if c < 0 { c = c + 2147483629; }
+    let mut b: i64 = v % 2147483629;
+    if b < 0 { b = b + 2147483629; }
+    let h1: i64 = (a * 131 + b + 17) % 2147483647;
+    let h2: i64 = (c * 257 + b + 31) % 2147483629;
+    return h1 * 2147483648 + h2;
+}
+
+fn proj_hash_bytes(h: i64, b: []u8) -> i64 {
+    return proj_hash_mix(h, ls_hash_source(b[..]));
+}
+
+fn proj_set_err(ctx: []mut ProjCtx, err_buf: []mut u8, msg: []u8) -> i64 {
+    ctx[0].kind = proj_kind_err();
+    let mut n: i64 = len(msg);
+    if n > len(err_buf) { n = len(err_buf); }
+    let mut k: i64 = 0;
+    while k < n { err_buf[k] = msg[k]; k = k + 1; }
+    ctx[0].err_len = n;
+    return 0;
+}
+
+// Builds overlay lookup tables from open documents in `docs`/`names`/`doc_buf`.
+// Returns number of overlays populated.
+fn proj_build_overlays(docs: []LsDoc, names: []u8, ndocs: i64,
+                       ov_paths: []mut u8, ov_poff: []mut i64, ov_plen: []mut i64,
+                       ov_toff: []mut i64, ov_tlen: []mut i64, ov_slot: []mut i64) -> i64 {
+    let mut nov: i64 = 0;
+    let mut pu: i64 = 0;
+    let mut uri_dec: [1024]u8 = [0; 1024];
+    let mut norm_p: [1024]u8 = [0; 1024];
+    let mut k: i64 = 0;
+    while k < ndocs && nov < len(ov_poff) {
+        if docs[k].has_text && docs[k].uri_len > 2 {
+            let u0: i64 = k * ls_max_doc_uri();
+            let ulen: i64 = j_decode(names[u0..u0 + docs[k].uri_len], 0, mut uri_dec[..]);
+            if ulen > 0 {
+                let plen: i64 = p_uri_to_path(uri_dec[0..ulen], mut norm_p[..]);
+                if plen > 0 && pu + plen <= len(ov_paths) {
+                    let mut j: i64 = 0;
+                    while j < plen { ov_paths[pu + j] = norm_p[j]; j = j + 1; }
+                    ov_poff[nov] = pu;
+                    ov_plen[nov] = plen;
+                    ov_toff[nov] = docs[k].text_off;
+                    ov_tlen[nov] = docs[k].text_len;
+                    ov_slot[nov] = k;
+                    pu = pu + plen;
+                    nov = nov + 1;
+                }
+            }
+        }
+        k = k + 1;
+    }
+    return nov;
+}
+
+// Finds an open document matching `norm_path` in the overlay table, or -1.
+fn proj_find_overlay(norm_path: []u8, ov_paths: []u8, ov_poff: []i64, ov_plen: []i64, nov: i64) -> i64 {
+    let mut k: i64 = 0;
+    while k < nov {
+        let p0: i64 = ov_poff[k];
+        let pl: i64 = ov_plen[k];
+        if p_paths_equal(norm_path[..], ov_paths[p0..p0 + pl]) { return k; }
+        k = k + 1;
+    }
+    return 0 - 1;
+}
+
+// Reads a file from overlays first, then disk if `allow_files`.
+// Returns byte length (>= 0), -1 if missing/denied, -2 if exceeds `len(out_buf)`.
+fn proj_read_file(norm_path: []u8, allow_files: bool,
+                  ov_paths: []u8, ov_poff: []i64, ov_plen: []i64,
+                  doc_buf: []u8, ov_toff: []i64, ov_tlen: []i64, nov: i64,
+                  out_buf: []mut u8, out_is_ov: []mut bool, out_ov_idx: []mut i64) -> i64 {
+    let ov: i64 = proj_find_overlay(norm_path[..], ov_paths[..], ov_poff[..], ov_plen[..], nov);
+    if ov >= 0 {
+        let tl: i64 = ov_tlen[ov];
+        if tl > len(out_buf) { return 0 - 2; }
+        let toff: i64 = ov_toff[ov];
+        let mut k: i64 = 0;
+        while k < tl { out_buf[k] = doc_buf[toff + k]; k = k + 1; }
+        out_is_ov[0] = true;
+        out_ov_idx[0] = ov;
+        return tl;
+    }
+    out_is_ov[0] = false;
+    out_ov_idx[0] = 0 - 1;
+    if !allow_files { return 0 - 1; }
+    let sz: i64 = file_size(norm_path[..]) else e { return 0 - 1; }
+    if sz < 0 { return 0 - 1; }
+    if sz > len(out_buf) { return 0 - 2; }
+    if sz > 0 && !m_read_whole(norm_path[..], mut out_buf[0..sz]) { return 0 - 1; }
+    return sz;
+}
+
+// Appends one ProjFile entry into `files[fid]` and its strings into `pstr`.
+// Uses exact open client URI if the file is open, else encodes `norm_path` via `p_path_to_uri`.
+fn proj_add_file_meta(fid: i64, norm_path: []u8, disp_path: []u8, osrc_off: i64, osrc_len: i64,
+                      src_hash: i64, is_ov: bool, ov_idx: i64, is_sys: bool,
+                      docs: []LsDoc, names: []u8, ov_slot: []i64,
+                      files: []mut ProjFile, pstr: []mut u8, pstr_used: []mut i64) -> bool {
+    if fid >= len(files) { return false; }
+    let mut uri_buf: [1024]u8 = [0; 1024];
+    let mut ulen: i64 = 0;
+    let mut doc_id: i64 = 0 - 1;
+    let mut doc_gen: i64 = 0 - 1;
+    if is_ov && ov_idx >= 0 {
+        let slot: i64 = ov_slot[ov_idx];
+        doc_id = docs[slot].doc_id;
+        doc_gen = docs[slot].gen;
+        let u0: i64 = slot * ls_max_doc_uri();
+        ulen = j_decode(names[u0..u0 + docs[slot].uri_len], 0, mut uri_buf[..]);
+    }
+    if ulen <= 0 {
+        ulen = p_path_to_uri(norm_path[..], mut uri_buf[..]);
+    }
+    if ulen <= 0 { return false; }
+    let need: i64 = len(norm_path) + ulen + len(disp_path);
+    if pstr_used[0] + need > len(pstr) { return false; }
+    let po: i64 = pstr_used[0];
+    let mut k: i64 = 0;
+    while k < len(norm_path) { pstr[po + k] = norm_path[k]; k = k + 1; }
+    pstr_used[0] = po + len(norm_path);
+
+    let uo: i64 = pstr_used[0];
+    k = 0;
+    while k < ulen { pstr[uo + k] = uri_buf[k]; k = k + 1; }
+    pstr_used[0] = uo + ulen;
+
+    let dpo: i64 = pstr_used[0];
+    k = 0;
+    while k < len(disp_path) { pstr[dpo + k] = disp_path[k]; k = k + 1; }
+    pstr_used[0] = dpo + len(disp_path);
+
+    files[fid] = ProjFile {
+        file_id: fid,
+        path_off: po, path_len: len(norm_path),
+        uri_off: uo, uri_len: ulen,
+        disp_off: dpo, disp_len: len(disp_path),
+        osrc_off: osrc_off, osrc_len: osrc_len,
+        src_hash: src_hash,
+        doc_id: doc_id, doc_gen: doc_gen,
+        is_overlay: is_ov, is_sys_lib: is_sys,
+        line_off: 0, nlines: 0
+    };
+    return true;
+}
+
+// Computes display path relative to `root_dir` if inside `root_dir`, else copies `norm_path`.
+fn proj_rel_display(root_dir: []u8, norm_path: []u8, out: []mut u8) -> i64 {
+    let mut rlen: i64 = len(root_dir);
+    if rlen > 1 && root_dir[rlen - 1] == '/' { rlen = rlen - 1; }
+    let ci: bool = p_has_drive(root_dir[..]) || p_has_drive(norm_path[..]);
+    if rlen > 0 && len(norm_path) > rlen + 1 && norm_path[rlen] == '/' &&
+       p_prefix_equal(norm_path[0..rlen], root_dir[0..rlen], ci) {
+        let mut n: i64 = len(norm_path) - (rlen + 1);
+        if n > len(out) { n = len(out); }
+        let mut k: i64 = 0;
+        while k < n { out[k] = norm_path[rlen + 1 + k]; k = k + 1; }
+        return n;
+    }
+    let mut n: i64 = len(norm_path);
+    if n > len(out) { n = len(out); }
+    let mut k: i64 = 0;
+    while k < n { out[k] = norm_path[k]; k = k + 1; }
+    return n;
+}
+
+// Appends one lib/sys/<rel> file to composed source (as is_sys_lib = true).
+fn proj_append_sys_file(repo_root: []u8, rel: []u8, allow_files: bool,
+                        comp_src: []mut u8, comp_len: []mut i64,
+                        osrc: []mut u8, osrc_used: []mut i64,
+                        files: []mut ProjFile, nfiles: []mut i64,
+                        segs: []mut SrcMapSeg, nsegs: []mut i64,
+                        pstr: []mut u8, pstr_used: []mut i64,
+                        docs: []LsDoc, names: []u8, ov_slot: []i64) -> i64 {
+    if !allow_files || len(repo_root) == 0 { return 0; }
+    let mut full: [1024]u8 = [0; 1024];
+    let flen: i64 = p_join_path(repo_root[..], rel[..], mut full[..]);
+    if flen <= 0 { return 0; }
+    // H5: skip if this sys library file is already explicitly listed in project files
+    let mut dup_k: i64 = 0;
+    while dup_k < nfiles[0] {
+        let ep: ProjFile = files[dup_k];
+        if p_paths_equal(pstr[ep.path_off..ep.path_off + ep.path_len], full[0..flen]) { return 0; }
+        dup_k = dup_k + 1;
+    }
+    let sz: i64 = file_size(full[0..flen]) else e { return 0; }
+    if sz <= 0 { return 0; }
+    let c0: i64 = comp_len[0];
+    let o0: i64 = osrc_used[0];
+    if c0 + sz + 2 > len(comp_src) || o0 + sz > len(osrc) || nfiles[0] >= len(files) || nsegs[0] + 2 > len(segs) {
+        return 0 - 2;
+    }
+    if !m_read_whole(full[0..flen], mut osrc[o0..o0 + sz]) { return 0; }
+    let mut k: i64 = 0;
+    while k < sz { comp_src[c0 + k] = osrc[o0 + k]; k = k + 1; }
+    let fid: i64 = nfiles[0];
+    let sh: i64 = ls_hash_source(osrc[o0..o0 + sz]);
+    if !proj_add_file_meta(fid, full[0..flen], rel[..], o0, sz, sh, false, 0 - 1, true,
+                           docs[..], names[..], ov_slot[..], mut files[..], mut pstr[..], mut pstr_used[..]) {
+        return 0 - 2;
+    }
+    segs[nsegs[0]] = SrcMapSeg { comp_start: c0, comp_end: c0 + sz, file_id: fid, orig_start: 0, orig_end: sz, kind: sm_kind_copy() };
+    nsegs[0] = nsegs[0] + 1;
+    comp_len[0] = c0 + sz;
+    if sz > 0 && osrc[o0 + sz - 1] != 10 {
+        comp_src[comp_len[0]] = 10;
+        segs[nsegs[0]] = SrcMapSeg { comp_start: comp_len[0], comp_end: comp_len[0] + 1, file_id: fid, orig_start: sz, orig_end: sz, kind: sm_kind_synth() };
+        nsegs[0] = nsegs[0] + 1;
+        comp_len[0] = comp_len[0] + 1;
+    }
+    osrc_used[0] = o0 + sz;
+    nfiles[0] = fid + 1;
+    return 1;
+}
+
+// Appends lib/sys/00-sys.bag + enabled service wrappers when allow_mask has files|clock|console|window.
+fn proj_append_sys_libs(start_dir: []u8, allow_mask: i64, include_sys: bool, allow_files: bool,
+                        comp_src: []mut u8, comp_len: []mut i64,
+                        osrc: []mut u8, osrc_used: []mut i64,
+                        files: []mut ProjFile, nfiles: []mut i64,
+                        segs: []mut SrcMapSeg, nsegs: []mut i64,
+                        pstr: []mut u8, pstr_used: []mut i64,
+                        docs: []LsDoc, names: []u8, ov_slot: []i64) -> i64 {
+    if !include_sys || !allow_files { return 0; }
+    let need_sys: bool = (allow_mask % 2 == 1) || ((allow_mask / 2) % 2 == 1) ||
+                         ((allow_mask / 4) % 2 == 1) || ((allow_mask / 8) % 2 == 1);
+    if !need_sys { return 0; }
+    let mut repo_root: [1024]u8 = [0; 1024];
+    let rlen: i64 = pm_find_repo_root(start_dir[..], allow_files, mut repo_root[..]);
+    if rlen <= 0 { return 0; }
+    let mut rc: i64 = proj_append_sys_file(repo_root[0..rlen], "lib/sys/00-sys.bag", allow_files,
+        mut comp_src[..], mut comp_len[..], mut osrc[..], mut osrc_used[..],
+        mut files[..], mut nfiles[..], mut segs[..], mut nsegs[..], mut pstr[..], mut pstr_used[..],
+        docs[..], names[..], ov_slot[..]);
+    if rc < 0 { return rc; }
+    if allow_mask % 2 == 1 {
+        rc = proj_append_sys_file(repo_root[0..rlen], "lib/sys/files.bag", allow_files,
+            mut comp_src[..], mut comp_len[..], mut osrc[..], mut osrc_used[..],
+            mut files[..], mut nfiles[..], mut segs[..], mut nsegs[..], mut pstr[..], mut pstr_used[..],
+            docs[..], names[..], ov_slot[..]);
+        if rc < 0 { return rc; }
+    }
+    if (allow_mask / 2) % 2 == 1 {
+        rc = proj_append_sys_file(repo_root[0..rlen], "lib/sys/clock.bag", allow_files,
+            mut comp_src[..], mut comp_len[..], mut osrc[..], mut osrc_used[..],
+            mut files[..], mut nfiles[..], mut segs[..], mut nsegs[..], mut pstr[..], mut pstr_used[..],
+            docs[..], names[..], ov_slot[..]);
+        if rc < 0 { return rc; }
+    }
+    if (allow_mask / 4) % 2 == 1 {
+        rc = proj_append_sys_file(repo_root[0..rlen], "lib/sys/console.bag", allow_files,
+            mut comp_src[..], mut comp_len[..], mut osrc[..], mut osrc_used[..],
+            mut files[..], mut nfiles[..], mut segs[..], mut nsegs[..], mut pstr[..], mut pstr_used[..],
+            docs[..], names[..], ov_slot[..]);
+        if rc < 0 { return rc; }
+    }
+    if (allow_mask / 8) % 2 == 1 {
+        rc = proj_append_sys_file(repo_root[0..rlen], "lib/sys/window.bag", allow_files,
+            mut comp_src[..], mut comp_len[..], mut osrc[..], mut osrc_used[..],
+            mut files[..], mut nfiles[..], mut segs[..], mut nsegs[..], mut pstr[..], mut pstr_used[..],
+            docs[..], names[..], ov_slot[..]);
+        if rc < 0 { return rc; }
+    }
+    return 0;
+}
+
+// Helper to append a directory to the search dir list for m_elaborate_mem.
+// Raw builds have no installation. Package builds bind this import via the existing C ABI.
+fn rc_install(dst: []mut u8) -> i64 { return 0; }
+
+fn proj_package_root(buf: []mut u8, offs: []mut i64, lens: []mut i64,
+                     count: []mut i64, used: []mut i64) -> i64 {
+    let mut path: [1024]u8 = [0; 1024];
+    let n: i64 = rc_install(mut path[..]);
+    if n > 0 && n <= len(path) {
+        proj_push_dir(mut buf[..], mut offs[..], mut lens[..], mut count[..], mut used[..], path[0..n]);
+    }
+    return 0;
+}
+
+fn proj_push_dir(dirs_buf: []mut u8, dir_offs: []mut i64, dir_lens: []mut i64,
+                 ndirs: []mut i64, dused: []mut i64, dir: []u8) -> i64 {
+    if len(dir) == 0 || ndirs[0] >= len(dir_offs) || dused[0] + len(dir) > len(dirs_buf) { return 0; }
+    let d0: i64 = dused[0];
+    let mut k: i64 = 0;
+    while k < len(dir) { dirs_buf[d0 + k] = dir[k]; k = k + 1; }
+    dir_offs[ndirs[0]] = d0;
+    dir_lens[ndirs[0]] = len(dir);
+    ndirs[0] = ndirs[0] + 1;
+    dused[0] = d0 + len(dir);
+    return 0;
+}
+
+// Elaborates a module entry with overlays and populates ProjCtx + files + segs + comp_src + osrc.
+// Returns 0 on success, 1 on mod_diag, 2 on error/exhausted.
+fn proj_compose_module(entry_path: []u8, root_dir: []u8, focus_path: []u8,
+                       dirs_buf: []u8, dir_offs: []i64, dir_lens: []i64, ndirs: i64,
+                       general: bool, allow_files: bool, allow_mask: i64, include_sys: bool,
+                       docs: []LsDoc, names: []u8, doc_buf: []u8,
+                       ov_paths: []u8, ov_poff: []i64, ov_plen: []i64,
+                       ov_toff: []i64, ov_tlen: []i64, ov_slot: []i64, nov: i64,
+                       ctx: []mut ProjCtx, err_buf: []mut u8,
+                       comp_src: []mut u8, osrc: []mut u8,
+                       files: []mut ProjFile, segs: []mut SrcMapSeg,
+                       pstr: []mut u8, pstr_used: []mut i64) -> i64 {
+    let seg_cap: i64 = len(segs);
+    let mut raw_segs: own []i64 = alloc [0; seg_cap * 6] else e0 {
+        ctx[0].kind = proj_kind_exhausted();
+        return 2;
+    }
+    let mut out_fp: own []u8 = alloc [0; 65536] else e1 {
+        ctx[0].kind = proj_kind_exhausted();
+        return 2;
+    }
+    let max_f: i64 = len(files);
+    let mut out_fp_off: own []i64 = alloc [0; max_f] else e2 { ctx[0].kind = proj_kind_exhausted(); return 2; }
+    let mut out_fp_len: own []i64 = alloc [0; max_f] else e3 { ctx[0].kind = proj_kind_exhausted(); return 2; }
+    let mut out_fs_off: own []i64 = alloc [0; max_f] else e4 { ctx[0].kind = proj_kind_exhausted(); return 2; }
+    let mut out_fs_len: own []i64 = alloc [0; max_f] else e5 { ctx[0].kind = proj_kind_exhausted(); return 2; }
+
+    let mut flat_len: [1]i64 = [0];
+    let mut nsegs: [1]i64 = [0];
+    let mut nfiles: [1]i64 = [0];
+    let mut root_idx: [1]i64 = [0];
+    let mut is_mm: [1]bool = [false];
+    let mut mfail: [1]MFail = [m_no_fail()];
+    let mut fpath_len: [1]i64 = [0];
+
+    let rc: i64 = m_elaborate_mem(
+        entry_path[..], dirs_buf[..], dir_offs[..], dir_lens[..], ndirs,
+        general, allow_files,
+        ov_paths[..], ov_poff[..], ov_plen[..],
+        doc_buf[..], ov_toff[..], ov_tlen[..], nov,
+        mut comp_src[..], mut flat_len[..],
+        mut raw_segs[..], mut nsegs[..],
+        mut out_fp[..], mut out_fp_off[..], mut out_fp_len[..],
+        mut osrc[..], mut out_fs_off[..], mut out_fs_len[..],
+        mut nfiles[..], mut root_idx[..], mut is_mm[..],
+        mut mfail[..], mut err_buf[..], mut fpath_len[..]
+    );
+    if rc == 1 {
+        ctx[0].kind = proj_kind_mod_diag();
+        ctx[0].mod_fail = mfail[0];
+        ctx[0].mod_fail_path_len = fpath_len[0];
+        return 1;
+    }
+    if rc != 0 {
+        if mfail[0].number == 0 - 2 {
+            ctx[0].kind = proj_kind_exhausted();
+        } else {
+            proj_set_err(mut ctx[..], mut err_buf[..], "failed to read module source file");
+        }
+        return 2;
+    }
+
+    // Convert raw_segs -> SrcMapSeg
+    let mut k: i64 = 0;
+    while k < nsegs[0] {
+        segs[k] = SrcMapSeg {
+            comp_start: raw_segs[k * 6],
+            comp_end: raw_segs[k * 6 + 1],
+            file_id: raw_segs[k * 6 + 2],
+            orig_start: raw_segs[k * 6 + 3],
+            orig_end: raw_segs[k * 6 + 4],
+            kind: raw_segs[k * 6 + 5]
+        };
+        k = k + 1;
+    }
+
+    // Populate ProjFile metadata for each module file
+    let mut disp_buf: [1024]u8 = [0; 1024];
+    let mut norm_buf: [1024]u8 = [0; 1024];
+    let mut osrc_used: [1]i64 = [0];
+    let mut fh: i64 = 1469598103934665603;
+    ctx[0].focus_file_id = 0 - 1;
+    k = 0;
+    while k < nfiles[0] {
+        let fp0: i64 = out_fp_off[k];
+        let fpl: i64 = out_fp_len[k];
+        let fs0: i64 = out_fs_off[k];
+        let fsl: i64 = out_fs_len[k];
+        if fs0 + fsl > osrc_used[0] { osrc_used[0] = fs0 + fsl; }
+        let nplen: i64 = p_normalize_path(out_fp[fp0..fp0 + fpl], mut norm_buf[..]);
+        let mut np_end: i64 = nplen;
+        if np_end <= 0 {
+            let mut j: i64 = 0;
+            while j < fpl && j < 1024 { norm_buf[j] = out_fp[fp0 + j]; j = j + 1; }
+            np_end = j;
+        }
+        let dlen: i64 = proj_rel_display(root_dir[..], norm_buf[0..np_end], mut disp_buf[..]);
+        let ov_idx: i64 = proj_find_overlay(norm_buf[0..np_end], ov_paths[..], ov_poff[..], ov_plen[..], nov);
+        let sh: i64 = ls_hash_source(osrc[fs0..fs0 + fsl]);
+        if !proj_add_file_meta(k, norm_buf[0..np_end], disp_buf[0..dlen], fs0, fsl, sh, ov_idx >= 0, ov_idx, false,
+                               docs[..], names[..], ov_slot[..], mut files[..], mut pstr[..], mut pstr_used[..]) {
+            ctx[0].kind = proj_kind_exhausted();
+            return 2;
+        }
+        if p_paths_equal(norm_buf[0..np_end], focus_path[..]) {
+            ctx[0].focus_file_id = k;
+        }
+        fh = proj_hash_bytes(fh, norm_buf[0..np_end]);
+        fh = proj_hash_mix(fh, fsl);
+        fh = proj_hash_mix(fh, sh);
+        if ov_idx >= 0 { fh = proj_hash_mix(fh, 1); } else { fh = proj_hash_mix(fh, 0); }
+        k = k + 1;
+    }
+
+    // Append lib/sys if needed
+    let sys_rc: i64 = proj_append_sys_libs(root_dir[..], allow_mask, include_sys, allow_files,
+        mut comp_src[..], mut flat_len[..], mut osrc[..], mut osrc_used[..],
+        mut files[..], mut nfiles[..], mut segs[..], mut nsegs[..],
+        mut pstr[..], mut pstr_used[..], docs[..], names[..], ov_slot[..]);
+    if sys_rc < 0 {
+        ctx[0].kind = proj_kind_exhausted();
+        return 2;
+    }
+
+    ctx[0].is_mod_mode = is_mm[0];
+    ctx[0].nfiles = nfiles[0];
+    ctx[0].root_file_id = root_idx[0];
+    ctx[0].comp_len = flat_len[0];
+    ctx[0].comp_hash = ls_hash_source(comp_src[0..flat_len[0]]);
+    ctx[0].nsegs = nsegs[0];
+    ctx[0].files_hash = proj_hash_mix(fh, allow_mask);
+    return 0;
+}
+
+// Checks whether a module target contains `focus_path` (either entry or transitive import).
+fn proj_mod_target_has(t: PmTarget, m: PmManifest, mpaths: []PmSlice, str_buf: []u8, focus_path: []u8,
+                       general: bool, allow_files: bool,
+                       docs: []LsDoc, names: []u8, doc_buf: []u8,
+                       ov_paths: []u8, ov_poff: []i64, ov_plen: []i64,
+                       ov_toff: []i64, ov_tlen: []i64, ov_slot: []i64, nov: i64) -> bool {
+    let ep0: i64 = t.entry.off;
+    let ep1: i64 = t.entry.off + t.entry.slen;
+    if p_paths_equal(str_buf[ep0..ep1], focus_path[..]) { return true; }
+    // Quick probe via m_elaborate_mem with small temporary buffers to check transitive imports
+    let mut dirs_buf: [65536]u8 = [0; 65536];
+    let mut dir_offs: [64]i64 = [0; 64];
+    let mut dir_lens: [64]i64 = [0; 64];
+    let mut ndirs: [1]i64 = [0];
+    let mut dused: [1]i64 = [0];
+    let ep_dir: i64 = p_parent_dir(str_buf[ep0..ep1]);
+    if ep_dir > 0 { proj_push_dir(mut dirs_buf[..], mut dir_offs[..], mut dir_lens[..], mut ndirs[..], mut dused[..], str_buf[ep0..ep0 + ep_dir]); }
+    let mut k: i64 = t.mpath0;
+    while k < t.mpath1 {
+        let mp: PmSlice = mpaths[k];
+        proj_push_dir(mut dirs_buf[..], mut dir_offs[..], mut dir_lens[..], mut ndirs[..], mut dused[..], str_buf[mp.off..mp.off + mp.slen]);
+        k = k + 1;
+    }
+    proj_package_root(mut dirs_buf[..], mut dir_offs[..], mut dir_lens[..], mut ndirs[..], mut dused[..]);
+    let mut probe_sz: i64 = 262144;
+    let mut probe_nf: i64 = 128;
+    if general {
+        probe_sz = 2097152;
+        probe_nf = 512;
+    }
+    let mut tmp_flat: own []u8 = alloc [0; probe_sz] else e0 { return false; }
+    let mut tmp_osrc: own []u8 = alloc [0; probe_sz] else e1 { return false; }
+    let mut tmp_segs: own []i64 = alloc [0; 1] else e2 { return false; }
+    let mut tmp_fp: own []u8 = alloc [0; 65536] else e3 { return false; }
+    let mut tmp_fpo: own []i64 = alloc [0; probe_nf] else e4 { return false; }
+    let mut tmp_fpl: own []i64 = alloc [0; probe_nf] else e5 { return false; }
+    let mut tmp_fso: own []i64 = alloc [0; probe_nf] else e6 { return false; }
+    let mut tmp_fsl: own []i64 = alloc [0; probe_nf] else e7 { return false; }
+    let mut fl: [1]i64 = [0];
+    let mut ns: [1]i64 = [0];
+    let mut nf: [1]i64 = [0];
+    let mut ri: [1]i64 = [0];
+    let mut imm: [1]bool = [false];
+    let mut mf: [1]MFail = [m_no_fail()];
+    let mut ebuf: [1024]u8 = [0; 1024];
+    let mut ebl: [1]i64 = [0];
+    let rc: i64 = m_elaborate_mem(
+        str_buf[ep0..ep1], dirs_buf[..], dir_offs[..], dir_lens[..], ndirs[0],
+        general, allow_files,
+        ov_paths[..], ov_poff[..], ov_plen[..],
+        doc_buf[..], ov_toff[..], ov_tlen[..], nov,
+        mut tmp_flat[..], mut fl[..], mut tmp_segs[..], mut ns[..],
+        mut tmp_fp[..], mut tmp_fpo[..], mut tmp_fpl[..],
+        mut tmp_osrc[..], mut tmp_fso[..], mut tmp_fsl[..],
+        mut nf[..], mut ri[..], mut imm[..], mut mf[..], mut ebuf[..], mut ebl[..]
+    );
+    if rc == 1 && ebl[0] > 0 && p_paths_equal(ebuf[0..ebl[0]], focus_path[..]) {
+        return true;
+    }
+    if rc == 0 {
+        let mut i: i64 = 0;
+        while i < nf[0] {
+            let p0: i64 = tmp_fpo[i];
+            let pl: i64 = tmp_fpl[i];
+            if p_paths_equal(tmp_fp[p0..p0 + pl], focus_path[..]) { return true; }
+            i = i + 1;
+        }
+    }
+    return false;
+}
+
+// Appends `s` to the project string table; returns its offset or -1 when the table is full.
+fn proj_pstr_push(pstr: []mut u8, pstr_used: []mut i64, s: []u8) -> i64 {
+    let o: i64 = pstr_used[0];
+    if o + len(s) > len(pstr) { return 0 - 1; }
+    let mut k: i64 = 0;
+    while k < len(s) { pstr[o + k] = s[k]; k = k + 1; }
+    pstr_used[0] = o + len(s);
+    return o;
+}
+
+// Unified project discovery, target selection, and composition entry point.
+fn proj_build_context(focus_uri_raw: []u8, focus_text: []u8, has_focus_text: bool,
+                      st: []LsState, proj_cfg: []u8,
+                      docs: []LsDoc, names: []u8, doc_buf: []u8,
+                      ctx: []mut ProjCtx, err_buf: []mut u8,
+                      comp_src: []mut u8, osrc: []mut u8,
+                      files: []mut ProjFile, segs: []mut SrcMapSeg,
+                      pstr: []mut u8, pstr_used: []mut i64) -> i64 {
+    ctx[0] = empty_proj_ctx();
+    pstr_used[0] = 0;
+    let general: bool = st[0].general;
+    let allow_files: bool = st[0].allow_files;
+
+    // Decode focus URI -> normalized path (M5: reject >1024-byte URIs cleanly instead of truncating)
+    let mut uri_dec: [1024]u8 = [0; 1024];
+    let ulen: i64 = pm_decode_str(focus_uri_raw[..], 0, mut uri_dec[..]);
+    let mut focus_path: [1024]u8 = [0; 1024];
+    let mut fplen: i64 = 0;
+    if ulen > 0 {
+        fplen = p_uri_to_path(uri_dec[0..ulen], mut focus_path[..]);
+    }
+    if fplen <= 0 {
+        // Non-file:// URI (e.g. untitled:): standalone plain only
+        ctx[0].kind = proj_kind_plain();
+        return 0;
+    }
+
+    // Build overlay tables from all currently open documents
+    let mut ov_paths: own []u8 = alloc [0; ls_max_docs() * 1024] else eo0 { ctx[0].kind = proj_kind_exhausted(); return 0; }
+    let mut ov_poff: [64]i64 = [0; 64];
+    let mut ov_plen: [64]i64 = [0; 64];
+    let mut ov_toff: [64]i64 = [0; 64];
+    let mut ov_tlen: [64]i64 = [0; 64];
+    let mut ov_slot: [64]i64 = [0; 64];
+    let nov: i64 = proj_build_overlays(docs[..], names[..], st[0].docs,
+                                       mut ov_paths[..], mut ov_poff[..], mut ov_plen[..],
+                                       mut ov_toff[..], mut ov_tlen[..], mut ov_slot[..]);
+
+    // Step 1: Locate manifest (unless proj_mode == 1 "none")
+    let mut mpath: [1024]u8 = [0; 1024];
+    let mut mplen: i64 = 0;
+    let is_explicit_proj: bool = st[0].proj_mode == 2;
+    if is_explicit_proj {
+        if !allow_files {
+            return proj_set_err(mut ctx[..], mut err_buf[..], "files capability denied: cannot read bag-project.json");
+        }
+        mplen = p_normalize_path(proj_cfg[0..st[0].proj_path_len], mut mpath[..]);
+        if mplen <= 0 {
+            return proj_set_err(mut ctx[..], mut err_buf[..], "invalid explicit manifest path");
+        }
+    } else if st[0].proj_mode == 0 {
+        let disc: i64 = pm_discover_manifest(focus_path[0..fplen], allow_files, mut mpath[..]);
+        if disc > 0 { mplen = disc; }
+    }
+
+    // Step 2: If manifest found, load, parse, and select target
+    if mplen > 0 {
+        let mcap: i64 = 1048576;
+        let msz: i64 = file_size(mpath[0..mplen]) else em {
+            return proj_set_err(mut ctx[..], mut err_buf[..], "cannot read bag-project.json");
+        }
+        if msz <= 0 || msz > mcap {
+            return proj_set_err(mut ctx[..], mut err_buf[..], "bag-project.json is empty or exceeds size limit");
+        }
+        let mut mbuf: own []u8 = alloc [0; msz + 1] else em1 { ctx[0].kind = proj_kind_exhausted(); return 0; }
+        if !m_read_whole(mpath[0..mplen], mut mbuf[0..msz]) {
+            return proj_set_err(mut ctx[..], mut err_buf[..], "failed to read bag-project.json");
+        }
+        let mut man: [1]PmManifest = [pm_empty_manifest()];
+        let mut targets: own []PmTarget = alloc [pm_empty_target(); pm_max_targets()] else em2 { ctx[0].kind = proj_kind_exhausted(); return 0; }
+        let mut srcs: own []PmSlice = alloc [pm_empty_slice(); pm_max_sources()] else em3 { ctx[0].kind = proj_kind_exhausted(); return 0; }
+        let mut mpaths: own []PmSlice = alloc [pm_empty_slice(); pm_max_mpaths()] else em4 { ctx[0].kind = proj_kind_exhausted(); return 0; }
+        let mut mstr: own []u8 = alloc [0; 65536] else em5 { ctx[0].kind = proj_kind_exhausted(); return 0; }
+        let mut mstr_u: [1]i64 = [0];
+
+        if !pm_parse_manifest(mbuf[0..msz], mpath[0..mplen], mut man[..], mut targets[..],
+                              mut srcs[..], mut mpaths[..], mut mstr[..], mut mstr_u[..]) {
+            let es: PmSlice = man[0].err;
+            return proj_set_err(mut ctx[..], mut err_buf[..], mstr[es.off..es.off + es.slen]);
+        }
+
+        // Target selection matching compiler/src/project.cpp:764-802
+        let mut sel: i64 = 0 - 1;
+        if st[0].proj_target_len > 0 {
+            sel = pm_find_target_by_name(targets[..], man[0].ntargets, mstr[..], proj_cfg[1024..1024 + st[0].proj_target_len]);
+            if sel < 0 {
+                return proj_set_err(mut ctx[..], mut err_buf[..], "unknown target in bag-project.json");
+            }
+        } else {
+            // default_target first, then manifest order (pm_target_at_step is shared with the
+            // warm path so both resolve implicit targets in the same precedence order; R2-M1).
+            let dt_s: PmSlice = man[0].default_target;
+            let def_idx: i64 = pm_find_target_by_name(targets[..], man[0].ntargets, mstr[..], mstr[dt_s.off..dt_s.off + dt_s.slen]);
+            let mut step: i64 = 0;
+            while step < man[0].ntargets && sel < 0 {
+                let ti: i64 = pm_target_at_step(step, def_idx);
+                let cand: PmTarget = targets[ti];
+                if cand.entry.slen > 0 {
+                    if proj_mod_target_has(cand, man[0], mpaths[..], mstr[..], focus_path[0..fplen],
+                                           general, allow_files, docs[..], names[..], doc_buf[..],
+                                           ov_paths[..], ov_poff[..], ov_plen[..], ov_toff[..], ov_tlen[..], ov_slot[..], nov) {
+                        sel = ti;
+                    }
+                } else if pm_target_has_flat(cand, srcs[..], mstr[..], focus_path[0..fplen]) {
+                    sel = ti;
+                }
+                step = step + 1;
+            }
+        }
+
+        if sel < 0 {
+            if is_explicit_proj {
+                return proj_set_err(mut ctx[..], mut err_buf[..], "document is not a source of any target in manifest");
+            }
+            // Auto-discovered manifest does not list this file: fall through to standalone!
+        } else {
+            let t: PmTarget = targets[sel];
+            let root_s: PmSlice = man[0].root_dir;
+            let tname_s: PmSlice = t.name;
+            let mut pkh: i64 = 1469598103934665603;
+            pkh = proj_hash_bytes(pkh, mpath[0..mplen]);
+            pkh = proj_hash_bytes(pkh, mstr[tname_s.off..tname_s.off + tname_s.slen]);
+            ctx[0].proj_key_hash = pkh;
+            ctx[0].manifest_hash = man[0].manifest_hash;
+            ctx[0].require_main = t.require_main;
+            ctx[0].allow_mask = t.allow_mask;
+            ctx[0].allow_order = t.allow_order;
+            ctx[0].library = t.library;
+            ctx[0].general = general || bytes_equal(mstr[t.profile.off..t.profile.off + t.profile.slen], "general");
+            // A6.9c: record the authoritative selection for baglang/context.
+            let nm_s: PmSlice = man[0].name;
+            let mo: i64 = proj_pstr_push(mut pstr[..], mut pstr_used[..], mpath[0..mplen]);
+            let ro: i64 = proj_pstr_push(mut pstr[..], mut pstr_used[..], mstr[root_s.off..root_s.off + root_s.slen]);
+            let to: i64 = proj_pstr_push(mut pstr[..], mut pstr_used[..], mstr[tname_s.off..tname_s.off + tname_s.slen]);
+            let no: i64 = proj_pstr_push(mut pstr[..], mut pstr_used[..], mstr[nm_s.off..nm_s.off + nm_s.slen]);
+            let fo: i64 = proj_pstr_push(mut pstr[..], mut pstr_used[..], mstr[t.profile.off..t.profile.off + t.profile.slen]);
+            let mut eo: i64 = 0;
+            if t.entrypoint.slen > 0 {
+                eo = proj_pstr_push(mut pstr[..], mut pstr_used[..], mstr[t.entrypoint.off..t.entrypoint.off + t.entrypoint.slen]);
+            }
+            if mo < 0 || ro < 0 || to < 0 || no < 0 || fo < 0 || eo < 0 {
+                ctx[0].kind = proj_kind_exhausted();
+                return 0;
+            }
+            ctx[0].has_meta = true;
+            ctx[0].man_off = mo; ctx[0].man_len = mplen;
+            ctx[0].root_off = ro; ctx[0].root_len = root_s.slen;
+            ctx[0].tname_off = to; ctx[0].tname_len = tname_s.slen;
+            ctx[0].pname_off = no; ctx[0].pname_len = nm_s.slen;
+            ctx[0].prof_off = fo; ctx[0].prof_len = t.profile.slen;
+            ctx[0].ep_off = eo; ctx[0].ep_len = t.entrypoint.slen;
+
+            if t.entry.slen > 0 {
+                // First-class module target
+                let ep0: i64 = t.entry.off;
+                let ep1: i64 = t.entry.off + t.entry.slen;
+                let mut dirs_buf: [65536]u8 = [0; 65536];
+                let mut dir_offs: [64]i64 = [0; 64];
+                let mut dir_lens: [64]i64 = [0; 64];
+                let mut ndirs: [1]i64 = [0];
+                let mut dused: [1]i64 = [0];
+                let ep_dir: i64 = p_parent_dir(mstr[ep0..ep1]);
+                if ep_dir > 0 { proj_push_dir(mut dirs_buf[..], mut dir_offs[..], mut dir_lens[..], mut ndirs[..], mut dused[..], mstr[ep0..ep0 + ep_dir]); }
+                let mut mpi: i64 = t.mpath0;
+                while mpi < t.mpath1 {
+                    let mps: PmSlice = mpaths[mpi];
+                    proj_push_dir(mut dirs_buf[..], mut dir_offs[..], mut dir_lens[..], mut ndirs[..], mut dused[..], mstr[mps.off..mps.off + mps.slen]);
+                    mpi = mpi + 1;
+                }
+                proj_package_root(mut dirs_buf[..], mut dir_offs[..], mut dir_lens[..], mut ndirs[..], mut dused[..]);
+                let mrc: i64 = proj_compose_module(
+                    mstr[ep0..ep1], mstr[root_s.off..root_s.off + root_s.slen], focus_path[0..fplen],
+                    dirs_buf[..], dir_offs[..], dir_lens[..], ndirs[0],
+                    ctx[0].general, allow_files, t.allow_mask, t.include_sys_library,
+                    docs[..], names[..], doc_buf[..],
+                    ov_paths[..], ov_poff[..], ov_plen[..], ov_toff[..], ov_tlen[..], ov_slot[..], nov,
+                    mut ctx[..], mut err_buf[..], mut comp_src[..], mut osrc[..],
+                    mut files[..], mut segs[..], mut pstr[..], mut pstr_used[..]
+                );
+                if mrc == 0 {
+                    // R2.4: retain exact raw manifest bytes at the tail of osrc for exact-content validation.
+                    let mut m_end: i64 = 0;
+                    let mut mf_i: i64 = 0;
+                    while mf_i < ctx[0].nfiles {
+                        let e_o: i64 = files[mf_i].osrc_off + files[mf_i].osrc_len;
+                        if e_o > m_end { m_end = e_o; }
+                        mf_i = mf_i + 1;
+                    }
+                    if m_end + msz > len(osrc) {
+                        drop mbuf;
+                        ctx[0].kind = proj_kind_exhausted();
+                        return 0;
+                    }
+                    let mut m_idx: i64 = 0;
+                    while m_idx < msz { osrc[m_end + m_idx] = mbuf[m_idx]; m_idx = m_idx + 1; }
+                    ctx[0].man_osrc_off = m_end;
+                    ctx[0].man_osrc_len = msz;
+                    ctx[0].kind = proj_kind_mod_target();
+                    ctx[0].files_hash = proj_hash_mix(ctx[0].files_hash, man[0].manifest_hash);
+                }
+                drop mbuf;
+                return 0;
+            }
+
+            // Ordered flat-source target
+            let mut comp_len: [1]i64 = [0];
+            let mut osrc_used: [1]i64 = [0];
+            let mut nfiles: [1]i64 = [0];
+            let mut nsegs: [1]i64 = [0];
+            let mut is_ov: [1]bool = [false];
+            let mut ov_idx: [1]i64 = [0 - 1];
+            let mut disp_buf: [1024]u8 = [0; 1024];
+            let mut fh: i64 = proj_hash_mix(1469598103934665603, man[0].manifest_hash);
+            ctx[0].focus_file_id = 0 - 1;
+            let mut si: i64 = t.src0;
+            while si < t.src1 {
+                let ss: PmSlice = srcs[si];
+                let sp0: i64 = ss.off;
+                let sp1: i64 = ss.off + ss.slen;
+                let o0: i64 = osrc_used[0];
+                let flen: i64 = proj_read_file(mstr[sp0..sp1], allow_files,
+                    ov_paths[..], ov_poff[..], ov_plen[..], doc_buf[..], ov_toff[..], ov_tlen[..], nov,
+                    mut osrc[o0..len(osrc)], mut is_ov[..], mut ov_idx[..]);
+                if flen == 0 - 2 {
+                    ctx[0].kind = proj_kind_exhausted();
+                    return 0;
+                }
+                if flen < 0 {
+                    return proj_set_err(mut ctx[..], mut err_buf[..], "missing or unreadable project source file");
+                }
+                let c0: i64 = comp_len[0];
+                if c0 + flen + 2 > len(comp_src) || nfiles[0] >= len(files) || nsegs[0] + 2 > len(segs) {
+                    ctx[0].kind = proj_kind_exhausted();
+                    return 0;
+                }
+                let mut k: i64 = 0;
+                while k < flen { comp_src[c0 + k] = osrc[o0 + k]; k = k + 1; }
+                let fid: i64 = nfiles[0];
+                let dlen: i64 = proj_rel_display(mstr[root_s.off..root_s.off + root_s.slen], mstr[sp0..sp1], mut disp_buf[..]);
+                let sh: i64 = ls_hash_source(osrc[o0..o0 + flen]);
+                if !proj_add_file_meta(fid, mstr[sp0..sp1], disp_buf[0..dlen], o0, flen, sh, is_ov[0], ov_idx[0], false,
+                                       docs[..], names[..], ov_slot[..], mut files[..], mut pstr[..], mut pstr_used[..]) {
+                    ctx[0].kind = proj_kind_exhausted();
+                    return 0;
+                }
+                if p_paths_equal(mstr[sp0..sp1], focus_path[0..fplen]) {
+                    ctx[0].focus_file_id = fid;
+                }
+                segs[nsegs[0]] = SrcMapSeg { comp_start: c0, comp_end: c0 + flen, file_id: fid, orig_start: 0, orig_end: flen, kind: sm_kind_copy() };
+                nsegs[0] = nsegs[0] + 1;
+                comp_len[0] = c0 + flen;
+                if flen > 0 && osrc[o0 + flen - 1] != 10 {
+                    comp_src[comp_len[0]] = 10;
+                    segs[nsegs[0]] = SrcMapSeg { comp_start: comp_len[0], comp_end: comp_len[0] + 1, file_id: fid, orig_start: flen, orig_end: flen, kind: sm_kind_synth() };
+                    nsegs[0] = nsegs[0] + 1;
+                    comp_len[0] = comp_len[0] + 1;
+                }
+                osrc_used[0] = o0 + flen;
+                nfiles[0] = fid + 1;
+                fh = proj_hash_bytes(fh, mstr[sp0..sp1]);
+                fh = proj_hash_mix(fh, flen);
+                fh = proj_hash_mix(fh, sh);
+                if is_ov[0] { fh = proj_hash_mix(fh, 1); } else { fh = proj_hash_mix(fh, 0); }
+                si = si + 1;
+            }
+            let last_user_fid: i64 = nfiles[0] - 1;  // H5: root_file_id must point to last user file, never lib/sys
+            let sys_rc: i64 = proj_append_sys_libs(mstr[root_s.off..root_s.off + root_s.slen], t.allow_mask, t.include_sys_library, allow_files,
+                mut comp_src[..], mut comp_len[..], mut osrc[..], mut osrc_used[..],
+                mut files[..], mut nfiles[..], mut segs[..], mut nsegs[..],
+                mut pstr[..], mut pstr_used[..], docs[..], names[..], ov_slot[..]);
+            if sys_rc < 0 {
+                ctx[0].kind = proj_kind_exhausted();
+                return 0;
+            }
+            // R2.4: retain exact raw manifest bytes at the tail of osrc for exact-content validation.
+            let m_end2: i64 = osrc_used[0];
+            if m_end2 + msz > len(osrc) {
+                drop mbuf;
+                ctx[0].kind = proj_kind_exhausted();
+                return 0;
+            }
+            let mut m_idx2: i64 = 0;
+            while m_idx2 < msz { osrc[m_end2 + m_idx2] = mbuf[m_idx2]; m_idx2 = m_idx2 + 1; }
+            ctx[0].man_osrc_off = m_end2;
+            ctx[0].man_osrc_len = msz;
+            drop mbuf;
+            ctx[0].kind = proj_kind_flat();
+            ctx[0].is_mod_mode = false;
+            ctx[0].nfiles = nfiles[0];
+            ctx[0].root_file_id = last_user_fid;
+            ctx[0].comp_len = comp_len[0];
+            ctx[0].comp_hash = ls_hash_source(comp_src[0..comp_len[0]]);
+            ctx[0].nsegs = nsegs[0];
+            ctx[0].files_hash = proj_hash_mix(fh, t.allow_mask);
+            return 0;
+        }
+        drop mbuf;
+    }
+
+    // Step 3: Standalone fallback — check if focus_text is in module mode!
+    if has_focus_text && ls_is_module_mode(focus_text[..]) {
+        if !allow_files {
+            return proj_set_err(mut ctx[..], mut err_buf[..], "files capability denied: cannot resolve module imports");
+        }
+        let mut dirs_buf: [8192]u8 = [0; 8192];
+        let mut dir_offs: [64]i64 = [0; 64];
+        let mut dir_lens: [64]i64 = [0; 64];
+        let mut ndirs: [1]i64 = [0];
+        let mut dused: [1]i64 = [0];
+        let root_dir_len: i64 = p_parent_dir(focus_path[0..fplen]);
+        proj_push_dir(mut dirs_buf[..], mut dir_offs[..], mut dir_lens[..], mut ndirs[..], mut dused[..], focus_path[0..root_dir_len]);
+        proj_package_root(mut dirs_buf[..], mut dir_offs[..], mut dir_lens[..], mut ndirs[..], mut dused[..]);
+        ctx[0].proj_key_hash = proj_hash_bytes(1469598103934665603, focus_path[0..fplen]);
+        ctx[0].general = general;
+        let mrc: i64 = proj_compose_module(
+            focus_path[0..fplen], focus_path[0..root_dir_len], focus_path[0..fplen],
+            dirs_buf[..], dir_offs[..], dir_lens[..], ndirs[0],
+            general, allow_files, 0, false,
+            docs[..], names[..], doc_buf[..],
+            ov_paths[..], ov_poff[..], ov_plen[..], ov_toff[..], ov_tlen[..], ov_slot[..], nov,
+            mut ctx[..], mut err_buf[..], mut comp_src[..], mut osrc[..],
+            mut files[..], mut segs[..], mut pstr[..], mut pstr_used[..]
+        );
+        if mrc == 0 {
+            ctx[0].kind = proj_kind_mod_standalone();
+        }
+        return 0;
+    }
+
+    // Standalone plain document -> Phase I single-document N3 fast path!
+    ctx[0].kind = proj_kind_plain();
+    return 0;
+}

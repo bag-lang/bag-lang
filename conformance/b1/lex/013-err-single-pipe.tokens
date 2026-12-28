@@ -1,0 +1,4 @@
+IDENT x
+PUNCT |
+IDENT y
+EOF

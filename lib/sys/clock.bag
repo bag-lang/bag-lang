@@ -1,0 +1,8 @@
+// B8-CORE §4.9.2 (B-03): the monotonic clock.
+fn clock_ns() -> i64 {
+    return sys_clock_ns();
+}
+
+fn sleep_until_ns(t: i64) -> i64 {
+    return sys_sleep_until_ns(t);
+}

@@ -1,0 +1,10 @@
+// B8-CORE §4.9.3 (B-03): raw console input and a non-blocking poll.
+fn console_raw(on: bool) -> i64 ! Sys {
+    let mut v: i64 = 0;
+    if on { v = 1; }
+    return try sys_result(sys_console_raw(v));
+}
+
+fn console_poll(buf: []mut u8) -> i64 ! Sys {
+    return try sys_result(sys_console_poll(mut buf[..]));
+}

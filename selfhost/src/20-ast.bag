@@ -1,0 +1,441 @@
+// AST arena, type codes and interned type names (B8-03a). The tree mirrors
+// compiler/src/ast.hpp: one Node per Expr, Stmt, Arm, item, parameter, field
+// or variant, linked by indices. Field use per kind is listed at NodeKind.
+
+// Node kinds. Field use (a, b, c, d, ts; -1 when absent):
+//   expressions                       statements
+//   EInt   ts=token, flag CHAR        SLet/SLetElse ts=name a=init b=else block c=annotation type d=err name offset
+//   EBool  ts=token, flag BOOLV       SAssign ts=name a=value b=first path elem c=index (SAssignIndex) d=local
+//   EName  ts=name, d=local id        SIf a=cond b=then block c=else (SBlock or SIf)
+//   EStr   ts=token                   SReturn/SFail/SCall a=expr
+//   EUnary op a                       SFor ts=name a=lo b=hi c=body
+//   EBinary op a b                    SDrop ts=name d=local
+//   ECall ts=name a=first arg b=count SWhile a=cond b=body; SLoop b=body
+//   EIndex a=base b=index             SMatch a=scrutinee b=first arm
+//   ESlice a=base b=lo c=hi flags     SBlock a=first statement (also a block)
+//   ECast op=scalar a                 items
+//   ETry a; ELen a                    IFn ts=name a=first param b=return type c=error name offset d=body
+//   EVariant ts=type b=member offset  IParam ts=name b=type
+//   EArrayRep a=value b=count offset  IError ts=name a=first IErrVar (ts=name b=value offset)
+//   EArrayList a=first b=count        IStruct ts=name a=first IField (ts=name b=type)
+//   EAlloc a=value b=length           IEnum ts=name a=first IEnumVar (ts=name)
+//   EField a=expr b=member offset     NArm a=first pattern b=body flag ELSE
+//   EStructLit ts=name a=first NInit (ts=field name, a=expr)
+//   NPath ts=field name (a place's field)
+enum NodeKind {
+    EInt, EBool, EName, EStr, EUnary, EBinary, ECall, EIndex, ESlice, ECast,
+    ETry, ELen, EVariant, EArrayRep, EArrayList, EAlloc, EField, EStructLit,
+    SLet, SLetElse, SAssign, SAssignIndex, SIf, SReturn, SCall, SBlock, SFor,
+    SFail, SDrop, SWhile, SLoop, SBreak, SContinue, SMatch,
+    IFn, IParam, IError, IErrVar, IStruct, IField, IEnum, IEnumVar,
+    NArm, NInit, NPath
+}
+
+struct Node {
+    kind: NodeKind,
+    op: u8,
+    flags: u8,
+    pos: i64,
+    ts: i64,
+    a: i64,
+    b: i64,
+    c: i64,
+    d: i64,
+    next: i64,
+    depth: i64,
+    ty: i64
+}
+
+// Node flags.
+fn f_parens() -> u8 { return 1; }
+fn f_mut() -> u8 { return 2; }
+fn f_full() -> u8 { return 4; }
+fn f_char() -> u8 { return 8; }
+fn f_boolv() -> u8 { return 16; }
+fn f_else() -> u8 { return 32; }
+fn f_sized() -> u8 { return 64; }  // ELen: `extent(x)`, of type size (ADR-0026 D3, general profile only)
+fn f_extern_c() -> u8 { return 128; }      // IStruct: `extern "C" struct`
+fn f_extern_import() -> u8 { return 1; }   // IFn: `extern "C" fn ...;`
+fn f_extern_export() -> u8 { return 2; }   // IFn: `extern "C" fn ... { ... }`
+fn f_extern_authorized() -> u8 { return 4; } // IFn: source checker matched the resolved C name to the build allowlist
+fn f_fn_clean() -> u8 { return 64; }       // IFn: analysis-only marker for functions that passed type checking cleanly
+
+fn has_flag(n: Node, f: u8) -> bool {
+    return (n.flags & f) != 0;
+}
+
+fn empty_node() -> Node {
+    return Node { kind: NodeKind.EInt, op: 0, flags: 0, pos: 0, ts: 0 - 1, a: 0 - 1, b: 0 - 1,
+                  c: 0 - 1, d: 0 - 1, next: 0 - 1, depth: 1, ty: 0 - 1 };
+}
+
+// Operator codes (Node.op of EUnary and EBinary).
+// 1 ||  2 &&  3 ==  4 !=  5 <  6 <=  7 >  8 >=  9 |  10 ^  11 &
+// 12 <<  13 >>  14 +  15 -  16 *  17 /  18 %  19 unary -  20 !  21 ~
+
+// Diagnostic codes: 1000 + n is Lnnn, 2000 + n Pnnn, 3000 + n Tnnn, 4000 + n IRnn, 5000 + n Fnnn.
+fn diag_max() -> i64 { return 128; }
+
+struct Diag {
+    code: i64,     // >0 language diagnostic; <0 server diagnostic
+    pos: i64,      // start byte offset in source
+    end_pos: i64   // end byte offset in source (<0 means derive via token_end)
+}
+
+fn empty_diag() -> Diag {
+    return Diag { code: 0, pos: 0, end_pos: 0 };
+}
+
+fn diag_push(diags: []mut Diag, count: []mut i64, overflow: []mut bool, code: i64, pos: i64, end_pos: i64) -> i64 {
+    if code == 0 { return 0; }
+    let mut k: i64 = 0;
+    while k < count[0] {
+        if diags[k].code == code && diags[k].pos == pos {
+            return 0;
+        }
+        k = k + 1;
+    }
+    if count[0] >= len(diags) || count[0] >= diag_max() {
+        overflow[0] = true;
+        return 0;
+    }
+    let idx: i64 = count[0];
+    diags[idx] = Diag { code: code, pos: pos, end_pos: end_pos };
+    count[0] = idx + 1;
+    return 1;
+}
+
+// ---- Semantic observation records (N3, A5.1) ----
+// Compact, generation-local records populated only when SemState.enabled is true.
+// Ordinary compilation passes stack-local length-1 dummy arrays with enabled = false.
+
+// SemDecl.kind:
+//   1 function, 2 error, 3 struct, 4 enum,
+//   5 error_variant, 6 enum_variant, 7 field,
+//   8 parameter, 9 variable, 10 loop_variable, 11 error_binding
+// SemDecl.flags: bit 0 (1) is_mut, bit 1 (2) is_builtin, bit 2 (4) is_owner,
+// bit 3 (8) is_rejected (its declaration failed duplicate checking).
+struct SemDecl {
+    kind: i64,
+    name_pos: i64,     // identifier start byte offset, or -(builtin_id + 1)
+    range_start: i64,  // full declaration start byte offset, or -1 for built-in
+    range_end: i64,    // full declaration end byte offset, or -1 for built-in
+    parent_decl: i64,  // enclosing item/fn SemDecl id, or -1 for top-level
+    node: i64,         // AST node index, or -(builtin_id + 1); -100 for Alloc.EXHAUSTED
+    ty: i64,           // encoded Bag-Lang type code, or -1
+    flags: i64
+}
+
+// SemRef.kind:
+//   1 type_ref, 2 error_ref, 3 var_read, 4 var_write, 5 var_drop,
+//   6 field_access, 7 field_init, 8 call, 9 variant_ref, 10 struct_lit
+struct SemRef {
+    pos: i64,
+    end_pos: i64,
+    decl_id: i64,      // target SemDecl id, or -1 if unresolved
+    kind: i64,
+    ty: i64
+}
+
+struct SemState {
+    enabled: bool,
+    skip_refs: bool,
+    ndecls: i64,
+    nrefs: i64,
+    overflow: bool,
+    cur_fn_decl: i64,
+    recover_in_fn: bool,
+    fn_first_err: i64,
+    fn_first_pos: i64
+}
+
+fn empty_sem_decl() -> SemDecl {
+    return SemDecl { kind: 0, name_pos: 0 - 1, range_start: 0 - 1, range_end: 0 - 1,
+                     parent_decl: 0 - 1, node: 0 - 1, ty: 0 - 1, flags: 0 };
+}
+
+fn empty_sem_ref() -> SemRef {
+    return SemRef { pos: 0 - 1, end_pos: 0 - 1, decl_id: 0 - 1, kind: 0, ty: 0 - 1 };
+}
+
+fn empty_sem_state() -> SemState {
+    return SemState { enabled: false, skip_refs: false, ndecls: 0, nrefs: 0, overflow: false,
+                      cur_fn_decl: 0 - 1, recover_in_fn: false, fn_first_err: 0, fn_first_pos: 0 };
+}
+
+fn sem_push_decl(sd: []mut SemDecl, ss: []mut SemState, kind: i64, name_pos: i64,
+                 range_start: i64, range_end: i64, parent_decl: i64, node: i64, ty: i64, flags: i64) -> i64 {
+    if !ss[0].enabled { return 0 - 1; }
+    if ss[0].ndecls >= len(sd) {
+        ss[0].overflow = true;
+        return 0 - 1;
+    }
+    let id: i64 = ss[0].ndecls;
+    sd[id] = SemDecl { kind: kind, name_pos: name_pos, range_start: range_start, range_end: range_end,
+                       parent_decl: parent_decl, node: node, ty: ty, flags: flags };
+    ss[0].ndecls = id + 1;
+    return id;
+}
+
+fn sem_push_ref(sr: []mut SemRef, ss: []mut SemState, pos: i64, end_pos: i64, decl_id: i64, kind: i64, ty: i64) -> i64 {
+    if !ss[0].enabled || ss[0].skip_refs || pos < 0 || end_pos <= pos { return 0 - 1; }
+    if ss[0].nrefs >= len(sr) {
+        ss[0].overflow = true;
+        return 0 - 1;
+    }
+    let id: i64 = ss[0].nrefs;
+    sr[id] = SemRef { pos: pos, end_pos: end_pos, decl_id: decl_id, kind: kind, ty: ty };
+    ss[0].nrefs = id + 1;
+    return id;
+}
+
+fn write_code(code: i64) -> i64 {
+    let phase: i64 = code / 1000;
+    let n: i64 = code % 1000;
+    if phase == 4 {
+        write_stdout("IR");
+        if n < 10 { write_stdout("0"); }
+        write_decimal(n);
+        return 0;
+    }
+    if phase == 1 { write_stdout("L"); }
+    if phase == 2 { write_stdout("P"); }
+    if phase == 3 { write_stdout("T"); }
+    if phase == 5 { write_stdout("F"); }
+    if n < 100 { write_stdout("0"); }
+    if n < 10 { write_stdout("0"); }
+    write_decimal(n);
+    return 0;
+}
+
+// Line and column (B1-CORE §2.8: only LF starts a line; columns count bytes) of offset.
+fn line_of(source: []u8, offset: i64) -> i64 {
+    let mut line: i64 = 1;
+    let mut k: i64 = 0;
+    while k < offset && k < len(source) {
+        if source[k] == '\n' { line = line + 1; }
+        k = k + 1;
+    }
+    return line;
+}
+
+fn column_of(source: []u8, offset: i64) -> i64 {
+    let mut k: i64 = offset;
+    while k > 0 && k <= len(source) && source[k - 1] != '\n' {
+        k = k - 1;
+    }
+    return offset - k + 1;
+}
+
+// "CODE line:col\n" on stdout, as `bagc` reports every diagnostic.
+fn report_at(source: []u8, code: i64, offset: i64) -> i64 {
+    write_code(code);
+    write_stdout(" ");
+    write_decimal(line_of(source[..], offset));
+    write_stdout(":");
+    write_decimal(column_of(source[..], offset));
+    write_stdout("\n");
+    return 1;
+}
+
+// The end offset of the token starting at offset `start` (a name, literal or punctuator).
+fn token_end(source: []u8, start: i64) -> i64 {
+    let t: Token = next_token(source[..], start, 1, 1);
+    return t.end;
+}
+
+// Value of a decimal or hexadecimal INT token, or of a CHAR token (its byte), at
+// offset `start`. `ok` is false above 2^64 - 1 (ast.cpp literal_value).
+struct LitValue {
+    ok: bool,
+    value: u64
+}
+
+fn literal_value(source: []u8, start: i64) -> LitValue {
+    let end: i64 = token_end(source[..], start);
+    if source[start] == 39 {  // a character literal: its one byte (B8 §2.3)
+        if source[start + 1] == '\\' {
+            let e: Escape = scan_escape(source[..], start + 1);
+            return LitValue { ok: true, value: e.value as u64 };
+        }
+        return LitValue { ok: true, value: source[start + 1] as u64 };
+    }
+    let mut k: i64 = start;
+    let mut base: u64 = 10;
+    if end - start > 2 && source[start] == '0' && source[start + 1] == 'x' {
+        base = 16;
+        k = start + 2;
+    }
+    let mut v: u64 = 0;
+    while k < end {
+        let d: u64 = hex_value(source[k]) as u64;
+        if v > (18446744073709551615 - d) / base {
+            return LitValue { ok: false, value: 0 };
+        }
+        v = v * base + d;
+        k = k + 1;
+    }
+    return LitValue { ok: true, value: v };
+}
+
+fn write_u64(value: u64) -> i64 {
+    let mut digits: [20]u8 = [0; 20];
+    let mut current: u64 = value;
+    let mut position: i64 = 20;
+    if current == 0 {
+        write_stdout("0");
+        return 0;
+    }
+    while current > 0 {
+        position = position - 1;
+        digits[position] = ((current % 10) as u8) + '0';
+        current = current / 10;
+    }
+    write_stdout(digits[position..20]);
+    return 0;
+}
+
+// Any i64, including negative values.
+fn write_i64(value: i64) -> i64 {
+    if value >= 0 {
+        return write_u64(value as u64);
+    }
+    write_stdout("-");
+    if value == 0 - 9223372036854775807 - 1 {
+        write_stdout("9223372036854775808");
+        return 0;
+    }
+    return write_u64((0 - value) as u64);
+}
+
+// Interned type names. Entry 0 is the empty name, entry 1 the built-in `Alloc`
+// (no source text). kind: 0 a name only used as a type (not declared), else the
+// type kind of its first declaration (1 error, 5 struct, 6 enum; B8-CORE §3.1).
+struct TName {
+    start: i64,
+    end: i64,
+    kind: i64
+}
+
+fn empty_tname() -> TName {
+    return TName { start: 0 - 1, end: 0 - 1, kind: 0 };
+}
+
+fn tname_is(source: []u8, tn: []TName, id: i64, start: i64, end: i64) -> bool {
+    if id == 1 {
+        return bytes_equal(source[start..end], "Alloc");
+    }
+    if tn[id].start < 0 {
+        return false;
+    }
+    return bytes_equal(source[tn[id].start..tn[id].end], source[start..end]);
+}
+
+fn tname_find(source: []u8, tn: []TName, count: i64, start: i64, end: i64) -> i64 {
+    let mut k: i64 = 1;
+    while k < count {
+        if tname_is(source[..], tn[..], k, start, end) {
+            return k;
+        }
+        k = k + 1;
+    }
+    return 0 - 1;
+}
+
+// Same text, same id. Returns the id, adding a kind-0 entry for a new name.
+fn tname_intern(source: []u8, tn: []mut TName, count: []mut i64, start: i64, end: i64) -> i64 {
+    let found: i64 = tname_find(source[..], tn[..], count[0], start, end);
+    if found >= 0 {
+        return found;
+    }
+    let id: i64 = count[0];
+    tn[id] = TName { start: start, end: end, kind: 0 };
+    count[0] = id + 1;
+    return id;
+}
+
+fn write_tname(source: []u8, tn: []TName, id: i64) -> i64 {
+    if id == 1 {
+        write_stdout("Alloc");
+        return 0;
+    }
+    write_stdout(source[tn[id].start..tn[id].end]);
+    return 0;
+}
+
+// Type codes: one i64 per bagc Type (ast.hpp), so that equal types have equal
+// codes. kind (0 scalar, 1 error, 2 array, 3 slice, 4 own, 5 struct, 6 enum)
+// + 8 * scalar (0 i64, 1 u8, 2 u16, 3 u32, 4 u64, 5 bool, 6 size) + 64 * element kind
+// + 512 * is_mut + 1024 * name id + 2^30 * array length.
+fn ty_kind(t: i64) -> i64 { return t % 8; }
+fn ty_scalar(t: i64) -> i64 { return (t / 8) % 8; }
+fn ty_elem(t: i64) -> i64 { return (t / 64) % 8; }
+fn ty_is_mut(t: i64) -> bool { return (t / 512) % 2 == 1; }
+fn ty_name(t: i64) -> i64 { return (t / 1024) % 1048576; }
+fn ty_len(t: i64) -> i64 { return t / 1073741824; }
+
+fn ty_of(scalar: i64) -> i64 { return scalar * 8; }
+fn ty_i64() -> i64 { return 0; }
+fn ty_bool() -> i64 { return 40; }
+fn ty_named(kind: i64, name: i64) -> i64 { return kind + name * 1024; }
+
+fn ty_sequence(kind: i64, e: i64) -> i64 {
+    if ty_kind(e) == 0 {
+        return kind + ty_scalar(e) * 8;
+    }
+    return kind + ty_kind(e) * 64 + ty_name(e) * 1024;
+}
+
+fn ty_element(t: i64) -> i64 {
+    if ty_elem(t) == 0 {
+        return ty_scalar(t) * 8;
+    }
+    return ty_named(ty_elem(t), ty_name(t));
+}
+
+fn ty_with_mut(t: i64) -> i64 { return t + 512; }
+fn ty_with_len(t: i64, n: i64) -> i64 { return t + n * 1073741824; }
+
+fn ty_is_integer(t: i64) -> bool { return ty_kind(t) == 0 && ty_scalar(t) != 5; }
+fn ty_is_unsigned(t: i64) -> bool { return ty_is_integer(t) && ty_scalar(t) != 0 && ty_scalar(t) != 6; }
+fn ty_is_sequence(t: i64) -> bool { return ty_kind(t) == 2 || ty_kind(t) == 3 || ty_kind(t) == 4; }
+
+fn write_scalar(s: i64) -> i64 {
+    match s {
+        0 => { write_stdout("i64"); }
+        1 => { write_stdout("u8"); }
+        2 => { write_stdout("u16"); }
+        3 => { write_stdout("u32"); }
+        4 => { write_stdout("u64"); }
+        6 => { write_stdout("size"); }
+        else => { write_stdout("bool"); }
+    }
+    return 0;
+}
+
+// The canonical dump of a type (parser.cpp dump_type).
+fn dump_type(source: []u8, tn: []TName, t: i64) -> i64 {
+    let k: i64 = ty_kind(t);
+    if k == 0 {
+        return write_scalar(ty_scalar(t));
+    }
+    if k == 1 || k == 5 || k == 6 {
+        return write_tname(source[..], tn[..], ty_name(t));
+    }
+    if k == 2 {
+        write_stdout("(array ");
+        write_decimal(ty_len(t));
+        write_stdout(" ");
+    } else if k == 3 {
+        if ty_is_mut(t) {
+            write_stdout("(slice-mut ");
+        } else {
+            write_stdout("(slice ");
+        }
+    } else {
+        write_stdout("(own ");
+    }
+    dump_type(source[..], tn[..], ty_element(t));
+    write_stdout(")");
+    return 0;
+}

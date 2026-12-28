@@ -1,0 +1,591 @@
+// The canonical IR text (B8-04a): compiler/src/ir.cpp print(), one function at
+// a time, plus the helpers the C emitter shares: line and column of an offset
+// (through a table of line starts), names of slots and labels, string bytes.
+
+// ---- line and column ----
+
+// Fills lines[k] with the offset of line k + 1's first byte; returns the number of lines.
+fn line_starts(source: []u8, lines: []mut i64) -> i64 {
+    lines[0] = 0;
+    let mut n: i64 = 1;
+    let mut k: i64 = 0;
+    while k < len(source) {
+        if source[k] == '\n' {
+            lines[n] = k + 1;
+            n = n + 1;
+        }
+        k = k + 1;
+    }
+    return n;
+}
+
+fn count_lines(source: []u8) -> i64 {
+    let mut n: i64 = 1;
+    let mut k: i64 = 0;
+    while k < len(source) {
+        if source[k] == '\n' { n = n + 1; }
+        k = k + 1;
+    }
+    return n;
+}
+
+// The 1-based line of offset pos: the last line start <= pos.
+fn line_at(lines: []i64, nlines: i64, pos: i64) -> i64 {
+    let mut lo: i64 = 0;
+    let mut hi: i64 = nlines - 1;
+    while lo < hi {
+        let mid: i64 = (lo + hi + 1) / 2;
+        if lines[mid] <= pos {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    return lo + 1;
+}
+
+// "line:col" of offset pos.
+fn write_line_col(lines: []i64, nlines: i64, pos: i64) -> i64 {
+    let line: i64 = line_at(lines[..], nlines, pos);
+    write_decimal(line);
+    write_stdout(":");
+    write_decimal(pos - lines[line - 1] + 1);
+    return 0;
+}
+
+// ---- names ----
+
+fn write_sym(source: []u8, sy: []Sym, s: i64) -> i64 {
+    if sy[s].start < 0 {
+        match s {
+            0 => { write_stdout("Alloc"); }
+            1 => { write_stdout("read_stdin"); }
+            2 => { write_stdout("write_stdout"); }
+            3 => { write_stdout("write_stderr"); }
+            4 => { write_stdout("sys_file_size"); }
+            5 => { write_stdout("sys_file_read"); }
+            6 => { write_stdout("sys_file_write"); }
+            7 => { write_stdout("sys_clock_ns"); }
+            8 => { write_stdout("sys_sleep_until_ns"); }
+            9 => { write_stdout("sys_console_raw"); }
+            10 => { write_stdout("sys_console_poll"); }
+            11 => { write_stdout("sys_window_open"); }
+            12 => { write_stdout("sys_window_present"); }
+            13 => { write_stdout("sys_window_poll"); }
+            else => { write_stdout("sys_window_close"); }
+        }
+        return 0;
+    }
+    write_stdout(source[sy[s].start..sy[s].end]);
+    return 0;
+}
+
+// At most the first `limit` bytes of the name (emit_c.cpp c_fn: name.substr(0, 40)).
+fn write_sym_prefix(source: []u8, sy: []Sym, s: i64, limit: i64) -> i64 {
+    let mut end: i64 = sy[s].end;
+    if end - sy[s].start > limit {
+        end = sy[s].start + limit;
+    }
+    write_stdout(source[sy[s].start..end]);
+    return 0;
+}
+
+fn write_hidden_tag(tag: i64) -> i64 {
+    match tag {
+        0 => { write_stdout("spill"); }
+        1 => { write_stdout("call.v"); }
+        2 => { write_stdout("call.e"); }
+        3 => { write_stdout("for.lo"); }
+        4 => { write_stdout("for.hi"); }
+        else => { write_stdout("match"); }
+    }
+    return 0;
+}
+
+fn write_slot_name(source: []u8, sy: []Sym, x: Slot) -> i64 {
+    if x.nk == 0 {
+        write_sym(source[..], sy[..], x.na);
+        if x.nb > 0 {
+            write_stdout(".");
+            write_decimal(x.nb);
+        }
+        return 0;
+    }
+    if x.nk == 1 {
+        write_stdout("$");
+        write_hidden_tag(x.na);
+        write_stdout(".");
+        write_decimal(x.nb);
+        return 0;
+    }
+    write_stdout("$sc.");
+    write_decimal(x.na);
+    return 0;
+}
+
+// Block label hints (lower.cpp new_block); `dot` is the separator ('.' in IR, '_' in C).
+fn write_hint(hint: i64, dot: bool) -> i64 {
+    match hint {
+        0 => { write_stdout("entry"); return 0; }
+        1 => { write_stdout("let"); write_sep(dot); write_stdout("else"); }
+        2 => { write_stdout("let"); write_sep(dot); write_stdout("ok"); }
+        3 => { write_stdout("while"); write_sep(dot); write_stdout("head"); }
+        4 => { write_stdout("while"); write_sep(dot); write_stdout("body"); }
+        5 => { write_stdout("while"); write_sep(dot); write_stdout("exit"); }
+        6 => { write_stdout("loop"); write_sep(dot); write_stdout("body"); }
+        7 => { write_stdout("loop"); write_sep(dot); write_stdout("exit"); }
+        8 => { write_stdout("for"); write_sep(dot); write_stdout("next"); }
+        9 => { write_stdout("for"); write_sep(dot); write_stdout("head"); }
+        10 => { write_stdout("for"); write_sep(dot); write_stdout("body"); }
+        11 => { write_stdout("for"); write_sep(dot); write_stdout("exit"); }
+        12 => { write_stdout("then"); }
+        13 => { write_stdout("else"); }
+        14 => { write_stdout("join"); }
+        15 => { write_stdout("arm"); }
+        16 => { write_stdout("match"); write_sep(dot); write_stdout("next"); }
+        17 => { write_stdout("match"); write_sep(dot); write_stdout("join"); }
+        18 => { write_stdout("try"); write_sep(dot); write_stdout("fail"); }
+        19 => { write_stdout("try"); write_sep(dot); write_stdout("ok"); }
+        20 => { write_stdout("and"); write_sep(dot); write_stdout("rhs"); }
+        21 => { write_stdout("and"); write_sep(dot); write_stdout("false"); }
+        22 => { write_stdout("and"); write_sep(dot); write_stdout("join"); }
+        23 => { write_stdout("or"); write_sep(dot); write_stdout("rhs"); }
+        24 => { write_stdout("or"); write_sep(dot); write_stdout("true"); }
+        else => { write_stdout("or"); write_sep(dot); write_stdout("join"); }
+    }
+    return 0;
+}
+
+fn write_sep(dot: bool) -> i64 {
+    if dot {
+        write_stdout(".");
+    } else {
+        write_stdout("_");
+    }
+    return 0;
+}
+
+fn write_label(bl: []IBlock, b: i64, dot: bool) -> i64 {
+    write_hint(bl[b].hint, dot);
+    if bl[b].hint != 0 {
+        write_sep(dot);
+        write_decimal(bl[b].num);
+    }
+    return 0;
+}
+
+// ---- types ----
+
+fn write_base(b: i64) -> i64 {
+    match b {
+        0 => { write_stdout("i64"); }
+        1 => { write_stdout("u8"); }
+        2 => { write_stdout("u16"); }
+        3 => { write_stdout("u32"); }
+        4 => { write_stdout("u64"); }
+        5 => { write_stdout("bool"); }
+        6 => { write_stdout("err"); }
+        else => { write_stdout("struct"); }
+    }
+    return 0;
+}
+
+// ir.cpp ty_name.
+fn write_ty(t: i64) -> i64 {
+    if it_slice(t) {
+        if it_mut(t) {
+            write_stdout("[]mut ");
+        } else {
+            write_stdout("[]");
+        }
+    } else if it_own(t) {
+        write_stdout("own []");
+    }
+    if it_base(t) == 7 {
+        write_stdout("struct#");
+        write_decimal(it_sid(t));
+        return 0;
+    }
+    return write_base(it_base(t));
+}
+
+fn write_slot_type(x: Slot) -> i64 {
+    if it_own(x.ty) {
+        write_ty(x.ty);
+        if x.is_mut { write_stdout(" mut"); }
+        return 0;
+    }
+    if x.array {
+        write_stdout("[");
+        write_decimal(x.alen);
+        write_stdout("]");
+        write_ty(x.ty);
+        if x.is_mut { write_stdout(" mut"); }
+        return 0;
+    }
+    return write_ty(x.ty);
+}
+
+// ---- strings ----
+
+// The byte at offset k of a string token's body and the offset after it.
+fn str_byte(source: []u8, k: i64) -> Escape {
+    if source[k] == '\\' {
+        return scan_escape(source[..], k);
+    }
+    return Escape { next: k + 1, value: source[k], error_code: 0 };
+}
+
+fn str_len(source: []u8, token: i64) -> i64 {
+    let mut n: i64 = 0;
+    let mut k: i64 = token + 1;
+    while source[k] != '"' {
+        k = str_byte(source[..], k).next;
+        n = n + 1;
+    }
+    return n;
+}
+
+// Two string tokens with the same bytes.
+fn str_same(source: []u8, a: i64, b: i64) -> bool {
+    let mut i: i64 = a + 1;
+    let mut j: i64 = b + 1;
+    loop {
+        let ea: bool = source[i] == '"';
+        let eb: bool = source[j] == '"';
+        if ea || eb {
+            return ea && eb;
+        }
+        let x: Escape = str_byte(source[..], i);
+        let y: Escape = str_byte(source[..], j);
+        if x.value != y.value {
+            return false;
+        }
+        i = x.next;
+        j = y.next;
+    }
+}
+
+fn write_hex_digit(v: i64) -> i64 {
+    let digits: [16]u8 = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f'];
+    write_stdout(digits[v..v + 1]);
+    return 0;
+}
+
+// ir.cpp: printable ASCII except '"' and '\\' as is, every other byte as \xhh.
+fn write_ir_string(source: []u8, token: i64) -> i64 {
+    write_stdout("\"");
+    let mut k: i64 = token + 1;
+    let mut one: [1]u8 = [0];
+    while source[k] != '"' {
+        let x: Escape = str_byte(source[..], k);
+        let u: u8 = x.value;
+        if u >= 32 && u < 127 && u != '"' && u != '\\' {
+            one[0] = u;
+            write_stdout(one[0..1]);
+        } else {
+            write_stdout("\\x");
+            write_hex_digit((u / 16) as i64);
+            write_hex_digit((u % 16) as i64);
+        }
+        k = x.next;
+    }
+    write_stdout("\"");
+    return 0;
+}
+
+// ---- the IR text ----
+
+fn op_text(op: i64) -> i64 {
+    match op {
+        0 => { write_stdout("const.i64"); }
+        1 => { write_stdout("const.bool"); }
+        2 => { write_stdout("load"); }
+        3 => { write_stdout("store"); }
+        4 => { write_stdout("add"); }
+        5 => { write_stdout("sub"); }
+        6 => { write_stdout("mul"); }
+        7 => { write_stdout("neg"); }
+        8 => { write_stdout("div"); }
+        9 => { write_stdout("rem"); }
+        10 => { write_stdout("lt"); }
+        11 => { write_stdout("le"); }
+        12 => { write_stdout("gt"); }
+        13 => { write_stdout("ge"); }
+        14 => { write_stdout("eq"); }
+        15 => { write_stdout("ne"); }
+        16 => { write_stdout("not"); }
+        17 => { write_stdout("call"); }
+        18 => { write_stdout("jmp"); }
+        19 => { write_stdout("br"); }
+        20 => { write_stdout("ret"); }
+        21 => { write_stdout("const"); }
+        22 => { write_stdout("const.err"); }
+        23 => { write_stdout("and"); }
+        24 => { write_stdout("or"); }
+        25 => { write_stdout("xor"); }
+        26 => { write_stdout("bitnot"); }
+        27 => { write_stdout("shl"); }
+        28 => { write_stdout("shr"); }
+        29 => { write_stdout("cast"); }
+        30 => { write_stdout("array.fill"); }
+        31 => { write_stdout("array.set"); }
+        32 => { write_stdout("len"); }
+        47 => { write_stdout("size.add"); }
+        48 => { write_stdout("size.mul"); }
+        49 => { write_stdout("size.sat"); }
+        50 => { write_stdout("match"); }
+        51 => { write_stdout("array.data"); }
+        33 => { write_stdout("index.load"); }
+        34 => { write_stdout("index.store"); }
+        35 => { write_stdout("slice"); }
+        36 => { write_stdout("iserr"); }
+        37 => { write_stdout("fail"); }
+        38 => { write_stdout("alloc"); }
+        39 => { write_stdout("take"); }
+        40 => { write_stdout("drop"); }
+        41 => { write_stdout("struct.new"); }
+        42 => { write_stdout("field"); }
+        43 => { write_stdout("store.field"); }
+        44 => { write_stdout("index.store.field"); }
+        45 => { write_stdout("const.str"); }
+        46 => { write_stdout("io"); }
+        else => { write_stdout("call.foreign"); }
+    }
+    return 0;
+}
+
+// Writes ", " before every operand but the first (which gets " ").
+fn operand_sep(count: []mut i64) -> i64 {
+    if count[0] == 0 {
+        write_stdout(" ");
+    } else {
+        write_stdout(", ");
+    }
+    count[0] = count[0] + 1;
+    return 0;
+}
+
+fn print_inst(source: []u8, sy: []Sym, ins: []PInst, bl: []IBlock, lw: []i64, ls: []LState,
+              lines: []i64, nlines: i64, k: i64) -> i64 {
+    let i: Inst = unpack_inst(ins[k]);
+    write_stdout("  ");
+    if i.dst >= 0 {
+        write_stdout("t");
+        write_decimal(i.dst);
+        if i.dst2 >= 0 {
+            write_stdout(", t");
+            write_decimal(i.dst2);
+        }
+        write_stdout(" = ");
+    }
+    op_text(i.op);
+    let op: i64 = i.op;
+    if op == op_const_u() || op == op_cast() {
+        write_stdout(".");
+        write_ty(i.ty);
+    }
+    let mut count: [1]i64 = [0];
+    if op == op_const_i64() {
+        operand_sep(mut count[..]);
+        write_i64(i.imm);
+    } else if op == op_const_bool() {
+        operand_sep(mut count[..]);
+        if i.imm != 0 { write_stdout("true"); } else { write_stdout("false"); }
+    } else if op == op_const_u() || op == op_const_err() {
+        operand_sep(mut count[..]);
+        write_u64(i.uimm);
+    } else if op == op_alloc() {
+        operand_sep(mut count[..]);
+        write_ty(i.ty);
+    } else if op == op_load() || op == op_store() || op == op_len() || op == op_index_load() ||
+              op == op_index_store() || op == op_slice() || op == op_take() || op == op_drop() {
+        operand_sep(mut count[..]);
+        write_stdout("s");
+        write_decimal(i.slot);
+    } else if op == op_array_fill() {
+        operand_sep(mut count[..]);
+        write_stdout("s");
+        write_decimal(i.slot);
+        if i.imm > 0 {
+            operand_sep(mut count[..]);
+            write_u64(i.uimm);
+            operand_sep(mut count[..]);
+            write_decimal(i.imm);
+        }
+    } else if op == op_array_data() {
+        operand_sep(mut count[..]);
+        write_stdout("s");
+        write_decimal(i.slot);
+        operand_sep(mut count[..]);
+        write_u64(i.uimm);
+    } else if op == op_array_set() {
+        operand_sep(mut count[..]);
+        write_stdout("s");
+        write_decimal(i.slot);
+        write_stdout("[");
+        write_u64(i.uimm);
+        write_stdout("]");
+    } else if op == op_call() || op == op_io() || op == op_call_foreign() {
+        operand_sep(mut count[..]);
+        write_sym(source[..], sy[..], i.callee);
+    } else if op == op_field() {
+        operand_sep(mut count[..]);
+        write_stdout(".");
+        write_u64(i.uimm);
+    } else if op == op_store_field() || op == op_index_store_field() {
+        operand_sep(mut count[..]);
+        write_stdout("s");
+        write_decimal(i.slot);
+        let mut q: i64 = 0;
+        while q < i.nq {
+            write_stdout(".");
+            write_decimal(lw[ls[0].p0 + i.q0 + q]);
+            q = q + 1;
+        }
+    } else if op == op_const_str() {
+        operand_sep(mut count[..]);
+        write_ir_string(source[..], i.str);
+    }
+    let mut a: i64 = 0;
+    while a < i.na {
+        operand_sep(mut count[..]);
+        write_stdout("t");
+        write_decimal(lw[ls[0].p0 + i.a0 + a]);
+        a = a + 1;
+    }
+    if op == op_jmp() || op == op_br() {
+        operand_sep(mut count[..]);
+        write_label(bl[..], i.target, true);
+    }
+    if op == op_br() {
+        operand_sep(mut count[..]);
+        write_label(bl[..], i.target2, true);
+    }
+    if op == op_match() {
+        operand_sep(mut count[..]);
+        write_label(bl[..], i.target, true);
+        let mut range: i64 = 0;
+        while range < i.nq {
+            let at: i64 = ls[0].p0 + i.q0 + 3 * range;
+            operand_sep(mut count[..]);
+            write_u64(match_low(lw[..], at));
+            write_stdout("..");
+            write_u64(match_high(lw[..], at));
+            write_stdout(" ");
+            write_label(bl[..], lw[at + 2], true);
+            range = range + 1;
+        }
+    }
+    if op == op_array_data() {
+        let mut elem: i64 = 0;
+        while elem < i.nq {
+            operand_sep(mut count[..]);
+            write_u64(unsigned_bits(lw[ls[0].p0 + i.q0 + elem]));
+            elem = elem + 1;
+        }
+    }
+    write_stdout("  @");
+    write_line_col(lines[..], nlines, i.pos);
+    write_stdout("\n");
+    return 0;
+}
+
+// The module header: structs (by id) and the I/O mark.
+fn print_module_header(source: []u8, nd: []Node, tn: []TName, sy: []Sym, wk: []i64, cs: []CheckState, lw: []i64,
+                       nstructs: i64, io: bool) -> i64 {
+    let mut k: i64 = 0;
+    while k < nstructs {
+        let d: i64 = lw[k];
+        write_stdout("struct#");
+        write_decimal(k);
+        write_stdout(" ");
+        write_stdout(source[nd[d].pos..name_end(source[..], nd[d].pos)]);
+        write_stdout(" {");
+        let mut f: i64 = nd[d].a;
+        while f >= 0 {
+            write_stdout(" ");
+            write_stdout(source[nd[f].pos..name_end(source[..], nd[f].pos)]);
+            write_stdout(": ");
+            write_ty(value_ty(source[..], tn[..], sy[..], wk[..], cs[..], nd[f].b));
+            write_stdout(";");
+            f = nd[f].next;
+        }
+        write_stdout(" } size ");
+        write_decimal(sy[sym_at(source[..], sy[..], wk[..], cs[..], nd[d].pos)].size);
+        if has_flag(nd[d], f_extern_c()) {
+            write_stdout(" extern \"C\"");
+        }
+        write_stdout("\n");
+        k = k + 1;
+    }
+    let has_foreign: bool = (cs[0].allowed / 16) % 2 == 1;
+    if io {
+        write_stdout("io program\n");
+    }
+    if has_foreign {
+        write_stdout("foreign program\n");
+    }
+    if nstructs > 0 || io || has_foreign {
+        write_stdout("\n");
+    }
+    return 0;
+}
+
+// The lowered function in the buffers.
+fn print_function(source: []u8, nd: []Node, tn: []TName, sy: []Sym, wk: []i64, cs: []CheckState,
+                  ins: []PInst, bl: []IBlock, sl: []Slot, lw: []i64, ls: []LState, lines: []i64, nlines: i64) -> i64 {
+    let f: i64 = ls[0].fn_node;
+    if has_flag(nd[f], f_extern_import()) || has_flag(nd[f], f_extern_export()) {
+        if has_flag(nd[f], f_extern_import()) {
+            write_stdout("extern \"C\" import \"");
+        } else {
+            write_stdout("extern \"C\" export \"");
+        }
+        let mut ext_buf: [512]u8 = [0; 512];
+        let ext_len: i64 = c_decode_ext(source[..], nd[..], f, mut ext_buf[..]);
+        if ext_len > 0 { write_stdout(ext_buf[0..ext_len]); }
+        write_stdout("\" ");
+    }
+    write_stdout("fn ");
+    write_stdout(source[nd[f].pos..name_end(source[..], nd[f].pos)]);
+    write_stdout("(");
+    let mut s: i64 = 0;
+    while s < ls[0].nparams {
+        if s > 0 { write_stdout(", "); }
+        write_stdout("s");
+        write_decimal(s);
+        write_stdout(" ");
+        write_slot_name(source[..], sy[..], sl[s]);
+        write_stdout(": ");
+        write_slot_type(sl[s]);
+        s = s + 1;
+    }
+    write_stdout(") -> ");
+    write_ty(to_ty(source[..], tn[..], sy[..], wk[..], cs[..], nd[f].b));
+    if nd[f].c >= 0 { write_stdout(" !"); }
+    write_stdout("\n");
+    while s < ls[0].nslot {
+        write_stdout("  slot s");
+        write_decimal(s);
+        write_stdout(" ");
+        write_slot_name(source[..], sy[..], sl[s]);
+        write_stdout(": ");
+        write_slot_type(sl[s]);
+        write_stdout("\n");
+        s = s + 1;
+    }
+    let mut b: i64 = 0;
+    while b < ls[0].nblock {
+        write_label(bl[..], b, true);
+        write_stdout(":\n");
+        let mut k: i64 = bl[b].first;
+        while k >= 0 {
+            print_inst(source[..], sy[..], ins[..], bl[..], lw[..], ls[..], lines[..], nlines, k);
+            k = inst_next(ins[k]);
+        }
+        b = b + 1;
+    }
+    write_stdout("\n");
+    return 0;
+}

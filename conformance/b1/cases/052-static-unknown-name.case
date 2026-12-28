@@ -1,0 +1,7 @@
+// case: b1-052
+// expect: reject T001
+// spec: §5.4
+// ---
+fn main() -> i64 {
+    return y;
+}

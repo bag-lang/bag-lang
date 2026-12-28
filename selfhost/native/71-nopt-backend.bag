@@ -1,0 +1,1479 @@
+// A8 Phase III (#148): opt-in native backend optimization passes.
+// Proposed, not accepted (AGENTS.md invariant 14).
+//
+// Pass bits (69-nopt.bag):
+//   64   compact  - Dead temporary & register-only frame-slot compaction (A8.8c)
+//   128  regalloc - Block-local scalar temporary register allocation + spill/reload (A8.8d/e)
+//   256  imm      - Immediate-operand instruction selection (A8.9a)
+//   512  cmpbr    - Compare-and-branch fusion (A8.9b)
+//   1024 peep     - Native backend peepholes (disp8/imm8/fallthrough jmp/zeroing) (A8.9c)
+//   2047 backend  - Full -O3 pass set (scalar | compact | regalloc | imm | cmpbr | peep)
+//
+// Allocatable pool (4 volatile registers on BOTH Windows x64 and System V AMD64):
+//   slot 0 -> r9  (9)
+//   slot 1 -> r10 (10)
+//   slot 2 -> r11 (11)
+//   slot 3 -> r8  (8)
+// Reserved / never allocated: rbx (3, frame base), rsp (4), rbp (5), r12..r15 (12..15).
+// Scratch registers (never hold long-lived temps): rax (0), rcx (1), rdx (2), rsi (6), rdi (7).
+//
+// Invariant: when (g[0].opt / 64) == 0, none of these routines run and historical
+// Default/O0/O1/O2 output is preserved byte-for-byte.
+
+fn nb_has(opt: i64, bit: i64) -> bool {
+    return (opt / bit) % 2 == 1;
+}
+
+fn nb_phys(slot: i64) -> i64 {
+    if slot == 0 { return 9; }
+    if slot == 1 { return 10; }
+    if slot == 2 { return 11; }
+    return 8;
+}
+
+fn nb_imm32_ok(v: i64) -> bool {
+    return v >= (0 - 2147483648) && v <= 2147483647;
+}
+
+fn nb_is_cmp_op(op: i64) -> bool {
+    return (op >= op_lt() && op <= op_ne()) || op == op_iserr();
+}
+
+fn nb_cmp_cc(op: i64, signed: bool) -> i64 {
+    if op == op_iserr() { return 5; }
+    if op == op_eq() { return 4; }
+    if op == op_ne() { return 5; }
+    if op == op_lt() { if signed { return 12; } return 2; }
+    if op == op_le() { if signed { return 14; } return 6; }
+    if op == op_gt() { if signed { return 15; } return 7; }
+    if signed { return 13; }
+    return 3;
+}
+
+fn nb_inv_cc(cc: i64) -> i64 {
+    if cc % 2 == 0 { return cc + 1; }
+    return cc - 1;
+}
+
+// Clobber mask over pool slots 0..3 (bit 0=r9, bit 1=r10, bit 2=r11, bit 3=r8).
+fn nb_clobber_mask(op: i64, na: i64) -> i64 {
+    if op == op_call() || op == op_call_foreign() || op == op_io() || op == op_alloc() || op == op_drop() {
+        return 15;
+    }
+    if op == op_array_fill() || (op == op_slice() && na > 0) {
+        return 8;
+    }
+    return 0;
+}
+
+fn nb_bit_set(mask: i64, slot: i64) -> bool {
+    let mut d: i64 = 1;
+    let mut k: i64 = 0;
+    while k < slot { d = d * 2; k = k + 1; }
+    return (mask / d) % 2 == 1;
+}
+
+// Per-function backend plan stored in a single flat i64 array `bp` of size 6 * nt + 1:
+//   [0*nt .. 1*nt) t_used       (0/1)
+//   [1*nt .. 2*nt) t_last       (last use pos in block, or -1)
+//   [2*nt .. 3*nt) t_ckind      (0=none, 1=i64, 2=bool, 3=u/err)
+//   [3*nt .. 4*nt) t_cval       (constant value as signed i64 bits)
+//   [4*nt .. 5*nt) t_fused      (1 if single-use cmp immediately followed by Br)
+//   [5*nt .. 6*nt) t_need_home  (1 if temp needs a physical frame cell in [rbx+off])
+fn nb_bp_size(nt: i64) -> i64 {
+    if nt < 1 { return 7; }
+    return 6 * nt + 1;
+}
+
+// Picks a pool slot to allocate: first free slot, else furthest t_last (deterministic tie-break: lowest slot).
+fn nb_pick_slot(reg_t: []i64, bp: []i64, nt: i64, avoid_slot: i64) -> i64 {
+    let mut s: i64 = 0;
+    while s < 4 {
+        if s != avoid_slot && reg_t[s] < 0 { return s; }
+        s = s + 1;
+    }
+    let mut best: i64 = 0;
+    if avoid_slot == 0 { best = 1; }
+    let mut best_last: i64 = bp[nt + reg_t[best]];
+    s = 0;
+    while s < 4 {
+        if s != avoid_slot {
+            let l: i64 = bp[nt + reg_t[s]];
+            if l > best_last {
+                best_last = l;
+                best = s;
+            }
+        }
+        s = s + 1;
+    }
+    return best;
+}
+
+// Simulates the exact deterministic block-local allocator to determine which
+// temporaries ever require a frame home cell (t_need_home[t] = 1).
+fn nb_plan_simulate(ins: []PInst, bl: []IBlock, lw: []i64, ls: []LState, opt: i64, bp: []mut i64) -> i64 {
+    let nt: i64 = ls[0].ntemp;
+    let do_reg: bool = nb_has(opt, opt_regalloc_bit());
+    let do_imm: bool = nb_has(opt, opt_imm_bit());
+    let do_cmpbr: bool = nb_has(opt, opt_cmpbr_bit());
+    let mut r_t: own []i64 = alloc [0 - 1; nt + 1] else e1 { return nopt_limit(); }
+
+    let mut b: i64 = 0;
+    while b < ls[0].nblock {
+        let mut reg_t: [4]i64 = [0 - 1, 0 - 1, 0 - 1, 0 - 1];
+        let mut reg_dirty: [4]i64 = [0, 0, 0, 0];
+        let mut pos: i64 = 0;
+        let mut k: i64 = bl[b].first;
+        while k >= 0 {
+            let i: Inst = unpack_inst(ins[k]);
+            let op: i64 = i.op;
+            // Operands of op_call_foreign and op_alloc must have frame homes (op_alloc reloads after rt_alloc
+            // without modifying rsp, preserving embedded .xdata/.eh_frame CFA = rsp + 16).
+            if op == op_call_foreign() || op == op_alloc() {
+                let mut fa: i64 = 0;
+                while fa < i.na {
+                    let at: i64 = arg_of(lw[..], ls[..], i, fa);
+                    if at >= 0 && at < nt { bp[5 * nt + at] = 1; }
+                    fa = fa + 1;
+                }
+                if i.dst >= 0 && i.dst < nt { bp[5 * nt + i.dst] = 1; }
+                if i.dst2 >= 0 && i.dst2 < nt { bp[5 * nt + i.dst2] = 1; }
+            }
+            // Flush clobbered pool registers that are still live after this instruction.
+            let cmask: i64 = nb_clobber_mask(op, i.na);
+            if cmask != 0 {
+                let mut cs: i64 = 0;
+                while cs < 4 {
+                    if nb_bit_set(cmask, cs) && reg_t[cs] >= 0 {
+                        let vt: i64 = reg_t[cs];
+                        if bp[nt + vt] > pos && reg_dirty[cs] != 0 {
+                            bp[5 * nt + vt] = 1;
+                        }
+                        r_t[vt] = 0 - 1;
+                        reg_t[cs] = 0 - 1;
+                        reg_dirty[cs] = 0;
+                    }
+                    cs = cs + 1;
+                }
+            }
+            // Free operands whose last use is at `pos`.
+            let mut pref_slot: i64 = 0 - 1;
+            let mut avoid_slot: i64 = 0 - 1;
+            if i.na >= 2 {
+                let a1: i64 = arg_of(lw[..], ls[..], i, 1);
+                if a1 >= 0 && a1 < nt && r_t[a1] >= 0 { avoid_slot = r_t[a1]; }
+            }
+            let mut ua: i64 = 0;
+            while ua < i.na {
+                let at2: i64 = arg_of(lw[..], ls[..], i, ua);
+                if at2 >= 0 && at2 < nt {
+                    if bp[nt + at2] == pos && r_t[at2] >= 0 {
+                        let sfree: i64 = r_t[at2];
+                        if ua == 0 { pref_slot = sfree; }
+                        r_t[at2] = 0 - 1;
+                        reg_t[sfree] = 0 - 1;
+                        reg_dirty[sfree] = 0;
+                    }
+                }
+                ua = ua + 1;
+            }
+            // Allocate dst if scalar, live, not folded constant, not fused cmp, not call_foreign.
+            if i.dst2 >= 0 && i.dst2 < nt {
+                bp[5 * nt + i.dst2] = 1;
+            }
+            if i.dst >= 0 && i.dst < nt {
+                let d: i64 = i.dst;
+                let dty: i64 = temp_ty(lw[..], ls[..], d);
+                if do_cmpbr && bp[4 * nt + d] != 0 {
+                    // Fused comparison: no reg, no frame cell.
+                } else if do_imm && bp[2 * nt + d] != 0 {
+                    // Constant temp: rematerializable, no reg, no frame cell.
+                } else if !do_reg || !nopt_is_scalar_ty(dty) || op == op_call_foreign() {
+                    if bp[d] != 0 { bp[5 * nt + d] = 1; }
+                } else if bp[nt + d] > pos {
+                    let mut slot: i64 = pref_slot;
+                    if slot < 0 || slot == avoid_slot || reg_t[slot] >= 0 {
+                        slot = nb_pick_slot(reg_t[..], bp[..], nt, avoid_slot);
+                    }
+                    if reg_t[slot] >= 0 {
+                        let vic: i64 = reg_t[slot];
+                        if bp[nt + vic] > pos && reg_dirty[slot] != 0 {
+                            bp[5 * nt + vic] = 1;
+                        }
+                        r_t[vic] = 0 - 1;
+                    }
+                    reg_t[slot] = d;
+                    reg_dirty[slot] = 1;
+                    r_t[d] = slot;
+                }
+            }
+            pos = pos + 1;
+            k = inst_next(ins[k]);
+        }
+        // Clear any leftover mappings at block end.
+        let mut s2: i64 = 0;
+        while s2 < 4 {
+            if reg_t[s2] >= 0 { r_t[reg_t[s2]] = 0 - 1; }
+            s2 = s2 + 1;
+        }
+        b = b + 1;
+    }
+    return 0;
+}
+
+// Independent Backend Plan Verifier (Level 2 verification, Section 14.9 & 23):
+// Independently checks frame layout, alignment, non-overlap, own-temp safety,
+// and re-simulates register residency/clobbers/spills to guarantee no instruction
+// ever reads or spills to an unallocated (-1) frame offset or uses a reserved reg.
+fn nb_verify_plan(ins: []PInst, bl: []IBlock, lw: []i64, ls: []LState, nm: []i64, g: []NG,
+                  slots_end: i64, bp: []i64) -> i64 {
+    let nt: i64 = ls[0].ntemp;
+    let opt: i64 = g[0].opt;
+    let do_compact: bool = nb_has(opt, opt_compact_bit());
+    let do_reg: bool = nb_has(opt, opt_regalloc_bit());
+    let do_imm: bool = nb_has(opt, opt_imm_bit());
+    let do_cmpbr: bool = nb_has(opt, opt_cmpbr_bit());
+
+    // 1. Verify pool physical register mapping excludes reserved regs (rbx=3, rsp=4, rbp=5, r12..15).
+    let mut ps: i64 = 0;
+    while ps < 4 {
+        let pr: i64 = nb_phys(ps);
+        if pr != 8 && pr != 9 && pr != 10 && pr != 11 { return nopt_internal(7); }
+        ps = ps + 1;
+    }
+
+    // 2. Verify frame offsets: aligned, monotonic non-overlapping, within [slots_end, tail_limit),
+    // and every live `own` temp has a valid frame offset.
+    let mut tail_limit: i64 = g[0].fsize;
+    if g[0].general { tail_limit = tail_limit - 16; }
+    let mut prev_end: i64 = slots_end;
+    let mut t: i64 = 0;
+    while t < nt {
+        let toff: i64 = lw[ls[0].x0 + t];
+        let ty: i64 = temp_ty(lw[..], ls[..], t);
+        if bp[t] != 0 && it_own(ty) && toff < 0 { return nopt_internal(7); }
+        if toff >= 0 {
+            let cell: i64 = nx_cell(nm[..], g[..], ty);
+            if toff < prev_end || toff % 8 != 0 || toff + cell > tail_limit {
+                return nopt_internal(7);
+            }
+            prev_end = toff + cell;
+        } else if !do_compact || bp[5 * nt + t] != 0 {
+            return nopt_internal(7);
+        }
+        t = t + 1;
+    }
+
+    // 3. Independent block-by-block residency & spill-storage verification.
+    let mut vr: own []i64 = alloc [0 - 1; nt + 1] else e1 { return nopt_limit(); }
+    let mut b: i64 = 0;
+    while b < ls[0].nblock {
+        let mut reg_t: [4]i64 = [0 - 1, 0 - 1, 0 - 1, 0 - 1];
+        let mut reg_dirty: [4]i64 = [0, 0, 0, 0];
+        let mut pos: i64 = 0;
+        let mut k: i64 = bl[b].first;
+        while k >= 0 {
+            let i: Inst = unpack_inst(ins[k]);
+            let op: i64 = i.op;
+            // Verify every operand has a valid reaching location (reg, const, fused cmp, or valid frame cell).
+            let mut a: i64 = 0;
+            while a < i.na {
+                let at: i64 = arg_of(lw[..], ls[..], i, a);
+                if at < 0 || at >= nt { return nopt_internal(7); }
+                let in_reg: bool = vr[at] >= 0;
+                let is_const: bool = do_imm && bp[2 * nt + at] != 0;
+                let is_fused: bool = do_cmpbr && bp[4 * nt + at] != 0 && op == op_br() && a == 0;
+                let has_mem: bool = lw[ls[0].x0 + at] >= 0;
+                if op == op_call_foreign() || op == op_alloc() {
+                    if !has_mem { return nopt_internal(7); }
+                } else if !in_reg && !is_const && !is_fused && !has_mem {
+                    return nopt_internal(7);
+                }
+                a = a + 1;
+            }
+            // Verify clobber spills have valid frame storage.
+            let cmask: i64 = nb_clobber_mask(op, i.na);
+            if cmask != 0 {
+                let mut cs: i64 = 0;
+                while cs < 4 {
+                    if nb_bit_set(cmask, cs) && reg_t[cs] >= 0 {
+                        let vt: i64 = reg_t[cs];
+                        if bp[nt + vt] > pos && reg_dirty[cs] != 0 && lw[ls[0].x0 + vt] < 0 {
+                            return nopt_internal(7);
+                        }
+                        vr[vt] = 0 - 1;
+                        reg_t[cs] = 0 - 1;
+                        reg_dirty[cs] = 0;
+                    }
+                    cs = cs + 1;
+                }
+            }
+            let mut pref_slot: i64 = 0 - 1;
+            let mut avoid_slot: i64 = 0 - 1;
+            if i.na >= 2 {
+                let a1: i64 = arg_of(lw[..], ls[..], i, 1);
+                if a1 >= 0 && a1 < nt && vr[a1] >= 0 { avoid_slot = vr[a1]; }
+            }
+            let mut ua: i64 = 0;
+            while ua < i.na {
+                let at2: i64 = arg_of(lw[..], ls[..], i, ua);
+                if bp[nt + at2] == pos && vr[at2] >= 0 {
+                    let sf: i64 = vr[at2];
+                    if ua == 0 { pref_slot = sf; }
+                    vr[at2] = 0 - 1;
+                    reg_t[sf] = 0 - 1;
+                    reg_dirty[sf] = 0;
+                }
+                ua = ua + 1;
+            }
+            if i.dst2 >= 0 && lw[ls[0].x0 + i.dst2] < 0 { return nopt_internal(7); }
+            if i.dst >= 0 {
+                let d: i64 = i.dst;
+                let dty: i64 = temp_ty(lw[..], ls[..], d);
+                if do_cmpbr && bp[4 * nt + d] != 0 {
+                } else if do_imm && bp[2 * nt + d] != 0 {
+                } else if !do_reg || !nopt_is_scalar_ty(dty) || op == op_call_foreign() {
+                    if lw[ls[0].x0 + d] < 0 { return nopt_internal(7); }
+                } else if bp[nt + d] > pos {
+                    let mut slot: i64 = pref_slot;
+                    if slot < 0 || slot == avoid_slot || reg_t[slot] >= 0 {
+                        slot = nb_pick_slot(reg_t[..], bp[..], nt, avoid_slot);
+                    }
+                    if reg_t[slot] >= 0 {
+                        let vic: i64 = reg_t[slot];
+                        if bp[nt + vic] > pos && reg_dirty[slot] != 0 && lw[ls[0].x0 + vic] < 0 {
+                            return nopt_internal(7);
+                        }
+                        vr[vic] = 0 - 1;
+                    }
+                    reg_t[slot] = d;
+                    reg_dirty[slot] = 1;
+                    vr[d] = slot;
+                }
+            }
+            // Verify no duplicate live temp in two pool slots.
+            let mut c1: i64 = 0;
+            while c1 < 4 {
+                let mut c2: i64 = c1 + 1;
+                while c2 < 4 {
+                    if reg_t[c1] >= 0 && reg_t[c1] == reg_t[c2] { return nopt_internal(7); }
+                    c2 = c2 + 1;
+                }
+                c1 = c1 + 1;
+            }
+            pos = pos + 1;
+            k = inst_next(ins[k]);
+        }
+        let mut s2: i64 = 0;
+        while s2 < 4 {
+            if reg_t[s2] >= 0 { vr[reg_t[s2]] = 0 - 1; }
+            s2 = s2 + 1;
+        }
+        b = b + 1;
+    }
+    return 0;
+}
+
+// Prepares backend plan (liveness, constants, cmp+br fusion, spill simulation),
+// performs physical frame layout (compacting dead/reg-only temps when `compact` is active),
+// and runs the independent plan verifier.
+fn nb_prepare_function(ins: []PInst, bl: []IBlock, sl: []mut Slot, lw: []mut i64, ls: []LState,
+                       nm: []i64, g: []mut NG, bp: []mut i64, bstat: []mut i64) -> i64 {
+    let nt: i64 = ls[0].ntemp;
+    let opt: i64 = g[0].opt;
+    let do_compact: bool = nb_has(opt, opt_compact_bit());
+    let do_imm: bool = nb_has(opt, opt_imm_bit());
+    let do_cmpbr: bool = nb_has(opt, opt_cmpbr_bit());
+
+    let mut z: i64 = 0;
+    while z < nt {
+        bp[z] = 0;
+        bp[nt + z] = 0 - 1;
+        bp[2 * nt + z] = 0;
+        bp[3 * nt + z] = 0;
+        bp[4 * nt + z] = 0;
+        bp[5 * nt + z] = 0;
+        z = z + 1;
+    }
+    let mut t_uses: own []i64 = alloc [0; nt + 1] else e1 { return nopt_limit(); }
+
+    // 1. Scan reachable blocks for liveness, use counts, and constants.
+    let mut b: i64 = 0;
+    while b < ls[0].nblock {
+        let mut pos: i64 = 0;
+        let mut k: i64 = bl[b].first;
+        while k >= 0 {
+            let i: Inst = unpack_inst(ins[k]);
+            let op: i64 = i.op;
+            if i.dst >= 0 && i.dst < nt {
+                bp[i.dst] = 1;
+                if do_imm {
+                    if op == op_const_i64() {
+                        bp[2 * nt + i.dst] = 1;
+                        bp[3 * nt + i.dst] = i.imm;
+                    } else if op == op_const_bool() {
+                        bp[2 * nt + i.dst] = 2;
+                        if i.imm != 0 { bp[3 * nt + i.dst] = 1; } else { bp[3 * nt + i.dst] = 0; }
+                    } else if op == op_const_u() || op == op_const_err() {
+                        bp[2 * nt + i.dst] = 3;
+                        bp[3 * nt + i.dst] = signed_bits(i.uimm);
+                    }
+                }
+            }
+            if i.dst2 >= 0 && i.dst2 < nt { bp[i.dst2] = 1; }
+            let mut a: i64 = 0;
+            while a < i.na {
+                let at: i64 = arg_of(lw[..], ls[..], i, a);
+                if at >= 0 && at < nt {
+                    bp[at] = 1;
+                    bp[nt + at] = pos;
+                    t_uses[at] = t_uses[at] + 1;
+                }
+                a = a + 1;
+            }
+            pos = pos + 1;
+            k = inst_next(ins[k]);
+        }
+        b = b + 1;
+    }
+
+    // 2. Detect single-use compare-and-branch fusion (A8.9b).
+    if do_cmpbr {
+        b = 0;
+        while b < ls[0].nblock {
+            let mut k2: i64 = bl[b].first;
+            while k2 >= 0 {
+                let nxt: i64 = inst_next(ins[k2]);
+                if nxt >= 0 {
+                    let i1: Inst = unpack_inst(ins[k2]);
+                    if nb_is_cmp_op(i1.op) && i1.dst >= 0 && i1.dst < nt && t_uses[i1.dst] == 1 {
+                        let i2: Inst = unpack_inst(ins[nxt]);
+                        if i2.op == op_br() && i2.na >= 1 && arg_of(lw[..], ls[..], i2, 0) == i1.dst {
+                            bp[4 * nt + i1.dst] = 1;
+                        }
+                    }
+                }
+                k2 = nxt;
+            }
+            b = b + 1;
+        }
+    }
+
+    // 3. Simulate register allocation to determine which temporaries need frame home cells.
+    let ssrc: i64 = nb_plan_simulate(ins[..], bl[..], lw[..], ls[..], opt, mut bp[..]);
+    if ssrc != 0 { return ssrc; }
+
+    // 4. Physical frame layout (slots identical to nx_layout; temporaries compacted if `compact` enabled).
+    let mut off: i64 = 0;
+    let mut s: i64 = 0;
+    g[0].psize = 0;
+    while s < ls[0].nslot {
+        sl[s].pidx = off;
+        if sl[s].array {
+            off = off + nx_round(sl[s].alen * nx_esize(nm[..], g[..], sl[s].ty), 8);
+        } else {
+            off = off + nx_cell(nm[..], g[..], sl[s].ty);
+        }
+        if s + 1 == ls[0].nparams { g[0].psize = off; }
+        s = s + 1;
+    }
+    let slots_end: i64 = off;
+    let mut uncompacted_off: i64 = off;
+    let mut compacted: i64 = 0;
+    let mut t: i64 = 0;
+    while t < nt {
+        let cell: i64 = nx_cell(nm[..], g[..], temp_ty(lw[..], ls[..], t));
+        uncompacted_off = uncompacted_off + cell;
+        if !do_compact || bp[5 * nt + t] != 0 {
+            lw[ls[0].x0 + t] = off;
+            off = off + cell;
+        } else {
+            lw[ls[0].x0 + t] = 0 - 1;
+            compacted = compacted + 1;
+        }
+        t = t + 1;
+    }
+    if g[0].general {
+        off = off + 16;
+        uncompacted_off = uncompacted_off + 16;
+    }
+    let old_fsize: i64 = nx_round(uncompacted_off, 16);
+    g[0].fsize = nx_round(off, 16);
+    if g[0].general && g[0].fsize > 2147483647 { g[0].too_big = true; }
+    if g[0].psize > g[0].slack { g[0].slack = g[0].psize; }
+
+    // 5. Independent verification of the frame map and allocation plan.
+    let vrc: i64 = nb_verify_plan(ins[..], bl[..], lw[..], ls[..], nm[..], g[..], slots_end, bp[..]);
+    if vrc != 0 { return vrc; }
+
+    if do_compact {
+        bstat[0] = bstat[0] + compacted;
+        if old_fsize > g[0].fsize {
+            bstat[1] = bstat[1] + (old_fsize - g[0].fsize);
+        }
+    }
+    bstat[7] = bstat[7] + 1;
+    return 0;
+}
+
+// ---- Register-aware backend code emission ----
+
+// Materializes a constant temp `t` into register `r` (clobbers flags only if peep xor-zero used).
+fn nb_emit_const(cb: []mut u8, g: []mut NG, r: i64, ckind: i64, cval: i64, flags_free: bool) -> i64 {
+    if cval == 0 && flags_free && nb_has(g[0].opt, opt_peep_bit()) {
+        return x_xor_r32(mut cb[..], mut g[..], r);
+    }
+    if ckind == 3 {
+        return x_immu(mut cb[..], mut g[..], r, unsigned_bits(cval));
+    }
+    return x_imm(mut cb[..], mut g[..], r, cval);
+}
+
+// Returns the register holding temp `t` (its pool reg if resident, else loads/materializes into `scratch`).
+fn nb_get_reg(cb: []mut u8, g: []mut NG, lw: []i64, ls: []LState, bp: []i64, r_t: []i64,
+              t: i64, scratch: i64, bstat: []mut i64) -> i64 {
+    let nt: i64 = ls[0].ntemp;
+    if r_t[t] >= 0 {
+        bstat[2] = bstat[2] + 1;
+        return nb_phys(r_t[t]);
+    }
+    if nb_has(g[0].opt, opt_imm_bit()) && bp[2 * nt + t] != 0 {
+        nb_emit_const(mut cb[..], mut g[..], scratch, bp[2 * nt + t], bp[3 * nt + t], true);
+        return scratch;
+    }
+    x_ld_opt(mut cb[..], mut g[..], scratch, 3, nx_t(lw[..], ls[..], t));
+    return scratch;
+}
+
+// Loads temp `t` specifically into register `dst_r`.
+fn nb_load_into(cb: []mut u8, g: []mut NG, lw: []i64, ls: []LState, bp: []i64, r_t: []i64,
+                t: i64, dst_r: i64, bstat: []mut i64) -> i64 {
+    let nt: i64 = ls[0].ntemp;
+    if r_t[t] >= 0 {
+        let p: i64 = nb_phys(r_t[t]);
+        bstat[2] = bstat[2] + 1;
+        if p != dst_r { x_mov(mut cb[..], mut g[..], dst_r, p); }
+        return 0;
+    }
+    if nb_has(g[0].opt, opt_imm_bit()) && bp[2 * nt + t] != 0 {
+        return nb_emit_const(mut cb[..], mut g[..], dst_r, bp[2 * nt + t], bp[3 * nt + t], true);
+    }
+    return x_ld_opt(mut cb[..], mut g[..], dst_r, 3, nx_t(lw[..], ls[..], t));
+}
+
+// Spills any clobbered live pool registers before an instruction with `cmask`.
+fn nb_flush_clobbers(cb: []mut u8, g: []mut NG, lw: []i64, ls: []LState, bp: []i64,
+                     reg_t: []mut i64, reg_dirty: []mut i64, r_t: []mut i64,
+                     cmask: i64, pos: i64, bstat: []mut i64) -> i64 {
+    let nt: i64 = ls[0].ntemp;
+    let mut cs: i64 = 0;
+    while cs < 4 {
+        if nb_bit_set(cmask, cs) && reg_t[cs] >= 0 {
+            let vt: i64 = reg_t[cs];
+            if bp[nt + vt] > pos && reg_dirty[cs] != 0 {
+                x_st_opt(mut cb[..], mut g[..], 3, nx_t(lw[..], ls[..], vt), nb_phys(cs));
+                bstat[3] = bstat[3] + 1;
+            }
+            r_t[vt] = 0 - 1;
+            reg_t[cs] = 0 - 1;
+            reg_dirty[cs] = 0;
+        }
+        cs = cs + 1;
+    }
+    return 0;
+}
+
+// Frees operands whose last use is at `pos`, returning `pref_slot` (operand 0's freed slot, or -1).
+fn nb_free_dead_args(lw: []i64, ls: []LState, bp: []i64, reg_t: []mut i64, reg_dirty: []mut i64,
+                     r_t: []mut i64, i: Inst, pos: i64) -> i64 {
+    let nt: i64 = ls[0].ntemp;
+    let mut pref: i64 = 0 - 1;
+    let mut ua: i64 = 0;
+    while ua < i.na {
+        let at: i64 = arg_of(lw[..], ls[..], i, ua);
+        if at >= 0 && at < nt && bp[nt + at] == pos && r_t[at] >= 0 {
+            let sf: i64 = r_t[at];
+            if ua == 0 { pref = sf; }
+            r_t[at] = 0 - 1;
+            reg_t[sf] = 0 - 1;
+            reg_dirty[sf] = 0;
+        }
+        ua = ua + 1;
+    }
+    return pref;
+}
+
+// Allocates a pool slot for scalar destination `dst` (evicting & spilling if needed).
+// Returns physical register (8..11) if allocated, or -1 if dst is dead / memory-homed.
+fn nb_alloc_dst(cb: []mut u8, g: []mut NG, lw: []i64, ls: []LState, bp: []i64,
+                reg_t: []mut i64, reg_dirty: []mut i64, r_t: []mut i64,
+                dst: i64, pos: i64, pref_slot: i64, avoid_slot: i64, bstat: []mut i64) -> i64 {
+    let nt: i64 = ls[0].ntemp;
+    if dst < 0 || !nb_has(g[0].opt, opt_regalloc_bit()) { return 0 - 1; }
+    if !nopt_is_scalar_ty(temp_ty(lw[..], ls[..], dst)) { return 0 - 1; }
+    if bp[nt + dst] <= pos { return 0 - 2; }  // dead scalar dst: discard without store
+    let mut slot: i64 = pref_slot;
+    if slot < 0 || slot == avoid_slot || reg_t[slot] >= 0 {
+        slot = nb_pick_slot(reg_t[..], bp[..], nt, avoid_slot);
+    }
+    if reg_t[slot] >= 0 {
+        let vic: i64 = reg_t[slot];
+        if bp[nt + vic] > pos && reg_dirty[slot] != 0 {
+            x_st_opt(mut cb[..], mut g[..], 3, nx_t(lw[..], ls[..], vic), nb_phys(slot));
+            bstat[3] = bstat[3] + 1;
+        }
+        r_t[vic] = 0 - 1;
+    }
+    reg_t[slot] = dst;
+    reg_dirty[slot] = 1;
+    r_t[dst] = slot;
+    bstat[2] = bstat[2] + 1;
+    return nb_phys(slot);
+}
+
+// Commits scalar result currently in `src_r` to `dst` (either into allocated pool reg or frame cell).
+fn nb_commit_scalar(cb: []mut u8, g: []mut NG, lw: []i64, ls: []LState, bp: []i64,
+                    reg_t: []mut i64, reg_dirty: []mut i64, r_t: []mut i64,
+                    dst: i64, src_r: i64, pos: i64, pref_slot: i64, avoid_slot: i64, bstat: []mut i64) -> i64 {
+    if dst < 0 { return 0; }
+    let pr: i64 = nb_alloc_dst(mut cb[..], mut g[..], lw[..], ls[..], bp[..], mut reg_t[..], mut reg_dirty[..],
+                               mut r_t[..], dst, pos, pref_slot, avoid_slot, mut bstat[..]);
+    if pr == 0 - 2 { return 0; }  // dead scalar result
+    if pr >= 0 {
+        if pr != src_r { x_mov(mut cb[..], mut g[..], pr, src_r); }
+        return 0;
+    }
+    return x_st_opt(mut cb[..], mut g[..], 3, nx_t(lw[..], ls[..], dst), src_r);
+}
+
+// Register-aware element address: rdx = &slot[idx] after bounds check.
+fn nb_elem_addr(cb: []mut u8, g: []mut NG, nm: []i64, fx: []mut i64, sl: []Slot, lw: []i64, ls: []LState,
+                bp: []i64, r_t: []i64, s: i64, idx_t: i64, bstat: []mut i64) -> i64 {
+    nb_load_into(mut cb[..], mut g[..], lw[..], ls[..], bp[..], r_t[..], idx_t, 0, mut bstat[..]);
+    if sl[s].array {
+        if nb_has(g[0].opt, opt_imm_bit()) && nb_imm32_ok(sl[s].alen) {
+            x_alui_opt(mut cb[..], mut g[..], 7, 0, sl[s].alen);
+            bstat[4] = bstat[4] + 1;
+        } else {
+            x_imm(mut cb[..], mut g[..], 1, sl[s].alen);
+            x_alurr(mut cb[..], mut g[..], 57, 0, 1);
+        }
+        nx_trap(mut cb[..], mut g[..], nm[..], mut fx[..], 3, rt_trap_bounds());
+        x_lea(mut cb[..], mut g[..], 2, 3, sl[s].pidx);
+    } else {
+        x_alum_opt(mut cb[..], mut g[..], 59, 0, 3, sl[s].pidx + 8);
+        nx_trap(mut cb[..], mut g[..], nm[..], mut fx[..], 3, rt_trap_bounds());
+        x_ld_opt(mut cb[..], mut g[..], 2, 3, sl[s].pidx);
+    }
+    let es: i64 = nx_esize(nm[..], g[..], it_elem(sl[s].ty));
+    if es != 1 { x_imuli(mut cb[..], mut g[..], 0, 0, es); }
+    x_alurr(mut cb[..], mut g[..], 1, 2, 0);
+    return 0;
+}
+
+// Register-aware put of temp `val_t` (type t) into packed memory [db + doff].
+fn nb_put_temp(cb: []mut u8, g: []mut NG, nm: []i64, lw: []i64, ls: []LState, bp: []i64, r_t: []i64,
+               t: i64, db: i64, doff: i64, val_t: i64, bstat: []mut i64) -> i64 {
+    if it_base(t) == 7 && !it_slice(t) && !it_own(t) {
+        return nx_copy(mut cb[..], mut g[..], db, doff, 3, nx_t(lw[..], ls[..], val_t), nx_esize(nm[..], g[..], t));
+    }
+    nb_load_into(mut cb[..], mut g[..], lw[..], ls[..], bp[..], r_t[..], val_t, 1, mut bstat[..]);
+    return x_stw(mut cb[..], mut g[..], nx_esize(nm[..], g[..], t), db, doff, 1);
+}
+
+// Register-aware get of packed value at [sb + soff] (type t) into temp `dst`.
+fn nb_get_temp(cb: []mut u8, g: []mut NG, nm: []i64, lw: []i64, ls: []LState, bp: []i64,
+               reg_t: []mut i64, reg_dirty: []mut i64, r_t: []mut i64,
+               t: i64, sb: i64, soff: i64, dst: i64, pos: i64, pref: i64, avoid: i64, bstat: []mut i64) -> i64 {
+    if it_base(t) == 7 && !it_slice(t) && !it_own(t) {
+        return nx_copy(mut cb[..], mut g[..], 3, nx_t(lw[..], ls[..], dst), sb, soff, nx_esize(nm[..], g[..], t));
+    }
+    let pr: i64 = nb_alloc_dst(mut cb[..], mut g[..], lw[..], ls[..], bp[..], mut reg_t[..], mut reg_dirty[..],
+                               mut r_t[..], dst, pos, pref, avoid, mut bstat[..]);
+    if pr == 0 - 2 { return 0; }
+    let w: i64 = nx_esize(nm[..], g[..], t);
+    if pr >= 0 {
+        return x_ldw(mut cb[..], mut g[..], w, pr, sb, soff);
+    }
+    x_ldw(mut cb[..], mut g[..], w, 0, sb, soff);
+    return x_st_opt(mut cb[..], mut g[..], 3, nx_t(lw[..], ls[..], dst), 0);
+}
+
+// Emits one instruction with register allocation, immediate folding, compare-and-branch fusion, and peepholes.
+// `fused_cc[0]` carries the pending fused condition code from a comparison to its immediately following Br.
+fn nb_emit_inst(source: []u8, sy: []Sym, ins: []PInst, sl: []Slot, lw: []i64, ls: []LState, ek: []i64, es: []EState,
+                nm: []i64, cb: []mut u8, g: []mut NG, fx: []mut i64, bp: []i64,
+                reg_t: []mut i64, reg_dirty: []mut i64, r_t: []mut i64, fused_cc: []mut i64,
+                b: i64, pos: i64, k: i64, bstat: []mut i64) -> i64 {
+    let i: Inst = unpack_inst(ins[k]);
+    let op: i64 = i.op;
+    let nt: i64 = ls[0].ntemp;
+    let opt: i64 = g[0].opt;
+    let do_imm: bool = nb_has(opt, opt_imm_bit());
+    let do_cmpbr: bool = nb_has(opt, opt_cmpbr_bit());
+    let do_peep: bool = nb_has(opt, opt_peep_bit());
+
+    // 1. Folded scalar constants: emit nothing now; consumers use immediate or rematerialize.
+    if do_imm && i.dst >= 0 && bp[2 * nt + i.dst] != 0 {
+        return 0;
+    }
+
+    // 2. Capture avoid_slot (operand 1's register) before freeing dead args.
+    let mut avoid: i64 = 0 - 1;
+    if i.na >= 2 {
+        let a1t: i64 = arg_of(lw[..], ls[..], i, 1);
+        if a1t >= 0 && a1t < nt && r_t[a1t] >= 0 { avoid = r_t[a1t]; }
+    }
+
+    // 3. Control-flow terminators: Jmp, Br (with cmpbr fusion & fallthrough), Match, Ret/Fail.
+    if op == op_jmp() {
+        if do_peep && i.target == b + 1 {
+            bstat[6] = bstat[6] + 1;
+            return 0;
+        }
+        return x_jmp(mut cb[..], mut g[..], mut fx[..], i.target);
+    }
+    if op == op_br() {
+        let ct: i64 = arg_of(lw[..], ls[..], i, 0);
+        if do_cmpbr && bp[4 * nt + ct] != 0 {
+            let cc: i64 = fused_cc[0];
+            fused_cc[0] = 0 - 1;
+            nb_free_dead_args(lw[..], ls[..], bp[..], mut reg_t[..], mut reg_dirty[..], mut r_t[..], i, pos);
+            bstat[5] = bstat[5] + 1;
+            if do_peep && i.target == b + 1 {
+                bstat[6] = bstat[6] + 1;
+                return x_jcc(mut cb[..], mut g[..], mut fx[..], nb_inv_cc(cc), i.target2);
+            }
+            if do_peep && i.target2 == b + 1 {
+                bstat[6] = bstat[6] + 1;
+                return x_jcc(mut cb[..], mut g[..], mut fx[..], cc, i.target);
+            }
+            x_jcc(mut cb[..], mut g[..], mut fx[..], cc, i.target);
+            return x_jmp(mut cb[..], mut g[..], mut fx[..], i.target2);
+        }
+        let cr: i64 = nb_get_reg(mut cb[..], mut g[..], lw[..], ls[..], bp[..], r_t[..], ct, 0, mut bstat[..]);
+        x_alurr(mut cb[..], mut g[..], 133, cr, cr);
+        nb_free_dead_args(lw[..], ls[..], bp[..], mut reg_t[..], mut reg_dirty[..], mut r_t[..], i, pos);
+        if do_peep && i.target == b + 1 {
+            bstat[6] = bstat[6] + 1;
+            return x_jcc(mut cb[..], mut g[..], mut fx[..], 4, i.target2);
+        }
+        if do_peep && i.target2 == b + 1 {
+            bstat[6] = bstat[6] + 1;
+            return x_jcc(mut cb[..], mut g[..], mut fx[..], 5, i.target);
+        }
+        x_jcc(mut cb[..], mut g[..], mut fx[..], 5, i.target);
+        return x_jmp(mut cb[..], mut g[..], mut fx[..], i.target2);
+    }
+    if op == op_match() {
+        nb_load_into(mut cb[..], mut g[..], lw[..], ls[..], bp[..], r_t[..], arg_of(lw[..], ls[..], i, 0), 0, mut bstat[..]);
+        nb_free_dead_args(lw[..], ls[..], bp[..], mut reg_t[..], mut reg_dirty[..], mut r_t[..], i, pos);
+        let mut mki: i64 = 0;
+        while mki < i.nq {
+            let at: i64 = ls[0].p0 + i.q0 + 3 * mki;
+            let lo: u64 = match_low(lw[..], at);
+            let hi: u64 = match_high(lw[..], at);
+            let target: i64 = lw[at + 2];
+            if lo == hi {
+                if lo <= 2147483647 { x_alui_opt(mut cb[..], mut g[..], 7, 0, lo as i64); }
+                else { x_immu(mut cb[..], mut g[..], 2, lo); x_alurr(mut cb[..], mut g[..], 57, 0, 2); }
+                x_jcc(mut cb[..], mut g[..], mut fx[..], 4, target);
+            } else {
+                x_mov(mut cb[..], mut g[..], 1, 0);
+                if lo <= 2147483647 { x_alui_opt(mut cb[..], mut g[..], 5, 1, lo as i64); }
+                else { x_immu(mut cb[..], mut g[..], 2, lo); x_alurr(mut cb[..], mut g[..], 41, 1, 2); }
+                let diff: u64 = hi - lo;
+                if diff <= 2147483647 { x_alui_opt(mut cb[..], mut g[..], 7, 1, diff as i64); }
+                else { x_immu(mut cb[..], mut g[..], 2, diff); x_alurr(mut cb[..], mut g[..], 57, 1, 2); }
+                x_jcc(mut cb[..], mut g[..], mut fx[..], 6, target);
+            }
+            mki = mki + 1;
+        }
+        if do_peep && i.target == b + 1 {
+            bstat[6] = bstat[6] + 1;
+            return 0;
+        }
+        return x_jmp(mut cb[..], mut g[..], mut fx[..], i.target);
+    }
+    if op == op_ret() || op == op_fail() {
+        let a0t: i64 = arg_of(lw[..], ls[..], i, 0);
+        let rty: i64 = g[0].ret_ty;
+        if op == op_fail() {
+            nb_load_into(mut cb[..], mut g[..], lw[..], ls[..], bp[..], r_t[..], a0t, 1, mut bstat[..]);
+            x_xor_eax(mut cb[..], mut g[..]);
+            x_mov(mut cb[..], mut g[..], 2, 0);
+            nb_free_dead_args(lw[..], ls[..], bp[..], mut reg_t[..], mut reg_dirty[..], mut r_t[..], i, pos);
+            return nx_leave(mut cb[..], mut g[..], mut fx[..]);
+        }
+        if it_slice(rty) || it_own(rty) {
+            let a0: i64 = nx_t(lw[..], ls[..], a0t);
+            x_ld_opt(mut cb[..], mut g[..], 0, 3, a0);
+            x_ld_opt(mut cb[..], mut g[..], 2, 3, a0 + 8);
+        } else if it_base(rty) == 7 {
+            x_lea(mut cb[..], mut g[..], 0, 3, nx_t(lw[..], ls[..], a0t));
+        } else {
+            nb_load_into(mut cb[..], mut g[..], lw[..], ls[..], bp[..], r_t[..], a0t, 0, mut bstat[..]);
+        }
+        if g[0].fallible {
+            if do_peep { x_xor_r32(mut cb[..], mut g[..], 1); } else { x_imm(mut cb[..], mut g[..], 1, 0); }
+        }
+        nb_free_dead_args(lw[..], ls[..], bp[..], mut reg_t[..], mut reg_dirty[..], mut r_t[..], i, pos);
+        return nx_leave(mut cb[..], mut g[..], mut fx[..]);
+    }
+
+    // 4. Slot ops: Load, Store, Len, Take, Drop, ArrayFill, ArraySet, ArrayData.
+    if op == op_load() {
+        let s: i64 = i.slot;
+        let so: i64 = sl[s].pidx;
+        if nopt_is_scalar_ty(sl[s].ty) {
+            let pr: i64 = nb_alloc_dst(mut cb[..], mut g[..], lw[..], ls[..], bp[..], mut reg_t[..], mut reg_dirty[..],
+                                       mut r_t[..], i.dst, pos, 0 - 1, 0 - 1, mut bstat[..]);
+            if pr == 0 - 2 { return 0; }
+            if pr >= 0 { return x_ld_opt(mut cb[..], mut g[..], pr, 3, so); }
+            x_ld_opt(mut cb[..], mut g[..], 0, 3, so);
+            return x_st_opt(mut cb[..], mut g[..], 3, nx_t(lw[..], ls[..], i.dst), 0);
+        }
+        return nx_copy(mut cb[..], mut g[..], 3, nx_t(lw[..], ls[..], i.dst), 3, so, nx_cell(nm[..], g[..], sl[s].ty));
+    }
+    if op == op_store() {
+        let s: i64 = i.slot;
+        let so: i64 = sl[s].pidx;
+        let a0t: i64 = arg_of(lw[..], ls[..], i, 0);
+        if nopt_is_scalar_ty(sl[s].ty) {
+            if do_imm && bp[2 * nt + a0t] != 0 && nb_imm32_ok(bp[3 * nt + a0t]) {
+                x_st_imm32(mut cb[..], mut g[..], 3, so, bp[3 * nt + a0t]);
+                bstat[4] = bstat[4] + 1;
+            } else {
+                let sr: i64 = nb_get_reg(mut cb[..], mut g[..], lw[..], ls[..], bp[..], r_t[..], a0t, 0, mut bstat[..]);
+                x_st_opt(mut cb[..], mut g[..], 3, so, sr);
+            }
+            nb_free_dead_args(lw[..], ls[..], bp[..], mut reg_t[..], mut reg_dirty[..], mut r_t[..], i, pos);
+            return 0;
+        }
+        let a0: i64 = nx_t(lw[..], ls[..], a0t);
+        nx_copy(mut cb[..], mut g[..], 3, so, 3, a0, nx_cell(nm[..], g[..], sl[s].ty));
+        if g[0].embed && it_own(sl[s].ty) { nx_clear16(mut cb[..], mut g[..], a0); }
+        nb_free_dead_args(lw[..], ls[..], bp[..], mut reg_t[..], mut reg_dirty[..], mut r_t[..], i, pos);
+        return 0;
+    }
+    if op == op_len() {
+        let s: i64 = i.slot;
+        let pr: i64 = nb_alloc_dst(mut cb[..], mut g[..], lw[..], ls[..], bp[..], mut reg_t[..], mut reg_dirty[..],
+                                   mut r_t[..], i.dst, pos, 0 - 1, 0 - 1, mut bstat[..]);
+        if pr == 0 - 2 { return 0; }
+        let mut tr: i64 = 0;
+        if pr >= 0 { tr = pr; }
+        if sl[s].array { x_imm(mut cb[..], mut g[..], tr, sl[s].alen); }
+        else { x_ld_opt(mut cb[..], mut g[..], tr, 3, sl[s].pidx + 8); }
+        if pr < 0 { return x_st_opt(mut cb[..], mut g[..], 3, nx_t(lw[..], ls[..], i.dst), 0); }
+        return 0;
+    }
+    if op == op_take() || op == op_array_data() {
+        return nx_slot_op(mut cb[..], mut g[..], nm[..], mut fx[..], sl[..], lw[..], ls[..], i);
+    }
+    if op == op_drop() {
+        nb_flush_clobbers(mut cb[..], mut g[..], lw[..], ls[..], bp[..], mut reg_t[..], mut reg_dirty[..], mut r_t[..], 15, pos, mut bstat[..]);
+        return nx_slot_op(mut cb[..], mut g[..], nm[..], mut fx[..], sl[..], lw[..], ls[..], i);
+    }
+    if op == op_array_set() {
+        let s: i64 = i.slot;
+        let val_t: i64 = arg_of(lw[..], ls[..], i, 0);
+        let kidx: i64 = i.uimm as i64;
+        nb_put_temp(mut cb[..], mut g[..], nm[..], lw[..], ls[..], bp[..], r_t[..], sl[s].ty,
+                    3, sl[s].pidx + kidx * nx_esize(nm[..], g[..], sl[s].ty), val_t, mut bstat[..]);
+        nb_free_dead_args(lw[..], ls[..], bp[..], mut reg_t[..], mut reg_dirty[..], mut r_t[..], i, pos);
+        return 0;
+    }
+    if op == op_array_fill() {
+        let s: i64 = i.slot;
+        let val_t: i64 = arg_of(lw[..], ls[..], i, 0);
+        let esize: i64 = nx_esize(nm[..], g[..], sl[s].ty);
+        let mut count: i64 = sl[s].alen;
+        let mut start: i64 = 0;
+        if i.imm > 0 { count = i.imm; start = i.uimm as i64; }
+        let is_sc: bool = nopt_is_scalar_ty(sl[s].ty);
+        if is_sc {
+            nb_load_into(mut cb[..], mut g[..], lw[..], ls[..], bp[..], r_t[..], val_t, 6, mut bstat[..]);
+        }
+        nb_flush_clobbers(mut cb[..], mut g[..], lw[..], ls[..], bp[..], mut reg_t[..], mut reg_dirty[..], mut r_t[..], 8, pos, mut bstat[..]);
+        x_lea(mut cb[..], mut g[..], 2, 3, sl[s].pidx + start * esize);
+        x_imm(mut cb[..], mut g[..], 8, count);
+        let top: i64 = x_new_label(mut g[..], mut fx[..]);
+        let done: i64 = x_new_label(mut g[..], mut fx[..]);
+        x_alurr(mut cb[..], mut g[..], 133, 8, 8);
+        x_jcc(mut cb[..], mut g[..], mut fx[..], 4, done);
+        if is_sc { x_mov(mut cb[..], mut g[..], 1, 6); }
+        x_place(g[..], mut fx[..], top);
+        if is_sc {
+            x_stw(mut cb[..], mut g[..], esize, 2, 0, 1);
+        } else {
+            nx_copy(mut cb[..], mut g[..], 2, 0, 3, nx_t(lw[..], ls[..], val_t), esize);
+        }
+        x_alui_opt(mut cb[..], mut g[..], 0, 2, esize);
+        x_alui_opt(mut cb[..], mut g[..], 5, 8, 1);
+        x_jcc(mut cb[..], mut g[..], mut fx[..], 5, top);
+        x_place(g[..], mut fx[..], done);
+        nb_free_dead_args(lw[..], ls[..], bp[..], mut reg_t[..], mut reg_dirty[..], mut r_t[..], i, pos);
+        return 0;
+    }
+
+    // 5. Arithmetic: Add, Sub, Mul, Div, Rem.
+    if op == op_add() || op == op_sub() || op == op_mul() || op == op_div() || op == op_rem() {
+        let bty: i64 = it_base(nx_aty(lw[..], ls[..], i, 0));
+        let a0t: i64 = arg_of(lw[..], ls[..], i, 0);
+        let a1t: i64 = arg_of(lw[..], ls[..], i, 1);
+        if op == op_div() || op == op_rem() {
+            nb_load_into(mut cb[..], mut g[..], lw[..], ls[..], bp[..], r_t[..], a1t, 1, mut bstat[..]);
+            x_alurr(mut cb[..], mut g[..], 133, 1, 1);
+            nx_trap(mut cb[..], mut g[..], nm[..], mut fx[..], 4, rt_trap_div_zero());
+            nb_load_into(mut cb[..], mut g[..], lw[..], ls[..], bp[..], r_t[..], a0t, 0, mut bstat[..]);
+            if bty == 0 {
+                let fine: i64 = x_new_label(mut g[..], mut fx[..]);
+                x_alui_opt(mut cb[..], mut g[..], 7, 1, 0 - 1);
+                x_jcc(mut cb[..], mut g[..], mut fx[..], 5, fine);
+                x_imm64(mut cb[..], mut g[..], 2, 0 - 9223372036854775807 - 1);
+                x_alurr(mut cb[..], mut g[..], 57, 0, 2);
+                nx_trap(mut cb[..], mut g[..], nm[..], mut fx[..], 4, rt_trap_overflow());
+                x_place(g[..], mut fx[..], fine);
+                x_cqo(mut cb[..], mut g[..]);
+                x_f7(mut cb[..], mut g[..], 7, 1);
+            } else {
+                x_xor_r32(mut cb[..], mut g[..], 2);
+                x_f7(mut cb[..], mut g[..], 6, 1);
+            }
+            let pref_d: i64 = nb_free_dead_args(lw[..], ls[..], bp[..], mut reg_t[..], mut reg_dirty[..], mut r_t[..], i, pos);
+            let mut res_r: i64 = 0;
+            if op == op_rem() { res_r = 2; }
+            return nb_commit_scalar(mut cb[..], mut g[..], lw[..], ls[..], bp[..], mut reg_t[..], mut reg_dirty[..],
+                                    mut r_t[..], i.dst, res_r, pos, pref_d, avoid, mut bstat[..]);
+        }
+        // Add, Sub, Mul.
+        nb_load_into(mut cb[..], mut g[..], lw[..], ls[..], bp[..], r_t[..], a0t, 0, mut bstat[..]);
+        let a1_imm: bool = do_imm && bp[2 * nt + a1t] != 0 && nb_imm32_ok(bp[3 * nt + a1t]);
+        if bty == 0 {
+            if op == op_add() {
+                if a1_imm { x_alui_opt(mut cb[..], mut g[..], 0, 0, bp[3 * nt + a1t]); bstat[4] = bstat[4] + 1; }
+                else { let r1: i64 = nb_get_reg(mut cb[..], mut g[..], lw[..], ls[..], bp[..], r_t[..], a1t, 1, mut bstat[..]); x_alurr(mut cb[..], mut g[..], 1, 0, r1); }
+            } else if op == op_sub() {
+                if a1_imm { x_alui_opt(mut cb[..], mut g[..], 5, 0, bp[3 * nt + a1t]); bstat[4] = bstat[4] + 1; }
+                else { let r1: i64 = nb_get_reg(mut cb[..], mut g[..], lw[..], ls[..], bp[..], r_t[..], a1t, 1, mut bstat[..]); x_alurr(mut cb[..], mut g[..], 41, 0, r1); }
+            } else {
+                if a1_imm { x_imuli(mut cb[..], mut g[..], 0, 0, bp[3 * nt + a1t]); bstat[4] = bstat[4] + 1; }
+                else { let r1: i64 = nb_get_reg(mut cb[..], mut g[..], lw[..], ls[..], bp[..], r_t[..], a1t, 1, mut bstat[..]); x_imulrr(mut cb[..], mut g[..], 0, r1); }
+            }
+            nx_trap(mut cb[..], mut g[..], nm[..], mut fx[..], 0, rt_trap_overflow());
+        } else {
+            if op == op_add() {
+                if a1_imm { x_alui_opt(mut cb[..], mut g[..], 0, 0, bp[3 * nt + a1t]); bstat[4] = bstat[4] + 1; }
+                else { let r1: i64 = nb_get_reg(mut cb[..], mut g[..], lw[..], ls[..], bp[..], r_t[..], a1t, 1, mut bstat[..]); x_alurr(mut cb[..], mut g[..], 1, 0, r1); }
+            } else if op == op_sub() {
+                if a1_imm { x_alui_opt(mut cb[..], mut g[..], 5, 0, bp[3 * nt + a1t]); bstat[4] = bstat[4] + 1; }
+                else { let r1: i64 = nb_get_reg(mut cb[..], mut g[..], lw[..], ls[..], bp[..], r_t[..], a1t, 1, mut bstat[..]); x_alurr(mut cb[..], mut g[..], 41, 0, r1); }
+            } else {
+                let r1: i64 = nb_get_reg(mut cb[..], mut g[..], lw[..], ls[..], bp[..], r_t[..], a1t, 1, mut bstat[..]);
+                x_f7(mut cb[..], mut g[..], 4, r1);
+            }
+            nx_trap(mut cb[..], mut g[..], nm[..], mut fx[..], 2, rt_trap_overflow());
+            if bty != 4 && op != op_sub() {
+                if do_imm && (bty == 1 || bty == 2) {
+                    let mut mx: i64 = 255;
+                    if bty == 2 { mx = 65535; }
+                    x_alui_opt(mut cb[..], mut g[..], 7, 0, mx);
+                } else {
+                    nx_max(mut cb[..], mut g[..], 1, bty);
+                    x_alurr(mut cb[..], mut g[..], 57, 0, 1);
+                }
+                nx_trap(mut cb[..], mut g[..], nm[..], mut fx[..], 7, rt_trap_overflow());
+            }
+        }
+        let pref_a: i64 = nb_free_dead_args(lw[..], ls[..], bp[..], mut reg_t[..], mut reg_dirty[..], mut r_t[..], i, pos);
+        return nb_commit_scalar(mut cb[..], mut g[..], lw[..], ls[..], bp[..], mut reg_t[..], mut reg_dirty[..],
+                                mut r_t[..], i.dst, 0, pos, pref_a, avoid, mut bstat[..]);
+    }
+
+    // 6. Bitwise AND, OR, XOR (unchecked total scalar ops).
+    if op == op_and() || op == op_or() || op == op_xor() {
+        let a0t: i64 = arg_of(lw[..], ls[..], i, 0);
+        let a1t: i64 = arg_of(lw[..], ls[..], i, 1);
+        let a1_imm: bool = do_imm && bp[2 * nt + a1t] != 0 && nb_imm32_ok(bp[3 * nt + a1t]);
+        let mut rr_op: i64 = 33;
+        let mut ext_op: i64 = 4;
+        if op == op_or() { rr_op = 9; ext_op = 1; }
+        if op == op_xor() { rr_op = 49; ext_op = 6; }
+        nb_load_into(mut cb[..], mut g[..], lw[..], ls[..], bp[..], r_t[..], a0t, 0, mut bstat[..]);
+        if a1_imm {
+            x_alui_opt(mut cb[..], mut g[..], ext_op, 0, bp[3 * nt + a1t]);
+            bstat[4] = bstat[4] + 1;
+        } else {
+            let r1: i64 = nb_get_reg(mut cb[..], mut g[..], lw[..], ls[..], bp[..], r_t[..], a1t, 1, mut bstat[..]);
+            x_alurr(mut cb[..], mut g[..], rr_op, 0, r1);
+        }
+        let pref_b: i64 = nb_free_dead_args(lw[..], ls[..], bp[..], mut reg_t[..], mut reg_dirty[..], mut r_t[..], i, pos);
+        return nb_commit_scalar(mut cb[..], mut g[..], lw[..], ls[..], bp[..], mut reg_t[..], mut reg_dirty[..],
+                                mut r_t[..], i.dst, 0, pos, pref_b, avoid, mut bstat[..]);
+    }
+
+    // 7. Shifts: Shl, Shr (with constant shift-count immediate folding).
+    if op == op_shl() || op == op_shr() {
+        let bty: i64 = it_base(nx_aty(lw[..], ls[..], i, 0));
+        let mut width: i64 = 64;
+        if bty == 1 { width = 8; }
+        if bty == 2 { width = 16; }
+        if bty == 3 { width = 32; }
+        let a0t: i64 = arg_of(lw[..], ls[..], i, 0);
+        let a1t: i64 = arg_of(lw[..], ls[..], i, 1);
+        let c_imm: bool = do_imm && bp[2 * nt + a1t] != 0 && bp[3 * nt + a1t] >= 0 && bp[3 * nt + a1t] < width;
+        nb_load_into(mut cb[..], mut g[..], lw[..], ls[..], bp[..], r_t[..], a0t, 0, mut bstat[..]);
+        if c_imm {
+            let sh: i64 = bp[3 * nt + a1t];
+            bstat[4] = bstat[4] + 1;
+            if op == op_shl() {
+                let mut umax: u64 = 18446744073709551615;
+                if bty == 1 { umax = 255; }
+                if bty == 2 { umax = 65535; }
+                if bty == 3 { umax = 4294967295; }
+                let lim: u64 = umax >> (sh as u32);
+                if lim <= 2147483647 {
+                    x_alui_opt(mut cb[..], mut g[..], 7, 0, lim as i64);
+                } else {
+                    x_immu(mut cb[..], mut g[..], 2, lim);
+                    x_alurr(mut cb[..], mut g[..], 57, 0, 2);
+                }
+                nx_trap(mut cb[..], mut g[..], nm[..], mut fx[..], 7, rt_trap_overflow());
+                if sh > 0 { x_shimm(mut cb[..], mut g[..], 4, 0, sh); }
+            } else {
+                if sh > 0 { x_shimm(mut cb[..], mut g[..], 5, 0, sh); }
+            }
+        } else {
+            nb_load_into(mut cb[..], mut g[..], lw[..], ls[..], bp[..], r_t[..], a1t, 1, mut bstat[..]);
+            x_alui_opt(mut cb[..], mut g[..], 7, 1, width);
+            nx_trap(mut cb[..], mut g[..], nm[..], mut fx[..], 3, rt_trap_overflow());
+            if op == op_shl() {
+                nx_max(mut cb[..], mut g[..], 2, bty);
+                x_shcl(mut cb[..], mut g[..], 5, 2);
+                x_alurr(mut cb[..], mut g[..], 57, 0, 2);
+                nx_trap(mut cb[..], mut g[..], nm[..], mut fx[..], 7, rt_trap_overflow());
+                x_shcl(mut cb[..], mut g[..], 4, 0);
+            } else {
+                x_shcl(mut cb[..], mut g[..], 5, 0);
+            }
+        }
+        let pref_s: i64 = nb_free_dead_args(lw[..], ls[..], bp[..], mut reg_t[..], mut reg_dirty[..], mut r_t[..], i, pos);
+        return nb_commit_scalar(mut cb[..], mut g[..], lw[..], ls[..], bp[..], mut reg_t[..], mut reg_dirty[..],
+                                mut r_t[..], i.dst, 0, pos, pref_s, avoid, mut bstat[..]);
+    }
+
+    // 8. Comparisons & IsErr (with compare-and-branch fusion support).
+    if nb_is_cmp_op(op) {
+        let mut cc: i64 = 5;
+        if op == op_iserr() {
+            let r0: i64 = nb_get_reg(mut cb[..], mut g[..], lw[..], ls[..], bp[..], r_t[..], arg_of(lw[..], ls[..], i, 0), 0, mut bstat[..]);
+            x_alurr(mut cb[..], mut g[..], 133, r0, r0);
+        } else {
+            let signed: bool = it_base(nx_aty(lw[..], ls[..], i, 0)) == 0;
+            cc = nb_cmp_cc(op, signed);
+            let a0t: i64 = arg_of(lw[..], ls[..], i, 0);
+            let a1t: i64 = arg_of(lw[..], ls[..], i, 1);
+            let r0: i64 = nb_get_reg(mut cb[..], mut g[..], lw[..], ls[..], bp[..], r_t[..], a0t, 0, mut bstat[..]);
+            if do_imm && bp[2 * nt + a1t] != 0 && nb_imm32_ok(bp[3 * nt + a1t]) {
+                x_alui_opt(mut cb[..], mut g[..], 7, r0, bp[3 * nt + a1t]);
+                bstat[4] = bstat[4] + 1;
+            } else {
+                let r1: i64 = nb_get_reg(mut cb[..], mut g[..], lw[..], ls[..], bp[..], r_t[..], a1t, 1, mut bstat[..]);
+                x_alurr(mut cb[..], mut g[..], 57, r0, r1);
+            }
+        }
+        let pref_c: i64 = nb_free_dead_args(lw[..], ls[..], bp[..], mut reg_t[..], mut reg_dirty[..], mut r_t[..], i, pos);
+        if do_cmpbr && i.dst >= 0 && bp[4 * nt + i.dst] != 0 {
+            fused_cc[0] = cc;
+            return 0;
+        }
+        x_setcc(mut cb[..], mut g[..], cc);
+        return nb_commit_scalar(mut cb[..], mut g[..], lw[..], ls[..], bp[..], mut reg_t[..], mut reg_dirty[..],
+                                mut r_t[..], i.dst, 0, pos, pref_c, avoid, mut bstat[..]);
+    }
+
+    // 9. Unary ops: Neg, Not, BitNot, Cast, Size*.
+    if op == op_neg() || op == op_not() || op == op_bitnot() || op == op_cast() {
+        let a0t: i64 = arg_of(lw[..], ls[..], i, 0);
+        if op == op_bitnot() {
+            nx_max(mut cb[..], mut g[..], 0, it_base(nx_aty(lw[..], ls[..], i, 0)));
+            let r0: i64 = nb_get_reg(mut cb[..], mut g[..], lw[..], ls[..], bp[..], r_t[..], a0t, 1, mut bstat[..]);
+            x_alurr(mut cb[..], mut g[..], 41, 0, r0);
+        } else {
+            nb_load_into(mut cb[..], mut g[..], lw[..], ls[..], bp[..], r_t[..], a0t, 0, mut bstat[..]);
+            if op == op_neg() {
+                x_f7(mut cb[..], mut g[..], 3, 0);
+                nx_trap(mut cb[..], mut g[..], nm[..], mut fx[..], 0, rt_trap_overflow());
+            } else if op == op_not() {
+                x_alui_opt(mut cb[..], mut g[..], 6, 0, 1);
+            } else {
+                let from: i64 = it_base(nx_aty(lw[..], ls[..], i, 0));
+                let to: i64 = it_base(i.ty);
+                if (from == 0 || to == 0) && from != to {
+                    x_alurr(mut cb[..], mut g[..], 133, 0, 0);
+                    nx_trap(mut cb[..], mut g[..], nm[..], mut fx[..], 8, rt_trap_overflow());
+                }
+                if to != 0 && to != 4 {
+                    if do_imm && (to == 1 || to == 2) {
+                        let mut mx2: i64 = 255;
+                        if to == 2 { mx2 = 65535; }
+                        x_alui_opt(mut cb[..], mut g[..], 7, 0, mx2);
+                    } else {
+                        nx_max(mut cb[..], mut g[..], 1, to);
+                        x_alurr(mut cb[..], mut g[..], 57, 0, 1);
+                    }
+                    nx_trap(mut cb[..], mut g[..], nm[..], mut fx[..], 7, rt_trap_overflow());
+                }
+            }
+        }
+        let pref_u: i64 = nb_free_dead_args(lw[..], ls[..], bp[..], mut reg_t[..], mut reg_dirty[..], mut r_t[..], i, pos);
+        return nb_commit_scalar(mut cb[..], mut g[..], lw[..], ls[..], bp[..], mut reg_t[..], mut reg_dirty[..],
+                                mut r_t[..], i.dst, 0, pos, pref_u, avoid, mut bstat[..]);
+    }
+    if op >= op_size_add() && op <= op_size_sat() {
+        let a0t: i64 = arg_of(lw[..], ls[..], i, 0);
+        nb_load_into(mut cb[..], mut g[..], lw[..], ls[..], bp[..], r_t[..], a0t, 0, mut bstat[..]);
+        if op == op_size_sat() {
+            let fits: i64 = x_new_label(mut g[..], mut fx[..]);
+            x_alurr(mut cb[..], mut g[..], 133, 0, 0);
+            x_jcc(mut cb[..], mut g[..], mut fx[..], 9, fits);
+            x_imm64(mut cb[..], mut g[..], 0, 9223372036854775807);
+            x_place(g[..], mut fx[..], fits);
+        } else {
+            let a1t: i64 = arg_of(lw[..], ls[..], i, 1);
+            let r1: i64 = nb_get_reg(mut cb[..], mut g[..], lw[..], ls[..], bp[..], r_t[..], a1t, 1, mut bstat[..]);
+            if op == op_size_add() { x_alurr(mut cb[..], mut g[..], 1, 0, r1); }
+            else { x_f7(mut cb[..], mut g[..], 4, r1); }
+            nx_trap(mut cb[..], mut g[..], nm[..], mut fx[..], 2, rt_size_fail());
+        }
+        let pref_sz: i64 = nb_free_dead_args(lw[..], ls[..], bp[..], mut reg_t[..], mut reg_dirty[..], mut r_t[..], i, pos);
+        return nb_commit_scalar(mut cb[..], mut g[..], lw[..], ls[..], bp[..], mut reg_t[..], mut reg_dirty[..],
+                                mut r_t[..], i.dst, 0, pos, pref_sz, avoid, mut bstat[..]);
+    }
+
+    // 10. Indexing & Struct ops.
+    if op == op_index_load() {
+        let idxt: i64 = arg_of(lw[..], ls[..], i, 0);
+        nb_elem_addr(mut cb[..], mut g[..], nm[..], mut fx[..], sl[..], lw[..], ls[..], bp[..], r_t[..], i.slot, idxt, mut bstat[..]);
+        let pref_il: i64 = nb_free_dead_args(lw[..], ls[..], bp[..], mut reg_t[..], mut reg_dirty[..], mut r_t[..], i, pos);
+        return nb_get_temp(mut cb[..], mut g[..], nm[..], lw[..], ls[..], bp[..], mut reg_t[..], mut reg_dirty[..],
+                           mut r_t[..], it_elem(sl[i.slot].ty), 2, 0, i.dst, pos, pref_il, avoid, mut bstat[..]);
+    }
+    if op == op_index_store() || op == op_store_field() || op == op_index_store_field() {
+        let mut ft: [1]i64 = [0];
+        let mut off: i64 = 0;
+        let mut base: i64 = 2;
+        if op == op_store_field() {
+            base = 3;
+            off = sl[i.slot].pidx + nx_path(nm[..], g[..], lw[..], ls[..], i, sl[i.slot].ty, mut ft[..]);
+        } else {
+            nb_elem_addr(mut cb[..], mut g[..], nm[..], mut fx[..], sl[..], lw[..], ls[..], bp[..], r_t[..],
+                         i.slot, arg_of(lw[..], ls[..], i, 0), mut bstat[..]);
+            off = nx_path(nm[..], g[..], lw[..], ls[..], i, it_elem(sl[i.slot].ty), mut ft[..]);
+        }
+        nb_put_temp(mut cb[..], mut g[..], nm[..], lw[..], ls[..], bp[..], r_t[..], ft[0], base, off,
+                    arg_of(lw[..], ls[..], i, i.na - 1), mut bstat[..]);
+        nb_free_dead_args(lw[..], ls[..], bp[..], mut reg_t[..], mut reg_dirty[..], mut r_t[..], i, pos);
+        return 0;
+    }
+    if op == op_struct_new() {
+        let sid: i64 = it_sid(i.ty);
+        let d: i64 = nx_t(lw[..], ls[..], i.dst);
+        let mut a: i64 = 0;
+        while a < i.na {
+            nb_put_temp(mut cb[..], mut g[..], nm[..], lw[..], ls[..], bp[..], r_t[..],
+                        nx_field_ty(nm[..], g[..], sid, a), 3, d + nx_field_off(nm[..], g[..], sid, a),
+                        arg_of(lw[..], ls[..], i, a), mut bstat[..]);
+            a = a + 1;
+        }
+        nb_free_dead_args(lw[..], ls[..], bp[..], mut reg_t[..], mut reg_dirty[..], mut r_t[..], i, pos);
+        return 0;
+    }
+    if op == op_field() {
+        let a0t: i64 = arg_of(lw[..], ls[..], i, 0);
+        let sid: i64 = it_sid(temp_ty(lw[..], ls[..], a0t));
+        let fk: i64 = i.uimm as i64;
+        let fty: i64 = nx_field_ty(nm[..], g[..], sid, fk);
+        let foff: i64 = nx_t(lw[..], ls[..], a0t) + nx_field_off(nm[..], g[..], sid, fk);
+        let pref_f: i64 = nb_free_dead_args(lw[..], ls[..], bp[..], mut reg_t[..], mut reg_dirty[..], mut r_t[..], i, pos);
+        return nb_get_temp(mut cb[..], mut g[..], nm[..], lw[..], ls[..], bp[..], mut reg_t[..], mut reg_dirty[..],
+                           mut r_t[..], fty, 3, foff, i.dst, pos, pref_f, avoid, mut bstat[..]);
+    }
+    if op == op_const_str() {
+        let d: i64 = nx_t(lw[..], ls[..], i.dst);
+        let n: i64 = ek[str_find(source[..], ek[..], es[..], i.str) + 1];
+        x_riplea(mut cb[..], mut g[..], 0, g[0].rdata_va + nm[g[0].so0 + n]);
+        x_st_opt(mut cb[..], mut g[..], 3, d, 0);
+        x_imm(mut cb[..], mut g[..], 0, str_len(source[..], i.str));
+        return x_st_opt(mut cb[..], mut g[..], 3, d + 8, 0);
+    }
+
+    // 11. Slice (clobbers r8 when na > 0).
+    if op == op_slice() {
+        let s: i64 = i.slot;
+        let d: i64 = nx_t(lw[..], ls[..], i.dst);
+        if i.na > 0 {
+            // Load lo into rax (0) and hi into rsi (6) BEFORE flushing r8, so dead args in r8 are never lost.
+            nb_load_into(mut cb[..], mut g[..], lw[..], ls[..], bp[..], r_t[..], arg_of(lw[..], ls[..], i, 0), 0, mut bstat[..]);
+            nb_load_into(mut cb[..], mut g[..], lw[..], ls[..], bp[..], r_t[..], arg_of(lw[..], ls[..], i, 1), 6, mut bstat[..]);
+            nb_flush_clobbers(mut cb[..], mut g[..], lw[..], ls[..], bp[..], mut reg_t[..], mut reg_dirty[..], mut r_t[..], 8, pos, mut bstat[..]);
+            x_mov(mut cb[..], mut g[..], 8, 6);
+        }
+        if sl[s].array {
+            x_lea(mut cb[..], mut g[..], 1, 3, sl[s].pidx);
+            x_imm(mut cb[..], mut g[..], 2, sl[s].alen);
+        } else {
+            x_ld_opt(mut cb[..], mut g[..], 1, 3, sl[s].pidx);
+            x_ld_opt(mut cb[..], mut g[..], 2, 3, sl[s].pidx + 8);
+        }
+        if i.na > 0 {
+            x_alurr(mut cb[..], mut g[..], 133, 0, 0);
+            nx_trap(mut cb[..], mut g[..], nm[..], mut fx[..], 8, rt_trap_bounds());
+            x_alurr(mut cb[..], mut g[..], 57, 0, 8);
+            nx_trap(mut cb[..], mut g[..], nm[..], mut fx[..], 15, rt_trap_bounds());
+            x_alurr(mut cb[..], mut g[..], 57, 8, 2);
+            nx_trap(mut cb[..], mut g[..], nm[..], mut fx[..], 15, rt_trap_bounds());
+            x_alurr(mut cb[..], mut g[..], 41, 8, 0);
+            x_mov(mut cb[..], mut g[..], 2, 8);
+            let es_sl: i64 = nx_esize(nm[..], g[..], it_elem(sl[s].ty));
+            if es_sl != 1 { x_imuli(mut cb[..], mut g[..], 0, 0, es_sl); }
+            x_alurr(mut cb[..], mut g[..], 1, 1, 0);
+        }
+        x_st_opt(mut cb[..], mut g[..], 3, d, 1);
+        x_st_opt(mut cb[..], mut g[..], 3, d + 8, 2);
+        nb_free_dead_args(lw[..], ls[..], bp[..], mut reg_t[..], mut reg_dirty[..], mut r_t[..], i, pos);
+        return 0;
+    }
+
+    // 12. Calls, Alloc, IO, CallForeign (all clobber pool mask 15).
+    if op == op_call() {
+        // Flush clobbers FIRST so r8 is free for callee frame base and all live temps are safe!
+        // Note: operands still live in memory or can be read from r_t BEFORE flush?
+        // Read args from r_t into callee frame [r8 + off] BEFORE flushing? Wait: r8 itself might hold an arg!
+        // So flush ALL clobbers first? If an arg's last use is at `pos`, flushing only spills temps with t_last > pos!
+        // Better: copy all args using rdx (reg 2) as callee frame base, then flush, then call!
+        x_ripld(mut cb[..], mut g[..], 2, nx_bss(g[..], bss_ftop()));
+        let mut off: i64 = 0;
+        let mut a: i64 = 0;
+        while a < i.na {
+            let at: i64 = arg_of(lw[..], ls[..], i, a);
+            let aty: i64 = temp_ty(lw[..], ls[..], at);
+            let c: i64 = nx_cell(nm[..], g[..], aty);
+            if nopt_is_scalar_ty(aty) {
+                let sr: i64 = nb_get_reg(mut cb[..], mut g[..], lw[..], ls[..], bp[..], r_t[..], at, 0, mut bstat[..]);
+                x_st_opt(mut cb[..], mut g[..], 2, off, sr);
+            } else {
+                nx_copy(mut cb[..], mut g[..], 2, off, 3, nx_t(lw[..], ls[..], at), c);
+                if g[0].embed && it_own(aty) { nx_clear16(mut cb[..], mut g[..], nx_t(lw[..], ls[..], at)); }
+            }
+            off = off + c;
+            a = a + 1;
+        }
+        nb_flush_clobbers(mut cb[..], mut g[..], lw[..], ls[..], bp[..], mut reg_t[..], mut reg_dirty[..], mut r_t[..], 15, pos, mut bstat[..]);
+        x_call_va(mut cb[..], mut g[..], g[0].text_va + nm[sy[i.callee].index]);
+        nx_status_check(mut cb[..], mut g[..], mut fx[..]);
+        if i.dst2 >= 0 { x_st_opt(mut cb[..], mut g[..], 3, nx_t(lw[..], ls[..], i.dst2), 1); }
+        if i.dst < 0 { return 0; }
+        let dt: i64 = temp_ty(lw[..], ls[..], i.dst);
+        if nopt_is_scalar_ty(dt) {
+            return nb_commit_scalar(mut cb[..], mut g[..], lw[..], ls[..], bp[..], mut reg_t[..], mut reg_dirty[..],
+                                    mut r_t[..], i.dst, 0, pos, 0 - 1, 0 - 1, mut bstat[..]);
+        }
+        let d: i64 = nx_t(lw[..], ls[..], i.dst);
+        if it_slice(dt) || it_own(dt) {
+            x_st_opt(mut cb[..], mut g[..], 3, d, 0);
+            return x_st_opt(mut cb[..], mut g[..], 3, d + 8, 2);
+        }
+        let skip: i64 = x_new_label(mut g[..], mut fx[..]);
+        if i.dst2 >= 0 {
+            x_alurr(mut cb[..], mut g[..], 133, 1, 1);
+            x_jcc(mut cb[..], mut g[..], mut fx[..], 5, skip);
+        }
+        x_mov(mut cb[..], mut g[..], 2, 0);
+        nx_copy(mut cb[..], mut g[..], 3, d, 2, 0, nx_esize(nm[..], g[..], dt));
+        x_place(g[..], mut fx[..], skip);
+        return 0;
+    }
+    if op == op_alloc() {
+        // Review A remediation (A-1): materialize operands to their frame homes and emit
+        // nx_alloc with zero rsp push/pop across call rt_alloc(), preserving embedded CFA = rsp + 16.
+        let mut aa: i64 = 0;
+        while aa < i.na {
+            let at: i64 = arg_of(lw[..], ls[..], i, aa);
+            if r_t[at] >= 0 && reg_dirty[r_t[at]] != 0 {
+                x_st_opt(mut cb[..], mut g[..], 3, nx_t(lw[..], ls[..], at), nb_phys(r_t[at]));
+                reg_dirty[r_t[at]] = 0;
+            } else if do_imm && bp[2 * nt + at] != 0 {
+                nb_emit_const(mut cb[..], mut g[..], 0, bp[2 * nt + at], bp[3 * nt + at], true);
+                x_st_opt(mut cb[..], mut g[..], 3, nx_t(lw[..], ls[..], at), 0);
+            }
+            aa = aa + 1;
+        }
+        nb_flush_clobbers(mut cb[..], mut g[..], lw[..], ls[..], bp[..], mut reg_t[..], mut reg_dirty[..], mut r_t[..], 15, pos, mut bstat[..]);
+        return nx_alloc(mut cb[..], mut g[..], nm[..], mut fx[..], lw[..], ls[..], i);
+    }
+    if op == op_io() {
+        if g[0].embed { return 1; }
+        if i.callee >= 4 {
+            // Host primitive: sx_argreg may include r8/r9! So spill live temps first,
+            // wait: an arg might be in a pool reg with t_last == pos!
+            // Save all args to scratch/regs? Better: nb_flush_clobbers BEFORE loading args would lose t_last==pos args
+            // unless we spill/materialize args or load from r_t carefully.
+            // Even simpler: push scalar args onto stack? Or check sx_argreg: in 64-nsys.bag, sx_argreg is rdi, rsi, rdx, rcx, r8, r9.
+            // To avoid ANY conflict between r8/r9 args and r8/r9 pool regs:
+            // push each flattened arg word in reverse, flush clobbers, then pop into sx_argreg!
+            let mut nwords: i64 = 0;
+            let mut sk0: i64 = 0;
+            while sk0 < i.na {
+                nwords = nwords + 1;
+                if it_slice(nx_aty(lw[..], ls[..], i, sk0)) { nwords = nwords + 1; }
+                sk0 = sk0 + 1;
+            }
+            let mut sk: i64 = i.na - 1;
+            while sk >= 0 {
+                let at: i64 = arg_of(lw[..], ls[..], i, sk);
+                if it_slice(temp_ty(lw[..], ls[..], at)) {
+                    let soff: i64 = nx_t(lw[..], ls[..], at);
+                    x_ld_opt(mut cb[..], mut g[..], 0, 3, soff + 8);
+                    x_push(mut cb[..], mut g[..], 0);
+                    x_ld_opt(mut cb[..], mut g[..], 0, 3, soff);
+                    x_push(mut cb[..], mut g[..], 0);
+                } else {
+                    nb_load_into(mut cb[..], mut g[..], lw[..], ls[..], bp[..], r_t[..], at, 0, mut bstat[..]);
+                    x_push(mut cb[..], mut g[..], 0);
+                }
+                sk = sk - 1;
+            }
+            nb_flush_clobbers(mut cb[..], mut g[..], lw[..], ls[..], bp[..], mut reg_t[..], mut reg_dirty[..], mut r_t[..], 15, pos, mut bstat[..]);
+            let mut sr: i64 = 0;
+            while sr < nwords {
+                x_pop(mut cb[..], mut g[..], sx_argreg(sr));
+                sr = sr + 1;
+            }
+            x_call_va(mut cb[..], mut g[..], nx_rt(nm[..], g[..], rt_sys(i.callee - 4)));
+        } else {
+            let a0: i64 = nx_a(lw[..], ls[..], i, 0);
+            nb_flush_clobbers(mut cb[..], mut g[..], lw[..], ls[..], bp[..], mut reg_t[..], mut reg_dirty[..], mut r_t[..], 15, pos, mut bstat[..]);
+            x_ld_opt(mut cb[..], mut g[..], 7, 3, a0);
+            x_ld_opt(mut cb[..], mut g[..], 6, 3, a0 + 8);
+            let mut entry: i64 = rt_write_out();
+            if i.callee == 1 { entry = rt_read(); }
+            if i.callee == 3 { entry = rt_write_err(); }
+            x_call_va(mut cb[..], mut g[..], nx_rt(nm[..], g[..], entry));
+        }
+        return nb_commit_scalar(mut cb[..], mut g[..], lw[..], ls[..], bp[..], mut reg_t[..], mut reg_dirty[..],
+                                mut r_t[..], i.dst, 0, pos, 0 - 1, 0 - 1, mut bstat[..]);
+    }
+    if op == op_call_foreign() {
+        // Materialize all operands to their frame homes before calling nx_import_c.
+        let mut fa: i64 = 0;
+        while fa < i.na {
+            let at: i64 = arg_of(lw[..], ls[..], i, fa);
+            if r_t[at] >= 0 && reg_dirty[r_t[at]] != 0 {
+                x_st_opt(mut cb[..], mut g[..], 3, nx_t(lw[..], ls[..], at), nb_phys(r_t[at]));
+                reg_dirty[r_t[at]] = 0;
+            } else if do_imm && bp[2 * nt + at] != 0 {
+                nb_emit_const(mut cb[..], mut g[..], 0, bp[2 * nt + at], bp[3 * nt + at], true);
+                x_st_opt(mut cb[..], mut g[..], 3, nx_t(lw[..], ls[..], at), 0);
+            }
+            fa = fa + 1;
+        }
+        nb_flush_clobbers(mut cb[..], mut g[..], lw[..], ls[..], bp[..], mut reg_t[..], mut reg_dirty[..], mut r_t[..], 15, pos, mut bstat[..]);
+        return nx_import_c(mut cb[..], mut g[..], mut fx[..], nm[..], sy[..], lw[..], ls[..], i);
+    }
+
+    // 13. Fallback for unoptimized scalar Const* (when `imm` is disabled).
+    if op == op_const_i64() || op == op_const_bool() || op == op_const_u() || op == op_const_err() {
+        let pr: i64 = nb_alloc_dst(mut cb[..], mut g[..], lw[..], ls[..], bp[..], mut reg_t[..], mut reg_dirty[..],
+                                   mut r_t[..], i.dst, pos, 0 - 1, 0 - 1, mut bstat[..]);
+        if pr == 0 - 2 { return 0; }
+        let mut tr: i64 = 0;
+        if pr >= 0 { tr = pr; }
+        if op == op_const_i64() { x_imm(mut cb[..], mut g[..], tr, i.imm); }
+        else if op == op_const_bool() { if i.imm != 0 { x_imm(mut cb[..], mut g[..], tr, 1); } else { x_imm(mut cb[..], mut g[..], tr, 0); } }
+        else { x_immu(mut cb[..], mut g[..], tr, i.uimm); }
+        if pr < 0 { return x_st_opt(mut cb[..], mut g[..], 3, nx_t(lw[..], ls[..], i.dst), 0); }
+        return 0;
+    }
+    return 1;
+}
+
+fn nb_emit_function(source: []u8, sy: []Sym, ins: []PInst, bl: []IBlock, sl: []Slot, lw: []i64, ls: []LState,
+                    ek: []i64, es: []EState, nm: []i64, cb: []mut u8, g: []mut NG, fx: []mut i64,
+                    va: i64, bp: []i64, bstat: []mut i64) -> i64 {
+    if g[0].embed {
+        x_begin(mut g[..], mut fx[..], va, ls[0].nblock + nx_lp_count() + nx_foreign_calls(ins[..], bl[..], ls[..]));
+        g[0].lt0 = ls[0].nblock;
+        g[0].fcall = 0;
+    } else {
+        x_begin(mut g[..], mut fx[..], va, ls[0].nblock);
+    }
+    nx_prologue(mut cb[..], mut g[..], nm[..], mut fx[..]);
+    let nt: i64 = ls[0].ntemp;
+    let mut r_t: own []i64 = alloc [0 - 1; nt + 1] else e1 { return 3; }
+    let mut fused_cc: [1]i64 = [0 - 1];
+    let mut b: i64 = 0;
+    while b < ls[0].nblock {
+        x_place(g[..], mut fx[..], b);
+        let mut reg_t: [4]i64 = [0 - 1, 0 - 1, 0 - 1, 0 - 1];
+        let mut reg_dirty: [4]i64 = [0, 0, 0, 0];
+        fused_cc[0] = 0 - 1;
+        let mut pos: i64 = 0;
+        let mut k: i64 = bl[b].first;
+        while k >= 0 {
+            let rc: i64 = nb_emit_inst(source[..], sy[..], ins[..], sl[..], lw[..], ls[..], ek[..], es[..], nm[..],
+                                       mut cb[..], mut g[..], mut fx[..], bp[..], mut reg_t[..], mut reg_dirty[..],
+                                       mut r_t[..], mut fused_cc[..], b, pos, k, mut bstat[..]);
+            if rc != 0 { return rc; }
+            pos = pos + 1;
+            k = inst_next(ins[k]);
+        }
+        let mut s2: i64 = 0;
+        while s2 < 4 {
+            if reg_t[s2] >= 0 { r_t[reg_t[s2]] = 0 - 1; }
+            s2 = s2 + 1;
+        }
+        b = b + 1;
+    }
+    if g[0].embed {
+        nx_landing_pads(mut cb[..], mut g[..], nm[..], mut fx[..], sl[..], lw[..], ls[..]);
+        g[0].fcall = 0;
+        let mut tb: i64 = 0;
+        while tb < ls[0].nblock {
+            let mut tk: i64 = bl[tb].first;
+            while tk >= 0 {
+                if inst_op(ins[tk]) == op_call_foreign() {
+                    if nx_import_part(mut cb[..], mut g[..], mut fx[..], nm[..], sy[..], lw[..], ls[..], unpack_inst(ins[tk]), 2) != 0 {
+                        return 1;
+                    }
+                }
+                tk = inst_next(ins[tk]);
+            }
+            tb = tb + 1;
+        }
+    }
+    if x_patch(mut cb[..], g[..], fx[..]) != 0 { return 2; }
+    return 0;
+}
+
+fn nopt_backend_report(opt: i64, bstat: []i64) -> i64 {
+    write_stderr("opt pass backend mask ");
+    nopt_dec(opt);
+    write_stderr(" compacted ");
+    nopt_dec(bstat[0]);
+    write_stderr(" frame_bytes_saved ");
+    nopt_dec(bstat[1]);
+    write_stderr(" reg_hits ");
+    nopt_dec(bstat[2]);
+    write_stderr(" reg_spills ");
+    nopt_dec(bstat[3]);
+    write_stderr(" imm_folds ");
+    nopt_dec(bstat[4]);
+    write_stderr(" cmpbr_fusions ");
+    nopt_dec(bstat[5]);
+    write_stderr(" peep_rewrites ");
+    nopt_dec(bstat[6]);
+    write_stderr("\n");
+    return 0;
+}

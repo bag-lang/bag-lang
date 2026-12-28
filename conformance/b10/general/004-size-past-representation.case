@@ -1,0 +1,18 @@
+// case: b10-general-size-past-representation
+// expect: resource
+// profile: general
+// size-bits: 64
+// exact: return 8
+// spec: proposed ADR-0026; docs/spec/B10-GENERAL.md
+// why: 2^70 exists abstractly; a 64-bit cell reports the host failure, neither a trap nor a wrapped value.
+// ---
+fn main() -> i64 {
+    let mut s: size = 1;
+    let mut k: i64 = 0;
+    while k < 70 {
+        s = s * 2;
+        k = k + 1;
+    }
+    let t: size = s / (s / 8);
+    return t as i64;
+}

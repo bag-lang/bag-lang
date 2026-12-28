@@ -1,0 +1,25 @@
+// Owned buffers: one owner, moved explicitly, dropped automatically, checked at compile
+// time. There is no realloc: growing means allocating, copying and dropping the old one.
+fn grown(old: own []u8, used: i64) -> own []u8 ! Alloc {
+    let mut bigger: own []u8 = try alloc [0; 2 * len(old) + 1];
+    for i in 0..used { bigger[i] = old[i]; }
+    return bigger;                      // `old` is dropped here, as every other owner is
+}
+
+fn main() -> i64 {
+    let mut buf: own []u8 = alloc [0; 1] else e0 { return 90; }
+    let mut used: i64 = 0;
+    for i in 0..1000 {
+        if used == len(buf) {
+            let next: own []u8 = grown(buf, used) else e1 { return 91; }
+            buf = next;                 // buf was moved into grown, so it may be assigned
+        }
+        buf[used] = (i % 256) as u8;
+        used = used + 1;
+    }
+    let mut total: i64 = 0;
+    for i in 0..used { total = total + (buf[i] as i64); }
+    drop buf;                           // optional: scope end would do it
+    if total != 3 * 32640 + 231 * 232 / 2 { return 1; }
+    return 0;
+}

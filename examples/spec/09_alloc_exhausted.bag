@@ -1,0 +1,10 @@
+// SPEC-09-002 / SPEC-11-002: Bounded 16 MiB heap exhaustion returns recoverable Alloc.EXHAUSTED
+fn main() -> i64 {
+    let _big: own []u8 = alloc [0 as u8; 16777217] else e {
+        if e == Alloc.EXHAUSTED {
+            return 0;
+        }
+        return 2;
+    }
+    return 1;
+}

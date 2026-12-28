@@ -1,0 +1,13 @@
+// The default heap holds 16 MiB in all. Exhaustion is an ordinary error value, and it
+// is exact: the same program fails at the same allocation on every host.
+fn main() -> i64 {
+    let a: own []u8 = alloc [0; 16777216] else e0 { return 1; }
+    let b: own []u8 = alloc [0; 1] else e1 {
+        write_stdout("the 16 MiB heap is full\n");
+        drop a;
+        let c: own []u8 = alloc [0; 1] else e2 { return 2; }
+        write_stdout("and dropping frees it\n");
+        return len(c) - 1;
+    }
+    return 3 + len(b) + len(a);
+}

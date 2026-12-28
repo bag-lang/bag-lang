@@ -1,0 +1,7 @@
+// case: b8-021
+// expect: return 34
+// spec: B8-CORE §4.2
+// ---
+struct P { a: i64, b: i64 }
+fn mk(n: i64) -> P { return P { a: n, b: n * 2 }; }
+fn main() -> i64 { let p = mk(3); return p.a * 10 + p.b - 2 + mk(1).a + mk(1).b - 3; }

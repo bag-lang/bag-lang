@@ -1,0 +1,8 @@
+// Built as `bagc build 16-two-files-main.bag 16-two-files-lib.bag`. The driver concatenates
+// the files in the order given: this is not a module system. Every top-level name shares one
+// namespace, order does not matter, and there is no import or export.
+fn main() -> i64 {
+    if gcd(1071, 462) != 21 { return 1; }
+    write_stdout("gcd from the second file\n");
+    return 0;
+}

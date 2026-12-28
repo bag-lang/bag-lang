@@ -1,0 +1,5 @@
+// SPEC-14-001: Negative capability example — calling sys_clock_ns without --allow clock MUST reject (T028)
+fn main() -> i64 {
+    let _t: i64 = sys_clock_ns();
+    return 0;
+}

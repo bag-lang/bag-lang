@@ -1,0 +1,10 @@
+// case: b302-042
+// expect: return 1
+// spec: B3-02 §6.3
+// why: main may return with live owners; they are dropped
+// ---
+fn main() -> i64 {
+    let a: own []u8 = alloc [0; 100] else e { return 99; }
+    let b: own []u64 = alloc [0; 100] else e { return 98; }
+    return 1;
+}

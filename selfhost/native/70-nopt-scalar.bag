@@ -1,0 +1,460 @@
+// A8 Phase II (#148): effect-aware scalar and control-flow optimization passes.
+fn nopt_is_scalar_ty(t: i64) -> bool { return !it_slice(t) && !it_own(t) && it_base(t) <= 6; }
+fn nopt_is_scalar_slot(s: Slot) -> bool { return !s.array && nopt_is_scalar_ty(s.ty); }
+fn nopt_u_bits(b: i64) -> i64 { if b == 1 { return 8; } if b == 2 { return 16; } if b == 3 { return 32; } return 64; }
+fn nopt_u_max(b: i64) -> u64 { if b == 1 { return 255; } if b == 2 { return 65535; } if b == 3 { return 4294967295; } return 18446744073709551615; }
+fn nopt_i64_min() -> i64 { return 0 - 9223372036854775807 - 1; }
+fn nopt_op_class(op: i64) -> i64 {
+if op == 0 || op == 1 || op == 21 || op == 22 || op == 45 || (op >= 10 && op <= 16) ||
+(op >= 23 && op <= 26) || op == 36 || op == 41 || op == 42 || op == 49 { return 1; }
+if (op >= 4 && op <= 9) || op == 27 || op == 28 || op == 29 || op == 47 || op == 48 { return 2; }
+if op == 2 || op == 32 { return 4; }
+if op == 3 || op == 30 || op == 31 || op == 43 || op == 51 { return 8; }
+return 16;
+}
+fn nopt_cast_total(f: i64, t: i64) -> bool {
+let fb: i64 = it_base(f);
+let tb: i64 = it_base(t);
+if fb == tb || (fb == 6 && tb <= 4) { return true; }
+if fb >= 1 && fb <= 4 && tb >= 1 && tb <= 4 && fb <= tb { return true; }
+return fb >= 1 && fb <= 3 && tb == 0;
+}
+fn nopt_dce_safe(lw: []i64, ls: []LState, i: Inst) -> bool {
+if i.dst < 0 || i.dst2 >= 0 || it_own(temp_ty(lw[..], ls[..], i.dst)) { return false; }
+let c: i64 = nopt_op_class(i.op);
+if c == 1 || c == 4 { return true; }
+if i.op == 29 && i.na == 1 { return nopt_cast_total(temp_ty(lw[..], ls[..], lw[ls[0].p0 + i.a0]), i.ty); }
+return false;
+}
+fn nopt_cse_ok(lw: []i64, ls: []LState, i: Inst) -> bool {
+if i.dst < 0 || i.dst2 >= 0 || !nopt_is_scalar_ty(temp_ty(lw[..], ls[..], i.dst)) { return false; }
+let op: i64 = i.op;
+if op == 0 || op == 1 || op == 21 || op == 22 || (op >= 10 && op <= 16) ||
+(op >= 23 && op <= 26) || op == 36 || op == 42 || op == 49 { return true; }
+if op == 29 && i.na == 1 { return nopt_cast_total(temp_ty(lw[..], ls[..], lw[ls[0].p0 + i.a0]), i.ty); }
+return false;
+}
+fn nopt_fold_i64(op: i64, a: i64, b: i64, out: []mut i64) -> i64 {
+let imin: i64 = nopt_i64_min();
+let imax: i64 = 9223372036854775807;
+if op == 4 {
+if (b > 0 && a > imax - b) || (b < 0 && a < imin - b) { return 0; }
+out[0] = a + b; return 1;
+}
+if op == 5 {
+if (b < 0 && a > imax + b) || (b > 0 && a < imin + b) { return 0; }
+out[0] = a - b; return 1;
+}
+if op == 6 {
+if a == 0 || b == 0 { out[0] = 0; return 1; }
+if a == 1 { out[0] = b; return 1; }
+if b == 1 { out[0] = a; return 1; }
+if a == 0 - 1 { if b == imin { return 0; } out[0] = 0 - b; return 1; }
+if b == 0 - 1 { if a == imin { return 0; } out[0] = 0 - a; return 1; }
+if a == imin || b == imin { return 0; }
+let mut ua: u64 = 0; let mut ub: u64 = 0;
+if a < 0 { ua = (0 - a) as u64; } else { ua = a as u64; }
+if b < 0 { ub = (0 - b) as u64; } else { ub = b as u64; }
+let neg: bool = (a < 0) != (b < 0);
+let mut lim: u64 = 9223372036854775807;
+if neg { lim = 9223372036854775808; }
+if ua > lim / ub { return 0; }
+let pr: u64 = ua * ub;
+if neg { if pr == 9223372036854775808 { out[0] = imin; } else { out[0] = 0 - (pr as i64); } }
+else { out[0] = pr as i64; }
+return 1;
+}
+if op == 8 || op == 9 {
+if b == 0 || (a == imin && b == 0 - 1) { return 0; }
+if op == 8 { out[0] = a / b; } else { out[0] = a % b; }
+return 1;
+}
+return 0;
+}
+fn nopt_fold_u(op: i64, base: i64, ua: u64, ub: u64, out: []mut i64) -> i64 {
+let max: u64 = nopt_u_max(base);
+if op == 4 || op == 47 { if ua > max - ub { return 0; } out[0] = signed_bits(ua + ub); return 1; }
+if op == 5 { if ua < ub { return 0; } out[0] = signed_bits(ua - ub); return 1; }
+if op == 6 || op == 48 { if ub == 0 { out[0] = 0; return 1; } if ua > max / ub { return 0; } out[0] = signed_bits(ua * ub); return 1; }
+if op == 8 || op == 9 { if ub == 0 { return 0; } if op == 8 { out[0] = signed_bits(ua / ub); } else { out[0] = signed_bits(ua % ub); } return 1; }
+if op == 23 { out[0] = signed_bits(ua & ub); return 1; }
+if op == 24 { out[0] = signed_bits(ua | ub); return 1; }
+if op == 25 { out[0] = signed_bits(ua ^ ub); return 1; }
+if op == 27 || op == 28 {
+if ub >= (nopt_u_bits(base) as u64) { return 0; }
+let sh: u32 = ub as u32;
+if op == 27 { if ua > (max >> sh) { return 0; } out[0] = signed_bits(ua << sh); }
+else { out[0] = signed_bits(ua >> sh); }
+return 1;
+}
+return 0;
+}
+fn nopt_fold_cmp(op: i64, ty: i64, a: i64, b: i64) -> i64 {
+let mut r: bool = false;
+if it_base(ty) == 0 {
+if op == 10 { r = a < b; } else if op == 11 { r = a <= b; } else if op == 12 { r = a > b; }
+else if op == 13 { r = a >= b; } else if op == 14 { r = a == b; } else { r = a != b; }
+} else {
+let ua: u64 = unsigned_bits(a); let ub: u64 = unsigned_bits(b);
+if op == 10 { r = ua < ub; } else if op == 11 { r = ua <= ub; } else if op == 12 { r = ua > ub; }
+else if op == 13 { r = ua >= ub; } else if op == 14 { r = ua == ub; } else { r = ua != ub; }
+}
+if r { return 1; }
+return 0;
+}
+fn nopt_fold_cast(ft: i64, tt: i64, a: i64, out: []mut i64) -> i64 {
+let f: i64 = it_base(ft); let t: i64 = it_base(tt);
+if f == 0 {
+if t == 0 { out[0] = a; return 1; }
+if a < 0 || (a as u64) > nopt_u_max(t) { return 0; }
+out[0] = signed_bits(a as u64); return 1;
+}
+let ua: u64 = unsigned_bits(a);
+if t == 0 { if ua > 9223372036854775807 { return 0; } out[0] = ua as i64; return 1; }
+if ua > nopt_u_max(t) { return 0; }
+out[0] = signed_bits(ua); return 1;
+}
+fn nopt_set_const(ins: []mut PInst, k: i64, o: Inst, dt: i64, v: i64) -> i64 {
+let mut ni: Inst = mk(0, o.pos);
+ni.dst = o.dst; ni.next = o.next;
+let b: i64 = it_base(dt);
+if b == 0 { ni.op = 0; ni.imm = v; }
+else if b == 5 { ni.op = 1; if v != 0 { ni.imm = 1; } }
+else if b == 6 { ni.op = 22; ni.uimm = unsigned_bits(v); }
+else { ni.op = 21; ni.ty = dt; ni.uimm = unsigned_bits(v); }
+ins[k] = pack_inst(ni);
+return 0;
+}
+fn nopt_join_succ(st_in: []mut i64, vl_in: []mut i64, cur_st: []i64, cur_vl: []i64, tgt: i64, ns: i64) -> bool {
+let tb: i64 = tgt * ns;
+let mut ch: bool = false;
+let mut s: i64 = 0;
+while s < ns {
+let old: i64 = st_in[tb + s];
+let nv: i64 = cur_st[s];
+if old == 0 { st_in[tb + s] = nv; vl_in[tb + s] = cur_vl[s]; ch = true; }
+else if old == 1 && (nv == 2 || (nv == 1 && vl_in[tb + s] != cur_vl[s])) { st_in[tb + s] = 2; ch = true; }
+s = s + 1;
+}
+return ch;
+}
+fn nopt_cfg_prop(ins: []mut PInst, bl: []IBlock, sl: []Slot, lw: []i64, ls: []LState, ss: []mut i64) -> i64 {
+let nb: i64 = ls[0].nblock; let ns: i64 = ls[0].nslot;
+if nb <= 1 || ns <= 0 || nb * ns > 8192 { return 0; }
+let mut st_in: own []i64 = alloc [0; nb * ns] else e1 { return nopt_limit(); }
+let mut vl_in: own []i64 = alloc [0; nb * ns] else e2 { return nopt_limit(); }
+let mut cur_st: own []i64 = alloc [0; ns] else e3 { return nopt_limit(); }
+let mut cur_vl: own []i64 = alloc [0; ns] else e4 { return nopt_limit(); }
+let mut nt1: i64 = ls[0].ntemp; if nt1 < 1 { nt1 = 1; }
+let mut tk: own []i64 = alloc [0; nt1] else e5 { return nopt_limit(); }
+let mut tv: own []i64 = alloc [0; nt1] else e6 { return nopt_limit(); }
+let mut s: i64 = 0; while s < ns { st_in[s] = 2; s = s + 1; }
+let mut ch: bool = true; let mut it: i64 = 0;
+while ch && it < 8 {
+ch = false; it = it + 1;
+let mut b: i64 = 0;
+while b < nb {
+let bs: i64 = b * ns;
+if st_in[bs] == 0 { b = b + 1; continue; }
+s = 0; while s < ns { cur_st[s] = st_in[bs + s]; cur_vl[s] = vl_in[bs + s]; s = s + 1; }
+let mut k: i64 = bl[b].first;
+while k >= 0 {
+let i: Inst = unpack_inst(ins[k]); let op: i64 = i.op;
+if i.dst >= 0 { tk[i.dst] = 0; }
+if op == 0 { tk[i.dst] = 1; tv[i.dst] = i.imm; }
+else if op == 1 { tk[i.dst] = 1; if i.imm != 0 { tv[i.dst] = 1; } else { tv[i.dst] = 0; } }
+else if op == 21 || op == 22 { tk[i.dst] = 1; tv[i.dst] = signed_bits(i.uimm); }
+else if op == 2 && nopt_is_scalar_slot(sl[i.slot]) { if cur_st[i.slot] == 1 { tk[i.dst] = 1; tv[i.dst] = cur_vl[i.slot]; } }
+else if op == 3 && nopt_is_scalar_slot(sl[i.slot]) {
+let a0: i64 = lw[ls[0].p0 + i.a0];
+if tk[a0] == 1 { cur_st[i.slot] = 1; cur_vl[i.slot] = tv[a0]; } else { cur_st[i.slot] = 2; }
+} else if op == 3 || op == 43 { cur_st[i.slot] = 2; }
+k = i.next;
+}
+let tm: Inst = unpack_inst(ins[bl[b].last]);
+if tm.op == 18 { if nopt_join_succ(mut st_in[..], mut vl_in[..], cur_st[..], cur_vl[..], tm.target, ns) { ch = true; } }
+else if tm.op == 19 {
+if nopt_join_succ(mut st_in[..], mut vl_in[..], cur_st[..], cur_vl[..], tm.target, ns) { ch = true; }
+if nopt_join_succ(mut st_in[..], mut vl_in[..], cur_st[..], cur_vl[..], tm.target2, ns) { ch = true; }
+} else if tm.op == 50 {
+let mut arm: i64 = tm.target2;
+while arm < tm.target2 + tm.imm {
+if nopt_join_succ(mut st_in[..], mut vl_in[..], cur_st[..], cur_vl[..], arm, ns) { ch = true; }
+arm = arm + 1;
+}
+}
+b = b + 1;
+}
+}
+if ch { return 0; }
+let mut b2: i64 = 0;
+while b2 < nb {
+let bs2: i64 = b2 * ns;
+if st_in[bs2] == 0 { b2 = b2 + 1; continue; }
+s = 0; while s < ns { cur_st[s] = st_in[bs2 + s]; cur_vl[s] = vl_in[bs2 + s]; s = s + 1; }
+let mut k2: i64 = bl[b2].first;
+while k2 >= 0 {
+let i2: Inst = unpack_inst(ins[k2]);
+if i2.op == 2 && nopt_is_scalar_slot(sl[i2.slot]) && cur_st[i2.slot] == 1 {
+nopt_set_const(mut ins[..], k2, i2, sl[i2.slot].ty, cur_vl[i2.slot]);
+ss[2] = ss[2] + 1;
+} else if i2.op == 3 || i2.op == 43 { cur_st[i2.slot] = 2; }
+k2 = i2.next;
+}
+b2 = b2 + 1;
+}
+return 0;
+}
+fn nopt_try_fold(ins: []mut PInst, lw: []i64, ls: []LState, k: i64, i: Inst, tk: []mut i64, tv: []mut i64, ta: []mut i64, ss: []mut i64) -> i64 {
+let op: i64 = i.op; let dt: i64 = temp_ty(lw[..], ls[..], i.dst); let mut ov: [1]i64 = [0]; let mut fd: i64 = 0;
+if i.na == 1 {
+let a0: i64 = lw[ls[0].p0 + i.a0]; let t0: i64 = temp_ty(lw[..], ls[..], a0);
+if tk[a0] == 1 {
+let v0: i64 = tv[a0];
+if op == 7 { if v0 != nopt_i64_min() { ov[0] = 0 - v0; fd = 1; } }
+else if op == 16 { if v0 != 0 { ov[0] = 0; } else { ov[0] = 1; } fd = 1; }
+else if op == 26 { ov[0] = signed_bits(nopt_u_max(it_base(t0)) - unsigned_bits(v0)); fd = 1; }
+else if op == 36 { if v0 != 0 { ov[0] = 1; } else { ov[0] = 0; } fd = 1; }
+else if op == 29 { fd = nopt_fold_cast(t0, i.ty, v0, mut ov[..]); }
+else if op == 49 { let u0: u64 = unsigned_bits(v0); if u0 > 9223372036854775807 { ov[0] = 9223372036854775807; } else { ov[0] = u0 as i64; } fd = 1; }
+} else if op == 29 && t0 == i.ty { ta[i.dst] = ta[a0]; ss[1] = ss[1] + 1; }
+} else if i.na == 2 {
+let a0: i64 = lw[ls[0].p0 + i.a0]; let a1: i64 = lw[ls[0].p0 + i.a0 + 1];
+let t0: i64 = temp_ty(lw[..], ls[..], a0); let b0: i64 = it_base(t0);
+if tk[a0] == 1 && tk[a1] == 1 {
+if (op >= 4 && op <= 9) || op == 47 || op == 48 || (op >= 23 && op <= 25) || op == 27 || op == 28 {
+if b0 == 0 { fd = nopt_fold_i64(op, tv[a0], tv[a1], mut ov[..]); }
+else { fd = nopt_fold_u(op, b0, unsigned_bits(tv[a0]), unsigned_bits(tv[a1]), mut ov[..]); }
+} else if op >= 10 && op <= 15 { ov[0] = nopt_fold_cmp(op, t0, tv[a0], tv[a1]); fd = 1; }
+} else if a0 == a1 && nopt_is_scalar_ty(t0) {
+if op == 5 || op == 25 || op == 15 || op == 10 || op == 12 { ov[0] = 0; fd = 1; }
+else if op == 14 || op == 11 || op == 13 { ov[0] = 1; fd = 1; }
+else if op == 23 || op == 24 { ta[i.dst] = ta[a0]; ss[1] = ss[1] + 1; }
+} else {
+let mut ida: i64 = 0 - 1;
+if tk[a1] == 1 && tv[a1] == 0 {
+if op == 4 || op == 5 || op == 24 || op == 25 || op == 27 || op == 28 { ida = a0; }
+else if op == 6 || op == 23 { ov[0] = 0; fd = 1; }
+} else if tk[a0] == 1 && tv[a0] == 0 {
+if op == 4 || op == 24 || op == 25 { ida = a1; }
+else if op == 6 || op == 23 { ov[0] = 0; fd = 1; }
+} else if tk[a1] == 1 && tv[a1] == 1 && (op == 6 || op == 8) { ida = a0; }
+else if tk[a0] == 1 && tv[a0] == 1 && op == 6 { ida = a1; }
+else if b0 >= 1 && b0 <= 4 {
+let um: i64 = signed_bits(nopt_u_max(b0));
+if tk[a1] == 1 && tv[a1] == um { if op == 23 { ida = a0; } else if op == 24 { ov[0] = um; fd = 1; } }
+else if tk[a0] == 1 && tv[a0] == um { if op == 23 { ida = a1; } else if op == 24 { ov[0] = um; fd = 1; } }
+}
+if ida >= 0 && fd == 0 { ta[i.dst] = ta[ida]; nopt_set_const(mut ins[..], k, i, dt, 0); ss[1] = ss[1] + 1; return 1; }
+}
+}
+if fd == 1 { nopt_set_const(mut ins[..], k, i, dt, ov[0]); tk[i.dst] = 1; tv[i.dst] = ov[0]; ss[1] = ss[1] + 1; return 1; }
+return 0;
+}
+fn nopt_blk_opt(ins: []mut PInst, bl: []IBlock, sl: []Slot, lw: []mut i64, ls: []LState, b: i64,
+opt: i64, tk: []mut i64, tv: []mut i64, ta: []mut i64, sc: []mut i64, sv: []mut i64,
+st: []mut i64, cs: []mut i64, ss: []mut i64) -> i64 {
+let fold: bool = (opt / 2) % 2 == 1; let prop: bool = (opt / 4) % 2 == 1;
+let cse: bool = (opt / 8) % 2 == 1; let cfg: bool = (opt / 32) % 2 == 1;
+let mut s: i64 = 0; while s < ls[0].nslot { sc[s] = 0; st[s] = 0 - 1; s = s + 1; }
+let mut nc: i64 = 0;
+let mut k: i64 = bl[b].first;
+while k >= 0 {
+let mut i: Inst = unpack_inst(ins[k]); let op: i64 = i.op;
+if i.dst >= 0 { tk[i.dst] = 0; ta[i.dst] = i.dst; }
+if i.dst2 >= 0 { tk[i.dst2] = 0; ta[i.dst2] = i.dst2; }
+if fold || prop || cse {
+let mut a: i64 = 0;
+while a < i.na {
+let t: i64 = lw[ls[0].p0 + i.a0 + a];
+if t >= 0 && t < ls[0].ntemp && nopt_is_scalar_ty(temp_ty(lw[..], ls[..], t)) && ta[t] != t {
+lw[ls[0].p0 + i.a0 + a] = ta[t]; ss[3] = ss[3] + 1;
+}
+a = a + 1;
+}
+}
+if op == 0 { tk[i.dst] = 1; tv[i.dst] = i.imm; }
+else if op == 1 { tk[i.dst] = 1; if i.imm != 0 { tv[i.dst] = 1; } else { tv[i.dst] = 0; } }
+else if op == 21 || op == 22 { tk[i.dst] = 1; tv[i.dst] = signed_bits(i.uimm); }
+else if op == 32 && sl[i.slot].array && fold {
+nopt_set_const(mut ins[..], k, i, 0, sl[i.slot].alen); tk[i.dst] = 1; tv[i.dst] = sl[i.slot].alen; ss[1] = ss[1] + 1; i = unpack_inst(ins[k]);
+} else if op == 2 && nopt_is_scalar_slot(sl[i.slot]) {
+if prop && sc[i.slot] == 1 {
+nopt_set_const(mut ins[..], k, i, sl[i.slot].ty, sv[i.slot]); tk[i.dst] = 1; tv[i.dst] = sv[i.slot]; ss[2] = ss[2] + 1; i = unpack_inst(ins[k]);
+} else if prop && st[i.slot] >= 0 { ta[i.dst] = ta[st[i.slot]]; }
+else { st[i.slot] = i.dst; }
+} else if op == 3 && nopt_is_scalar_slot(sl[i.slot]) {
+let a0: i64 = lw[ls[0].p0 + i.a0];
+if tk[a0] == 1 { sc[i.slot] = 1; sv[i.slot] = tv[a0]; } else { sc[i.slot] = 0; }
+st[i.slot] = a0;
+} else if op == 3 || op == 43 { sc[i.slot] = 0; st[i.slot] = 0 - 1; }
+if fold && i.dst >= 0 && tk[i.dst] == 0 {
+if nopt_try_fold(mut ins[..], lw[..], ls[..], k, i, mut tk[..], mut tv[..], mut ta[..], mut ss[..]) != 0 { i = unpack_inst(ins[k]); }
+}
+if cse && nopt_cse_ok(lw[..], ls[..], i) && ta[i.dst] == i.dst {
+let cop: i64 = i.op; let cty: i64 = temp_ty(lw[..], ls[..], i.dst);
+let mut ca0: i64 = 0 - 1; let mut ca1: i64 = 0 - 1; let mut cimm: i64 = 0;
+if i.na >= 1 { ca0 = lw[ls[0].p0 + i.a0]; }
+if i.na >= 2 { ca1 = lw[ls[0].p0 + i.a0 + 1]; }
+if (cop == 14 || cop == 15 || cop == 23 || cop == 24 || cop == 25) && ca0 > ca1 { let sw: i64 = ca0; ca0 = ca1; ca1 = sw; }
+if cop == 0 || cop == 1 { cimm = i.imm; } else if cop == 21 || cop == 22 || cop == 42 { cimm = signed_bits(i.uimm); }
+let mut hit: i64 = 0 - 1; let mut ci: i64 = 0;
+while ci < nc {
+let cb: i64 = 6 * ci;
+if cs[cb] == cop && cs[cb + 1] == cty && cs[cb + 2] == ca0 && cs[cb + 3] == ca1 && cs[cb + 4] == cimm { hit = cs[cb + 5]; break; }
+ci = ci + 1;
+}
+if hit >= 0 { ta[i.dst] = hit; ss[4] = ss[4] + 1; }
+else if nc < 256 { let cb2: i64 = 6 * nc; cs[cb2] = cop; cs[cb2 + 1] = cty; cs[cb2 + 2] = ca0; cs[cb2 + 3] = ca1; cs[cb2 + 4] = cimm; cs[cb2 + 5] = i.dst; nc = nc + 1; }
+}
+if cfg && k == bl[b].last {
+if op == 19 {
+let ca: i64 = lw[ls[0].p0 + i.a0];
+if i.target == i.target2 || tk[ca] == 1 {
+let mut nj: Inst = mk(18, i.pos);
+if i.target == i.target2 || tv[ca] != 0 { nj.target = i.target; } else { nj.target = i.target2; }
+ins[k] = pack_inst(nj); ss[6] = ss[6] + 1;
+}
+} else if op == 50 {
+let ma: i64 = lw[ls[0].p0 + i.a0];
+if tk[ma] == 1 {
+let mv: u64 = unsigned_bits(tv[ma]); let mut mt: i64 = i.target; let mut mi: i64 = 0;
+while mi < i.nq {
+let mat: i64 = ls[0].p0 + i.q0 + 3 * mi;
+if mv >= match_low(lw[..], mat) && mv <= match_high(lw[..], mat) { mt = lw[mat + 2]; break; }
+mi = mi + 1;
+}
+let mut nj2: Inst = mk(18, i.pos); nj2.target = mt; ins[k] = pack_inst(nj2); ss[6] = ss[6] + 1;
+}
+}
+}
+k = i.next;
+}
+return 0;
+}
+fn nopt_blk_dce(ins: []mut PInst, bl: []mut IBlock, lw: []i64, ls: []LState, b: i64, uses: []mut i64, ss: []mut i64) -> i64 {
+let mut ch: bool = true; let mut it: i64 = 0;
+while ch && it < 8 {
+ch = false; it = it + 1;
+let mut k: i64 = bl[b].first;
+while k >= 0 { let d: i64 = dec_u32(ins[k].dst); if d >= 0 { uses[d] = 0; } k = inst_next(ins[k]); }
+k = bl[b].first;
+while k >= 0 {
+let i: Inst = unpack_inst(ins[k]); let mut a: i64 = 0;
+while a < i.na { let t: i64 = lw[ls[0].p0 + i.a0 + a]; if t >= 0 && t < ls[0].ntemp { uses[t] = uses[t] + 1; } a = a + 1; }
+k = i.next;
+}
+let mut pv: i64 = 0 - 1; k = bl[b].first;
+while k >= 0 {
+let i2: Inst = unpack_inst(ins[k]); let nxt: i64 = i2.next;
+if k != bl[b].last && i2.dst >= 0 && uses[i2.dst] == 0 && nopt_dce_safe(lw[..], ls[..], i2) {
+if pv < 0 { bl[b].first = nxt; } else { ins[pv].next = enc_u32(nxt); }
+ss[5] = ss[5] + 1; ch = true;
+} else { pv = k; }
+k = nxt;
+}
+}
+return 0;
+}
+fn nopt_follow(ins: []PInst, bl: []IBlock, start: i64) -> i64 {
+let mut c: i64 = start; let mut st: i64 = 0;
+while st < 8 {
+let f: i64 = bl[c].first;
+if f >= 0 && f == bl[c].last && inst_op(ins[f]) == 18 {
+let n: i64 = dec_u32(ins[f].x0); if n == c { break; } c = n; st = st + 1;
+} else { break; }
+}
+return c;
+}
+fn nopt_cfg_clean(ins: []mut PInst, bl: []mut IBlock, ls: []mut LState, ss: []mut i64) -> i64 {
+let nb: i64 = ls[0].nblock; if nb <= 1 { return 0; }
+let mut has_m: bool = false; let mut b: i64 = 0;
+while b < nb {
+let last: i64 = bl[b].last; let mut ti: Inst = unpack_inst(ins[last]);
+if ti.op == 18 {
+let nt: i64 = nopt_follow(ins[..], bl[..], ti.target);
+if nt != ti.target { ti.target = nt; ins[last] = pack_inst(ti); ss[8] = ss[8] + 1; }
+} else if ti.op == 19 {
+let n1: i64 = nopt_follow(ins[..], bl[..], ti.target);
+let n2: i64 = nopt_follow(ins[..], bl[..], ti.target2);
+if n1 != ti.target || n2 != ti.target2 { ti.target = n1; ti.target2 = n2; ins[last] = pack_inst(ti); ss[8] = ss[8] + 1; }
+if ti.target == ti.target2 { let mut nj: Inst = mk(18, ti.pos); nj.target = ti.target; ins[last] = pack_inst(nj); ss[6] = ss[6] + 1; }
+} else if ti.op == 50 { has_m = true; }
+b = b + 1;
+}
+if has_m { return 0; }
+let mut vis: own []i64 = alloc [0; nb] else e1 { return nopt_limit(); }
+let mut wl: own []i64 = alloc [0; nb] else e2 { return nopt_limit(); }
+let mut rm: own []i64 = alloc [0; nb] else e3 { return nopt_limit(); }
+vis[0] = 1; wl[0] = 0; let mut top: i64 = 1;
+while top > 0 {
+top = top - 1; let u: i64 = wl[top]; let ti2: Inst = unpack_inst(ins[bl[u].last]);
+if ti2.op == 18 { if vis[ti2.target] == 0 { vis[ti2.target] = 1; wl[top] = ti2.target; top = top + 1; } }
+else if ti2.op == 19 {
+if vis[ti2.target] == 0 { vis[ti2.target] = 1; wl[top] = ti2.target; top = top + 1; }
+if vis[ti2.target2] == 0 { vis[ti2.target2] = 1; wl[top] = ti2.target2; top = top + 1; }
+}
+}
+let mut nn: i64 = 0; b = 0;
+while b < nb { if vis[b] == 1 { rm[b] = nn; nn = nn + 1; } else { rm[b] = 0 - 1; } b = b + 1; }
+if nn == nb { return 0; }
+b = 0;
+while b < nb {
+if vis[b] == 1 {
+let ni: i64 = rm[b]; if ni != b { bl[ni] = bl[b]; }
+let l2: i64 = bl[ni].last; let mut ti3: Inst = unpack_inst(ins[l2]);
+if ti3.op == 18 { ti3.target = rm[ti3.target]; ins[l2] = pack_inst(ti3); }
+else if ti3.op == 19 { ti3.target = rm[ti3.target]; ti3.target2 = rm[ti3.target2]; ins[l2] = pack_inst(ti3); }
+}
+b = b + 1;
+}
+ss[7] = ss[7] + (nb - nn); ls[0].nblock = nn;
+return 0;
+}
+fn nopt_scalar(ins: []mut PInst, bl: []mut IBlock, sl: []Slot, lw: []mut i64, ls: []mut LState, opt: i64, ss: []mut i64) -> i64 {
+let em: i64 = ((opt / 2) % 32) * 2;
+if em == 0 { return 0; }
+ss[0] = ss[0] + 1; ss[9] = em;
+if ls[0].nblock <= 0 { return 0; }
+if (opt / 4) % 2 == 1 { let prc: i64 = nopt_cfg_prop(mut ins[..], bl[..], sl[..], lw[..], ls[..], mut ss[..]); if prc != 0 { return prc; } }
+let mut nt1: i64 = ls[0].ntemp; if nt1 < 1 { nt1 = 1; }
+let mut ns1: i64 = ls[0].nslot; if ns1 < 1 { ns1 = 1; }
+let mut tk: own []i64 = alloc [0; nt1] else e1 { return nopt_limit(); }
+let mut tv: own []i64 = alloc [0; nt1] else e2 { return nopt_limit(); }
+let mut ta: own []i64 = alloc [0; nt1] else e3 { return nopt_limit(); }
+let mut sc: own []i64 = alloc [0; ns1] else e4 { return nopt_limit(); }
+let mut sv: own []i64 = alloc [0; ns1] else e5 { return nopt_limit(); }
+let mut st: own []i64 = alloc [0; ns1] else e6 { return nopt_limit(); }
+let mut cs_sz: i64 = 1;
+if (opt / 8) % 2 == 1 { cs_sz = 1536; }
+let mut cs: own []i64 = alloc [0; cs_sz] else e7 { return nopt_limit(); }
+let mut us_sz: i64 = 1;
+if (opt / 16) % 2 == 1 { us_sz = nt1; }
+let mut us: own []i64 = alloc [0; us_sz] else e8 { return nopt_limit(); }
+let do_dce: bool = (opt / 16) % 2 == 1;
+let mut b: i64 = 0;
+while b < ls[0].nblock {
+nopt_blk_opt(mut ins[..], bl[..], sl[..], mut lw[..], ls[..], b, opt, mut tk[..], mut tv[..], mut ta[..], mut sc[..], mut sv[..], mut st[..], mut cs[..], mut ss[..]);
+if do_dce { nopt_blk_dce(mut ins[..], mut bl[..], lw[..], ls[..], b, mut us[..], mut ss[..]); }
+b = b + 1;
+}
+if (opt / 32) % 2 == 1 { return nopt_cfg_clean(mut ins[..], mut bl[..], mut ls[..], mut ss[..]); }
+return 0;
+}
+fn nopt_scalar_report(opt: i64, ss: []i64) -> i64 {
+let tot: i64 = ss[1] + ss[2] + ss[3] + ss[4] + ss[5] + ss[6] + ss[7] + ss[8];
+write_stderr("opt pass scalar requested "); nopt_dec(((opt / 2) % 32) * 2);
+write_stderr(" executed "); nopt_dec(ss[9]);
+write_stderr(" fns "); nopt_dec(ss[0]);
+write_stderr(" folded "); nopt_dec(ss[1]);
+write_stderr(" prop "); nopt_dec(ss[2]);
+write_stderr(" copy "); nopt_dec(ss[3]);
+write_stderr(" cse "); nopt_dec(ss[4]);
+write_stderr(" dce "); nopt_dec(ss[5]);
+write_stderr(" cfg_br "); nopt_dec(ss[6]);
+write_stderr(" cfg_blk "); nopt_dec(ss[7]);
+write_stderr(" cfg_jmp "); nopt_dec(ss[8]);
+write_stderr(" total "); nopt_dec(tot);
+write_stderr("\n");
+return 0;
+}

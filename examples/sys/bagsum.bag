@@ -1,0 +1,112 @@
+// bagsum: an Adler-32 checksum and file copy tool, the B-03 consumer that is not
+// BagDoom (ADR-0028 D8 candidate). Build with --allow files,clock --module-path lib.
+// Migrated in Campaign A7.7 to adopt std::bytes, std::hash, std::io, and std::time.
+//
+// Standard input: lines `sum PATH` or `copy FROM TO` (TO is replaced).
+// Standard output, one line per request: `ADLER32 SIZE PATH` (ADLER32 in
+// decimal), `copied SIZE TO`, or `error CATEGORY PATH` (1 NOT_FOUND .. 9 IO).
+// Standard error: the elapsed milliseconds (not compared by the tests: a clock
+// reading is host-tape input). Files are read in 64 KiB chunks at increasing
+// offsets, so a file of any size needs only one chunk of memory.
+
+use std::bytes;
+use std::hash;
+use std::io;
+use std::time;
+
+fn cat(e: Sys) -> i64 {
+    match e {
+        Sys.NOT_FOUND => { return 1; }
+        Sys.DENIED => { return 2; }
+        Sys.EXISTS => { return 3; }
+        Sys.INVALID => { return 4; }
+        Sys.LIMIT => { return 5; }
+        Sys.NO_SPACE => { return 6; }
+        Sys.BROKEN => { return 7; }
+        Sys.UNSUPPORTED => { return 8; }
+        Sys.IO => { return 9; }
+    }
+}
+
+fn report_error(e: Sys, path: []u8) -> i64 {
+    write_stdout("error ");
+    let _w: i64 = io::write_i64_stdout(cat(e));
+    write_stdout(" ");
+    write_stdout(path[..]);
+    write_stdout("\n");
+    return 0;
+}
+
+// Adler-32 of the file (RFC 1950), and its size, into out[0], out[1].
+fn adler(path: []u8, chunk: []mut u8, out: []mut i64) -> i64 ! Sys {
+    let mut state: u32 = hash::adler32_init();
+    let mut off: i64 = 0;
+    loop {
+        let k: i64 = try file_read(path[..], off, mut chunk[..]);
+        if k == 0 { break; }
+        state = hash::adler32_update(state, chunk[0..k]);
+        off = off + k;
+    }
+    out[0] = state as i64;
+    out[1] = off;
+    return 0;
+}
+
+// Copies from to to (replacing it), chunk by chunk; returns the size.
+fn copy(from: []u8, to: []u8, chunk: []mut u8) -> i64 ! Sys {
+    try file_write(to[..], chunk[0..0], WriteMode.REPLACE);
+    let mut off: i64 = 0;
+    loop {
+        let k: i64 = try file_read(from[..], off, mut chunk[..]);
+        if k == 0 { break; }
+        try file_write(to[..], chunk[0..k], WriteMode.APPEND);
+        off = off + k;
+    }
+    return off;
+}
+
+fn main() -> i64 {
+    let t0: i64 = time::now_ns();
+    let mut chunk: own []u8 = alloc [0; 65536] else e0 { return 2; }
+    let mut line: [8200]u8 = [0; 8200];
+    let mut c: [1]u8 = [0];
+    let mut r: [2]i64 = [0, 0];
+    let mut failures: i64 = 0;
+    loop {
+        let mut n: i64 = 0;
+        loop {
+            if read_stdin(mut c[..]) == 0 { break; }
+            if c[0] == '\n' { break; }
+            if n < 8200 { line[n] = c[0]; n = n + 1; }
+        }
+        if n == 0 { break; }
+        if n > 4 && bytes::starts_with(line[0..n], "sum ") {
+            let ok: i64 = adler(line[4..n], mut chunk[..], mut r[..]) else e { failures = failures + 1; report_error(e, line[4..n]); continue; }
+            let _w1: i64 = io::write_i64_stdout(r[0] + ok);
+            write_stdout(" ");
+            let _w2: i64 = io::write_i64_stdout(r[1]);
+            write_stdout(" ");
+            write_stdout(line[4..n]);
+            write_stdout("\n");
+        } else {
+            if n > 5 && bytes::starts_with(line[0..n], "copy ") {
+                let sp: i64 = bytes::index_of_byte_from(line[0..n], ' ', 5);
+                if sp < 0 { failures = failures + 1; continue; }
+                let size: i64 = copy(line[5..sp], line[sp + 1..n], mut chunk[..]) else e2 { failures = failures + 1; report_error(e2, line[5..sp]); continue; }
+                write_stdout("copied ");
+                let _w3: i64 = io::write_i64_stdout(size);
+                write_stdout(" ");
+                write_stdout(line[sp + 1..n]);
+                write_stdout("\n");
+            } else {
+                failures = failures + 1;
+            }
+        }
+    }
+    drop chunk;
+    let ms: i64 = time::ns_to_ms(time::now_ns() - t0);
+    write_stderr("bagsum: ");
+    let _w4: i64 = io::write_i64_stderr(ms);
+    write_stderr(" ms\n");
+    return failures;
+}

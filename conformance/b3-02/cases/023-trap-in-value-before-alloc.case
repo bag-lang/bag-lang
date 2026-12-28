@@ -1,0 +1,16 @@
+// case: b302-023
+// expect: trap DIV_ZERO
+// spec: B3-02 §6.2
+// why: v is evaluated first and traps; no buffer exists
+// ---
+fn boom(d: i64) -> u8 {
+    return (10 / d) as u8;
+}
+fn body() -> i64 ! Alloc {
+    let b: own []u8 = try alloc [boom(0); 5];
+    return len(b);
+}
+fn main() -> i64 {
+    let r = body() else e { return 0 - (e as i64); }
+    return r;
+}

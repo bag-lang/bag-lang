@@ -1,0 +1,353 @@
+// A8 Phase I (#148): opt-in native optimization, pass `reach` (whole-program
+// function reachability and dead-function elimination). Proposed, not accepted.
+// docs/qualification/v010/a8/phase1/A8-P1-OPTIMIZER-ARCHITECTURE.md.
+//
+// The pass never runs unless the compiler's input carries the header line
+// `optimize reach`; without it (or with `optimize none`) the driver takes the
+// historical path and allocates nothing here beyond one-element placeholders.
+//
+// Input: the validated IR of every function, one function at a time (the
+// driver's pass 0 lowers and validates every function, reachable or not, so
+// checking and IR validation still cover dead code). The pass records each
+// `Call` and `CallForeign` instruction's resolved callee as an edge from the
+// current function's index (Sym.index, the identity the backend uses for its
+// code-offset table) to the callee's index. Text is never matched.
+//
+// Output: a mask over function indices, 1 for reachable. Roots: `main` (an
+// executable's entry, or an object's `<prefix>_start`), and in library output
+// every `extern "C"` export. B8-CORE has no function values, so a function's
+// address is taken only by a direct call, the entry and an export adapter
+// (61-ncode.bag nx_call, native.bag main_off, 67-nembed.bag): those are the
+// only ways a function can run. The traversal is an explicit worklist over a
+// compressed adjacency table: every function is pushed at most once.
+//
+// Failure: an edge or root outside [0, nfn) is an internal error (no image is
+// written). An allocation failure is reported as optimizer resource exhaustion
+// (exit 4): the compiler never falls back silently to unoptimized output.
+
+fn opt_reach_bit() -> i64 { return 1; }
+fn opt_constfold_bit() -> i64 { return 2; }
+fn opt_prop_bit() -> i64 { return 4; }
+fn opt_cse_bit() -> i64 { return 8; }
+fn opt_dce_bit() -> i64 { return 16; }
+fn opt_cfg_bit() -> i64 { return 32; }
+fn opt_scalar_mask() -> i64 { return 63; }  // reach | constfold | prop | cse | dce | cfg
+fn opt_compact_bit() -> i64 { return 64; }
+fn opt_regalloc_bit() -> i64 { return 128; }
+fn opt_imm_bit() -> i64 { return 256; }
+fn opt_cmpbr_bit() -> i64 { return 512; }
+fn opt_peep_bit() -> i64 { return 1024; }
+fn opt_backend_mask() -> i64 { return 2047; }  // scalar | compact | regalloc | imm | cmpbr | peep
+
+fn nopt_bit_union(a: i64, b: i64) -> i64 {
+    let mut res: i64 = a;
+    let mut bit: i64 = 1;
+    while bit <= b {
+        if (b / bit) % 2 == 1 && (res / bit) % 2 == 0 {
+            res = res + bit;
+        }
+        bit = bit * 2;
+    }
+    return res;
+}
+
+// Parses the `optimize <words>\n` header line at at[0].
+// Returns: >= 0 bitmask (0 = none), -1 if not an optimize line, -2 if malformed/unknown.
+fn nopt_parse_header(input: []u8, at: []mut i64) -> i64 {
+    let s: i64 = at[0];
+    if len(input) - s < 9 || !bytes_equal(input[s..s + 9], "optimize ") { return 0 - 1; }
+    let mut e: i64 = s + 9;
+    while e < len(input) && input[e] != '\n' { e = e + 1; }
+    if e == len(input) || e == s + 9 { return 0 - 2; }
+    let mut k: i64 = s + 9;
+    let mut mask: i64 = 0;
+    let mut saw_none: bool = false;
+    let mut saw_any: bool = false;
+    while k < e {
+        let mut w: i64 = k;
+        while w < e && input[w] != ' ' { w = w + 1; }
+        if w == k { return 0 - 2; }  // leading/double/trailing space
+        let mut bit: i64 = 0 - 1;
+        if bytes_equal(input[k..w], "none") {
+            bit = 0;
+            saw_none = true;
+        } else if bytes_equal(input[k..w], "reach") {
+            bit = opt_reach_bit();
+        } else if bytes_equal(input[k..w], "constfold") {
+            bit = opt_constfold_bit();
+        } else if bytes_equal(input[k..w], "prop") {
+            bit = opt_prop_bit();
+        } else if bytes_equal(input[k..w], "cse") {
+            bit = opt_cse_bit();
+        } else if bytes_equal(input[k..w], "dce") {
+            bit = opt_dce_bit();
+        } else if bytes_equal(input[k..w], "cfg") {
+            bit = opt_cfg_bit();
+        } else if bytes_equal(input[k..w], "scalar") {
+            bit = opt_scalar_mask();
+        } else if bytes_equal(input[k..w], "compact") {
+            bit = opt_compact_bit();
+        } else if bytes_equal(input[k..w], "regalloc") {
+            bit = opt_regalloc_bit();
+        } else if bytes_equal(input[k..w], "imm") {
+            bit = opt_imm_bit();
+        } else if bytes_equal(input[k..w], "cmpbr") {
+            bit = opt_cmpbr_bit();
+        } else if bytes_equal(input[k..w], "peep") {
+            bit = opt_peep_bit();
+        } else if bytes_equal(input[k..w], "backend") {
+            bit = opt_backend_mask();
+        }
+        if bit < 0 { return 0 - 2; }
+        if bit > 0 {
+            mask = nopt_bit_union(mask, bit);
+        }
+        saw_any = true;
+        if w == e { break; }
+        k = w + 1;
+        if k == e { return 0 - 2; }  // trailing space
+    }
+    if !saw_any { return 0 - 2; }
+    if saw_none && mask != 0 { return 0 - 2; }
+    at[0] = e + 1;
+    return mask;
+}
+
+// The driver's exit status for an optimizer allocation failure (ADR-0026 style: not a diagnostic).
+fn nopt_limit() -> i64 {
+    write_stderr("bag native: host resource exhausted: optimizer memory\n");
+    return 4;
+}
+
+fn nopt_internal(code: i64) -> i64 {
+    write_stderr("bag native: internal error: optimizer ");
+    nopt_dec(code);
+    write_stderr("\n");
+    return 5;
+}
+
+// A non-negative decimal on standard error (write_decimal writes standard output).
+fn nopt_dec(value: i64) -> i64 {
+    let mut digits: [20]u8 = [0; 20];
+    let mut current: i64 = value;
+    let mut position: i64 = 20;
+    if current <= 0 {
+        write_stderr("0");
+        return 0;
+    }
+    while current > 0 {
+        position = position - 1;
+        digits[position] = ((current % 10) as u8) + '0';
+        current = current / 10;
+    }
+    write_stderr(digits[position..20]);
+    return 0;
+}
+
+// The number of call edges in the current function's IR.
+fn nopt_count_calls(ins: []PInst, ls: []LState) -> i64 {
+    let mut n: i64 = 0;
+    let mut k: i64 = 0;
+    while k < ls[0].ninst {
+        let op: i64 = inst_op(ins[k]);
+        if op == op_call() || op == op_call_foreign() { n = n + 1; }
+        k = k + 1;
+    }
+    return n;
+}
+
+// Appends (from, callee index) for each call of the current function. eg has room (checked by the caller).
+fn nopt_record(ins: []PInst, ls: []LState, sy: []Sym, from: i64, eg: []mut i64, ne: []mut i64) -> i64 {
+    let mut k: i64 = 0;
+    while k < ls[0].ninst {
+        let op: i64 = inst_op(ins[k]);
+        if op == op_call() || op == op_call_foreign() {
+            let i: Inst = unpack_inst(ins[k]);
+            if i.callee < 0 || i.callee >= len(sy) { return 1; }
+            eg[2 * ne[0]] = from;
+            eg[2 * ne[0] + 1] = sy[i.callee].index;
+            ne[0] = ne[0] + 1;
+        }
+        k = k + 1;
+    }
+    return 0;
+}
+
+// Live-block call counting and recording (Phase II: walks reachable blocks after scalar/CFG passes).
+fn nopt_count_calls_live(ins: []PInst, bl: []IBlock, ls: []LState) -> i64 {
+    let mut n: i64 = 0;
+    let mut b: i64 = 0;
+    while b < ls[0].nblock {
+        let mut k: i64 = bl[b].first;
+        while k >= 0 {
+            let op: i64 = inst_op(ins[k]);
+            if op == op_call() || op == op_call_foreign() { n = n + 1; }
+            k = inst_next(ins[k]);
+        }
+        b = b + 1;
+    }
+    return n;
+}
+
+fn nopt_record_live(ins: []PInst, bl: []IBlock, ls: []LState, sy: []Sym, from: i64, eg: []mut i64, ne: []mut i64) -> i64 {
+    let mut b: i64 = 0;
+    while b < ls[0].nblock {
+        let mut k: i64 = bl[b].first;
+        while k >= 0 {
+            let op: i64 = inst_op(ins[k]);
+            if op == op_call() || op == op_call_foreign() {
+                let i: Inst = unpack_inst(ins[k]);
+                if i.callee < 0 || i.callee >= len(sy) { return 1; }
+                eg[2 * ne[0]] = from;
+                eg[2 * ne[0] + 1] = sy[i.callee].index;
+                ne[0] = ne[0] + 1;
+            }
+            k = inst_next(ins[k]);
+        }
+        b = b + 1;
+    }
+    return 0;
+}
+
+// The identifier at pos, on standard error.
+fn nopt_name(source: []u8, pos: i64) -> i64 {
+    write_stderr(source[pos..name_end(source[..], pos)]);
+    return 0;
+}
+
+// Marks the reachable functions in rk[0..nfn). Returns 0, or a driver exit status.
+// st receives: [0] roots, [1] defined functions, [2] retained, [3] eliminated, [4] edges.
+fn nopt_reach(source: []u8, nd: []Node, sy: []Sym, wk: []i64, cs: []CheckState, root: i64, nfn: i64,
+              library_mode: bool, eg: []i64, ne: i64, rk: []mut i64, st: []mut i64) -> i64 {
+    if nfn < 0 || len(rk) < nfn || 2 * ne > len(eg) { return nopt_internal(1); }
+    let mut deg: own []i64 = alloc [0; nfn + 1] else e1 { return nopt_limit(); }
+    let mut ne1: i64 = ne;
+    if ne1 < 1 { ne1 = 1; }
+    let mut adj: own []i64 = alloc [0; ne1] else e2 { return nopt_limit(); }
+    let mut wl: own []i64 = alloc [0; nfn + 1] else e3 { return nopt_limit(); }
+    // Out-degrees, then prefix sums: deg[v] .. deg[v + 1] is v's slice of adj.
+    let mut k: i64 = 0;
+    while k < ne {
+        let a: i64 = eg[2 * k];
+        let b: i64 = eg[2 * k + 1];
+        if a < 0 || a >= nfn || b < 0 || b >= nfn { return nopt_internal(2); }
+        deg[a + 1] = deg[a + 1] + 1;
+        k = k + 1;
+    }
+    let mut v: i64 = 0;
+    while v < nfn {
+        deg[v + 1] = deg[v + 1] + deg[v];
+        v = v + 1;
+    }
+    let mut fill: own []i64 = alloc [0; nfn + 1] else e4 { return nopt_limit(); }
+    v = 0;
+    while v <= nfn {
+        fill[v] = deg[v];
+        v = v + 1;
+    }
+    k = 0;
+    while k < ne {
+        let a2: i64 = eg[2 * k];
+        adj[fill[a2]] = eg[2 * k + 1];
+        fill[a2] = fill[a2] + 1;
+        k = k + 1;
+    }
+    v = 0;
+    while v < nfn {
+        rk[v] = 0;
+        v = v + 1;
+    }
+    // Roots, in source order.
+    let mut top: i64 = 0;
+    let mut nroots: i64 = 0;
+    let main_sym: i64 = sym_find(source[..], sy[..], wk[..], cs[..], "main");
+    let mut f: i64 = root;
+    while f >= 0 {
+        if nd[f].kind == NodeKind.IFn {
+            let s: i64 = sym_at(source[..], sy[..], wk[..], cs[..], nd[f].pos);
+            let idx: i64 = sy[s].index;
+            if idx < 0 || idx >= nfn { return nopt_internal(3); }
+            let is_root: bool = s == main_sym || (library_mode && has_flag(nd[f], f_extern_export()));
+            if is_root && rk[idx] == 0 {
+                rk[idx] = 1;
+                wl[top] = idx;
+                top = top + 1;
+                nroots = nroots + 1;
+            }
+        }
+        f = nd[f].next;
+    }
+    // The worklist: each index is pushed once, when first marked, so top <= nfn.
+    while top > 0 {
+        top = top - 1;
+        let u: i64 = wl[top];
+        let mut j: i64 = deg[u];
+        while j < deg[u + 1] {
+            let w: i64 = adj[j];
+            if rk[w] == 0 {
+                if top >= nfn { return nopt_internal(4); }
+                rk[w] = 1;
+                wl[top] = w;
+                top = top + 1;
+            }
+            j = j + 1;
+        }
+    }
+    // Statistics over defined (non-import) functions.
+    let mut defined: i64 = 0;
+    let mut kept: i64 = 0;
+    f = root;
+    while f >= 0 {
+        if nd[f].kind == NodeKind.IFn && !has_flag(nd[f], f_extern_import()) {
+            defined = defined + 1;
+            if rk[sy[sym_at(source[..], sy[..], wk[..], cs[..], nd[f].pos)].index] == 1 { kept = kept + 1; }
+        }
+        f = nd[f].next;
+    }
+    st[0] = nroots;
+    st[1] = defined;
+    st[2] = kept;
+    st[3] = defined - kept;
+    st[4] = ne;
+    return 0;
+}
+
+// The `optreport` text on standard error: a summary line, then one line per function in source order.
+// `opt fn INDEX keep|drop|root|import NAME`. It is qualification output, never part of the image.
+fn nopt_report(source: []u8, nd: []Node, sy: []Sym, wk: []i64, cs: []CheckState, root: i64, library_mode: bool,
+               rk: []i64, st: []i64) -> i64 {
+    write_stderr("opt pass reach roots ");
+    nopt_dec(st[0]);
+    write_stderr(" defined ");
+    nopt_dec(st[1]);
+    write_stderr(" retained ");
+    nopt_dec(st[2]);
+    write_stderr(" eliminated ");
+    nopt_dec(st[3]);
+    write_stderr(" edges ");
+    nopt_dec(st[4]);
+    write_stderr("\n");
+    let main_sym: i64 = sym_find(source[..], sy[..], wk[..], cs[..], "main");
+    let mut f: i64 = root;
+    while f >= 0 {
+        if nd[f].kind == NodeKind.IFn {
+            let s: i64 = sym_at(source[..], sy[..], wk[..], cs[..], nd[f].pos);
+            let idx: i64 = sy[s].index;
+            write_stderr("opt fn ");
+            nopt_dec(idx);
+            if has_flag(nd[f], f_extern_import()) {
+                if rk[idx] == 1 { write_stderr(" import-used "); } else { write_stderr(" import-unused "); }
+            } else if s == main_sym || (library_mode && has_flag(nd[f], f_extern_export())) {
+                write_stderr(" root ");
+            } else if rk[idx] == 1 {
+                write_stderr(" keep ");
+            } else {
+                write_stderr(" drop ");
+            }
+            nopt_name(source[..], nd[f].pos);
+            write_stderr("\n");
+        }
+        f = nd[f].next;
+    }
+    return 0;
+}

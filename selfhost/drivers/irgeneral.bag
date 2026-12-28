@@ -1,0 +1,158 @@
+// Driver: `bagc ir --profile general` on standard input (CI-R2 WP-B1, OD-TC-01, ADR-0026).
+//
+// A copy of drivers/ir.bag that always runs the general profile, with no in-band switch: which
+// profile applies is decided by which driver is built, never by the bytes on standard input, so
+// no input can opt itself out of the bounded limits of drivers/ir.bag. The differences from ir.bag
+// are exactly the ones drivers/native.bag makes for `profile general`: no source byte limit when
+// reading (irg_read_input) or lexing (lex_ok_general), the general parse state, `general` in the
+// check state and in the lowering state (the validator's general limits), and the 20-bit type-name
+// host limit. tools/b9/bootstrap_native.py uses it to check that native2 and native3 translate the
+// compiler's own (over 1 MiB) source to the IR `bagc ir --profile general` prints.
+
+// Lowers and prints every function, after the checks have passed.
+fn run_lower(source: []u8, nd: []mut Node, tn: []mut TName, sy: []mut Sym, wk: []i64, cs: []CheckState,
+             z: CheckSizes, root: i64, count: i64) -> i64 {
+    let nlines: i64 = count_lines(source[..]);
+    let mut lines: own []i64 = alloc [0; nlines] else e0 { return 2; }
+    line_starts(source[..], mut lines[..]);
+    let msize: i64 = 3 * z.structs + 3;
+    let mut caps: LCaps = first_caps();
+    let mut ins: own []PInst = alloc [empty_pinst(); caps.inst] else e1 { return 2; }
+    let mut bl: own []IBlock = alloc [empty_block(); caps.block] else e2 { return 2; }
+    let mut sl: own []Slot = alloc [empty_slot(); caps.slot] else e3 { return 2; }
+    let mut lw: own []i64 = alloc [0; lw_size(msize, caps)] else e4 { return 2; }
+    let mut ls: [1]LState = [make_lstate(msize, caps)];
+    ls[0].general = true;
+    let nstructs: i64 = number_items(source[..], nd[..], tn[..], mut sy[..], wk[..], cs[..], mut lw[..], root);
+    let io: bool = uses_io(source[..], nd[..], sy[..], wk[..], cs[..], count);
+    print_module_header(source[..], nd[..], tn[..], sy[..], wk[..], cs[..], lw[..], nstructs, io);
+    let mut f: i64 = root;
+    while f >= 0 {
+        if nd[f].kind == NodeKind.IFn {
+            lower_function(source[..], nd[..], tn[..], mut sy[..], wk[..], cs[..], mut ins[..], mut bl[..], mut sl[..],
+                           mut lw[..], mut ls[..], f);
+            if ls[0].err == capacity_code() {  // a larger buffer, then this function again
+                reset_uses(mut sy[..], lw[..], mut ls[..]);
+                caps = grown(caps, ls[0].err_pos);
+                drop ins;
+                drop bl;
+                drop sl;
+                drop lw;
+                let mut ins2: own []PInst = alloc [empty_pinst(); caps.inst] else e5 { return 2; }
+                let mut bl2: own []IBlock = alloc [empty_block(); caps.block] else e6 { return 2; }
+                let mut sl2: own []Slot = alloc [empty_slot(); caps.slot] else e7 { return 2; }
+                let mut lw2: own []i64 = alloc [0; lw_size(msize, caps)] else e8 { return 2; }
+                ins = ins2;
+                bl = bl2;
+                sl = sl2;
+                lw = lw2;
+                ls[0] = make_lstate(msize, caps);
+                ls[0].general = true;
+                number_items(source[..], nd[..], tn[..], mut sy[..], wk[..], cs[..], mut lw[..], root);
+                continue;
+            }
+            if ls[0].err == 0 {
+                let vrc: i64 = validate_function(source[..], nd[..], tn[..], sy[..], wk[..], cs[..], ins[..], bl[..], sl[..], mut lw[..],
+                                                 mut ls[..], nstructs, io);
+                if vrc == 0 - 2 { return 2; }
+            }
+            if ls[0].err != 0 {  // an internal error: the lowering failed or produced invalid IR
+                report_at(source[..], ls[0].err, ls[0].err_pos);
+                return 4;
+            }
+            print_function(source[..], nd[..], tn[..], sy[..], wk[..], cs[..], ins[..], bl[..], sl[..], lw[..], ls[..],
+                           lines[..], nlines);
+        }
+        f = nd[f].next;
+    }
+    return 0;
+}
+
+fn run_ir(source: []u8) -> i64 {
+    if !lex_ok_general(source[..]) {
+        return 1;
+    }
+    let counts: SourceCounts = count_source(source[..]);
+    let mut tn: own []TName = alloc [empty_tname(); counts.tnames] else e { return 2; }
+    let declared: i64 = collect_type_names(source[..], mut tn[..]);
+    let mut nd: own []Node = alloc [empty_node(); first_node_cap(counts.nodes)] else e2 { return 2; }
+    let mut st: [1]ParseState = [make_general_parse_state(source[..])];
+    st[0].tnames = declared;
+    let mut root: i64 = parse_program(source[..], mut st[..], mut nd[..], mut tn[..]);
+    if st[0].err == capacity_code() {
+        drop nd;
+        let mut all: own []Node = alloc [empty_node(); counts.tokens] else e5 { return 2; }
+        nd = all;
+        st[0] = make_general_parse_state(source[..]);
+        st[0].tnames = declared;
+        root = parse_program(source[..], mut st[..], mut nd[..], mut tn[..]);
+    }
+    if st[0].err != 0 {
+        return report_at(source[..], st[0].err, st[0].err_pos);
+    }
+    if st[0].tnames >= 1048576 {  // the 20-bit name field of a type code (20-ast.bag), as drivers/native.bag
+        write_stderr("bag ir: host resource exhausted: the program's type names exceed this compiler's type encoding\n");
+        return 4;
+    }
+    let z: CheckSizes = check_sizes(nd[..], st[0].count);
+    let mut sym_cap: i64 = 1024;
+    loop {
+        let mut cs: [1]CheckState = [make_check_state(sym_cap, z, st[0].tnames)];
+        cs[0].general = true;
+        let mut sy: own []Sym = alloc [empty_sym(); sym_cap] else e3 { return 2; }
+        let total: i64 = work_size(cs[..]);
+        let mut wk: own []i64 = alloc [0 - 1; total] else e4 { return 2; }
+        if check_all(source[..], mut nd[..], mut tn[..], mut sy[..], mut wk[..], mut cs[..], z, root) != 0 {
+            return 2;
+        }
+        if cs[0].err == capacity_code() {
+            drop sy;
+            drop wk;
+            sym_cap = sym_cap * 2;
+            continue;
+        }
+        if cs[0].err != 0 {
+            return report_at(source[..], cs[0].err, cs[0].err_pos);
+        }
+        return run_lower(source[..], mut nd[..], mut tn[..], mut sy[..], wk[..], cs[..], z, root, st[0].count);
+    }
+}
+
+fn main() -> i64 {
+    let input: own []u8 = irg_read_input() else e { return 2; }
+    return run_ir(input[..]);
+}
+
+// Standard input, read whole, with no source limit (ADR-0026: the general profile has none).
+// read_input (src/30-input.bag) stops at the bounded limit plus one byte.
+fn irg_read_input() -> own []u8 ! Alloc {
+    let mut input: own []u8 = try alloc [0; 4096];
+    let mut used: i64 = 0;
+    let mut capacity: i64 = 4096;
+    loop {
+        if used == capacity {
+            let mut larger: own []u8 = try alloc [0; capacity * 2];
+            let mut k: i64 = 0;
+            while k < used {
+                larger[k] = input[k];
+                k = k + 1;
+            }
+            drop input;
+            input = larger;
+            capacity = capacity * 2;
+        }
+        let count: i64 = read_stdin(mut input[used..capacity]);
+        if count == 0 {
+            break;
+        }
+        used = used + count;
+    }
+    let mut exact: own []u8 = try alloc [0; used];
+    let mut k: i64 = 0;
+    while k < used {
+        exact[k] = input[k];
+        k = k + 1;
+    }
+    drop input;
+    return exact;
+}

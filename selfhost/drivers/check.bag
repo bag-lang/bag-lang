@@ -1,0 +1,53 @@
+// Driver: `bagc check` on standard input.
+
+fn run_check(source: []u8) -> i64 {
+    if !lex_ok(source[..]) {
+        return 1;
+    }
+    let counts: SourceCounts = count_source(source[..]);
+    let mut tn: own []TName = alloc [empty_tname(); counts.tnames] else e { return 2; }
+    let declared: i64 = collect_type_names(source[..], mut tn[..]);
+    let mut nd: own []Node = alloc [empty_node(); first_node_cap(counts.nodes)] else e2 { return 2; }
+    let mut st: [1]ParseState = [make_parse_state(source[..])];
+    st[0].tnames = declared;
+    let mut root: i64 = parse_program(source[..], mut st[..], mut nd[..], mut tn[..]);
+    if st[0].err == capacity_code() {
+        drop nd;
+        let mut all: own []Node = alloc [empty_node(); counts.tokens] else e5 { return 2; }
+        nd = all;
+        st[0] = make_parse_state(source[..]);
+        st[0].tnames = declared;
+        root = parse_program(source[..], mut st[..], mut nd[..], mut tn[..]);
+    }
+    if st[0].err != 0 {
+        return report_at(source[..], st[0].err, st[0].err_pos);
+    }
+    let z: CheckSizes = check_sizes(nd[..], st[0].count);
+    let mut sym_cap: i64 = 1024;
+    loop {
+        let mut cs: [1]CheckState = [make_check_state(sym_cap, z, st[0].tnames)];
+        let mut sy: own []Sym = alloc [empty_sym(); sym_cap] else e3 { return 2; }
+        let total: i64 = work_size(cs[..]);
+        let mut wk: own []i64 = alloc [0 - 1; total] else e4 { return 2; }
+        if check_all(source[..], mut nd[..], mut tn[..], mut sy[..], mut wk[..], mut cs[..], z, root) != 0 {
+            return 2;
+        }
+        drop sy;
+        drop wk;
+        if cs[0].err == capacity_code() {
+            sym_cap = sym_cap * 2;
+            continue;
+        }
+        if cs[0].err != 0 {
+            return report_at(source[..], cs[0].err, cs[0].err_pos);
+        }
+        break;
+    }
+    write_stdout("ok\n");
+    return 0;
+}
+
+fn main() -> i64 {
+    let input: own []u8 = read_input() else e { return 2; }
+    return run_check(input[..]);
+}

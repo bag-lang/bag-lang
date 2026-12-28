@@ -1,0 +1,11 @@
+// case: b1-055
+// expect: reject T002
+// spec: §5.3
+// ---
+fn main() -> i64 {
+    let a = 1;
+    {
+        let a = 2;
+    }
+    return a;
+}

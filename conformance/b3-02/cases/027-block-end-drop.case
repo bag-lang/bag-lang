@@ -1,0 +1,18 @@
+// case: b302-027
+// expect: return 18000000
+// spec: B3-02 §6.3
+// why: a is dropped when its block ends, so b's 9 MB fits
+// ---
+fn body() -> i64 ! Alloc {
+    let mut t = 0;
+    {
+        let a: own []u8 = try alloc [0; 9000000];
+        t = len(a);
+    }
+    let b: own []u8 = try alloc [0; 9000000];
+    return t + len(b);
+}
+fn main() -> i64 {
+    let r = body() else e { return 0 - (e as i64); }
+    return r;
+}

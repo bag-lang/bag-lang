@@ -1,0 +1,13 @@
+// case: b10-general-size-add-past-representation
+// expect: resource
+// profile: general
+// size-bits: 64
+// exact: return 1
+// spec: proposed ADR-0026; docs/spec/B10-GENERAL.md
+// why: add reaches the same host failure as mul.
+// ---
+fn main() -> i64 {
+    let a: size = 18446744073709551615;
+    let b: size = a + 1;
+    return (b - a) as i64;
+}

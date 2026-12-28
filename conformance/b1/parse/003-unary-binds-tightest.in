@@ -1,0 +1,12 @@
+fn a() -> i64 {
+    return -2 * 3;
+}
+fn b() -> i64 {
+    return - -x;
+}
+fn c() -> bool {
+    return !p && q;
+}
+fn d() -> bool {
+    return !!p;
+}

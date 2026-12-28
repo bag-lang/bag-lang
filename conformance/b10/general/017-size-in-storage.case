@@ -1,0 +1,19 @@
+// case: b10-general-size-in-storage
+// expect: return 30
+// profile: general
+// spec: proposed ADR-0026; docs/spec/B10-GENERAL.md
+// why: size in a struct field, array element, owner element, parameter and result
+// ---
+struct P { n: size, m: i64 }
+fn twice(p: P) -> P { return P { n: p.n * 2, m: p.m }; }
+fn run() -> i64 ! Alloc {
+    let a: [2]size = [3, 4];
+    let mut b: own []size = try alloc [5; 2];
+    b[1] = a[0] + a[1];
+    let p: P = twice(P { n: b[1], m: 2 });
+    return (p.n + b[0] * p.m as size + a[1] * 1 + 2) as i64;
+}
+fn main() -> i64 {
+    let r: i64 = run() else e { return 0 - 1; }
+    return r;
+}

@@ -1,0 +1,12 @@
+// case: b302-068
+// expect: reject T013
+// spec: B3-02 B3 §5.5
+// why: owners are roots for T013
+// ---
+fn f(a: []mut u8, b: []u8) -> i64 {
+    return 0;
+}
+fn main() -> i64 {
+    let mut x: own []u8 = alloc [1; 4] else e { return 99; }
+    return f(mut x[..], x[0..1]);
+}

@@ -1,0 +1,5 @@
+// The smallest useful program: write a line, return 0.
+fn main() -> i64 {
+    write_stdout("hello, world\n");
+    return 0;
+}

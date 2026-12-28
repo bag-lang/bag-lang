@@ -1,0 +1,2 @@
+use lib;
+fn f() -> i64 { return lib::one(); }

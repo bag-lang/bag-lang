@@ -1,0 +1,6 @@
+// case: b3-112
+// expect: return 0
+// spec: B3-CORE §4.5, §7.6
+// ---
+fn f(s: []u8) -> i64 { return len(s); }
+fn main() -> i64 { let a: [0]u8 = [0; 0]; return f(a[..]); }

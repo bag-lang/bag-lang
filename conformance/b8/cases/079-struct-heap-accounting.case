@@ -1,0 +1,10 @@
+// case: b8-079
+// expect: return 1
+// spec: B8-CORE §4.3, B3-02 §6.2
+// why: N is 9 bytes (i64 + u8); 16 777 216 / 9 = 1 864 135 elements fit, one more does not
+// ---
+struct N { a: i64, b: u8 }
+fn main() -> i64 {
+    let big = alloc [N { a: 0, b: 0 }; 1864136] else e { return 1; }
+    return 0;
+}

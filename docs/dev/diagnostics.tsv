@@ -1,0 +1,62 @@
+L001	invalid character	A byte that cannot start a token, or a non-ASCII byte outside a comment. In a string, use an escape such as \xHH.
+L002	CR without LF	A carriage return not followed by a line feed. Convert the file's line ends to LF or CRLF.
+L003	_ is not a name	The single character _ cannot be a name. A call statement already discards its value.
+L004	bad integer literal	A leading zero, or 0x with no hex digit. Write 7, not 007.
+L005	unterminated string or character literal	The literal reaches the end of the line or file. Check the closing quote.
+L006	invalid escape	Valid escapes: \n \r \t \0 \\ \" \' \xHH.
+L007	bad character literal	A character literal holds exactly one element: 'a' or '\n'.
+L008	string literal too long	A string literal is at most 65536 bytes.
+L009	source too large	The whole text, with every concatenated file and library, is at most 1048576 bytes.
+P001	unexpected token	The next token cannot continue the program. Look just before this position for a missing ; or }, a trailing comma, or a ; after a let...else block.
+P002	chained comparison	Comparisons do not chain. Write a < b && b < c.
+P003	reserved word used as a name	Reserved: type effects unsafe module use pub const static extern; loop and type keywords are not names either.
+P004	nesting or count limit exceeded	Expression depth 256, block nesting 128, parameters 127, fields 1023. Use a helper function; use match instead of a long else-if chain.
+T001	unknown name	No such name, field or variant here. A let's name is visible only from the next statement.
+T002	duplicate or shadowing name	Names may not repeat or shadow any visible local, parameter or item. With a library, your name may clash with one of its names.
+T003	type mismatch	Operand types differ or a value has the wrong type (for example, an error type cannot be returned as a normal return type). There are no implicit conversions: use `as` between integer types. A slice parameter passed on to another function must be re-sliced as well: `x[..]` or `mut x[..]`.
+T004	not assignable	Add mut to the let. Parameters and for variables are not assignable; a mut slice needs a mutable source.
+T005	wrong number of arguments	The call does not match the function's parameter list.
+T006	function can reach its end	Every path must return or fail. while and for can finish, so a return must follow them.
+T007	unreachable statement	A statement follows one that always leaves the block.
+T008	integer literal out of range	The literal does not fit its type. The lowest i64 is written -9223372036854775807 - 1.
+T009	bad or missing main	A program needs exactly fn main() -> i64: no parameters, not fallible, not owned.
+T010	condition is not bool	Write a comparison: x != 0.
+T011	slice or string literal outside a call argument	A slice expression or string literal can only be a direct call argument. It cannot be stored, returned or measured.
+T013	mut slice overlaps another argument	A mut slice may not share its array with another slice argument, unless both have literal, disjoint bounds.
+T014	fallible result not handled	A fallible call or alloc must be the operand of try or the whole initialiser of let...else.
+T015	try or fail in the wrong function	The enclosing function must be fallible with the same error type. main cannot be fallible; use let...else there.
+T016	let...else block can finish	The else block must return, fail, break or continue.
+T017	bad error variant value	An error variant's value is 1 to 255, distinct within its type.
+T018	array too large	At most 65536 elements, and 524288 bytes for a local array. Use an owned buffer.
+T019	owned value not bound to a name	Bind a call result or try alloc with let before passing it. A call statement may not discard an owned result.
+T020	buffer moved, dropped, or may have been moved	Use after move or drop, double drop, or a use after a branch that may have moved it on some path. Assignment to an owner requires it to be definitely empty first.
+T021	loop changes an outer owner	A loop body must leave outer owners as it found them, or break right after a move.
+T022	buffer moved while borrowed	A buffer is moved or dropped while an earlier argument of the same call borrows it.
+T023	break or continue outside a loop	Only inside for, while or loop.
+T024	struct literal misses or repeats a field	Give every field exactly once.
+T025	struct contains itself or is too large	A struct cannot contain itself and is at most 65536 bytes. For linked data, use indices.
+T026	match not exhaustive	Cover every value or add else. A match on i64, u32 or u64 always needs else.
+T027	duplicate match pattern	Two patterns have the same value.
+T028	host service not allowed in this build	Add --allow with the service to the build: files, clock, console or window.
+M001	module not found	No file for this module in the entry file's directory, --module-path or lib/. use a::b; looks for a/b.bag.
+M002	module used twice	One module used twice in a file, or two uses with one alias. Give one another name with as.
+M003	unknown alias	The name before :: must be an alias this file declares. Add a use.
+M004	no such item in the module	The module has no item with this name.
+M005	private item	This item is private to its module. Mark it pub there.
+M006	invalid module name or reserved identifier	A module's name is lower case, [a-z][a-z0-9_]*, with no __ or trailing _, and does not start with main. No name in a module program may contain __.
+M007	main in a module	Only the entry file may declare main. Move it there and have it call the module.
+M008	a module uses itself	Delete this use: a module's own items need no alias.
+M009	too many modules	Current implementation resource cap of 4096 modules; not a general-profile semantic limit.
+F001	unsupported foreign ABI	Only extern "C" is supported in the experimental B5 C ABI.
+F002	invalid or reserved external C symbol	An extern "C" symbol must be a valid C identifier [A-Za-z_][A-Za-z0-9_]* of at most 512 bytes and must avoid main, the reserved __bag_, bag_rt_, bagffi_, and __imp_ prefixes, and (in library mode) the <lib>_init, <lib>_shutdown, <lib>_abi_version, <lib>_debug_state, and <lib>_debug_inject_fault lifecycle symbols.
+F003	duplicate external C symbol	Two extern "C" declarations resolve to the same external C symbol name.
+F004	type not eligible at C ABI boundary	Only i64, u64, u32, u16, u8, bool, extern "C" structs, and (for parameters) []u8 / []mut u8 may cross extern "C". Enums, size, own []T, and ordinary structs are rejected.
+F005	foreign import cannot be fallible	An extern "C" import declaration cannot declare a Bag-Lang error type (! E).
+F006	too many foreign parameters	An extern "C" function takes at most 12 parameters in the experimental B5 ABI.
+F007	foreign effects not allowed	Add --allow foreign to authorize extern "C" imports.
+F008	foreign import not in allowlist	Declare every imported external C symbol explicitly with --ffi-allow.
+F009	host I/O disallowed in embedded library	Embedded library builds (--library / object emission) cannot call read_stdin, write_stdout, write_stderr, or host service primitives.
+BAGLSP0001	language server context error	The language server could not build a compilation context (for example, an unreadable source or invalid bag-project.json); no compiler diagnostics ran.
+BAGLSP0002	native language server heap limit	The source or project did not fit the memory of the language server; use bagc check or bagc build instead.
+BAGLSP0003	native language server module-mode note	The language server did not analyse this module program, so nothing in the file was checked. The packaged server normally analyses modules; use bagc check or bagc build for this file.
+BAGLSP0004	native language server diagnostics truncated	The document produced more diagnostics than one publication carries (at most 128, or the publication output byte budget); the rest are not shown. Fix the reported errors or run bagc check for the full list.

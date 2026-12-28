@@ -1,0 +1,520 @@
+enum TokenKind { Kw, Ident, Int, Punct, Str, Char, Eof, Error }
+
+struct Token {
+    kind: TokenKind,
+    start: i64,
+    end: i64,
+    next: i64,
+    line: i64,
+    column: i64,
+    next_line: i64,
+    next_column: i64,
+    error_code: i64,
+    error_line: i64,
+    error_column: i64
+}
+
+struct Escape {
+    next: i64,
+    value: u8,
+    error_code: i64
+}
+
+fn make_token(kind: TokenKind, start: i64, end: i64, next: i64,
+              line: i64, column: i64, next_line: i64, next_column: i64) -> Token {
+    return Token {
+        kind: kind,
+        start: start,
+        end: end,
+        next: next,
+        line: line,
+        column: column,
+        next_line: next_line,
+        next_column: next_column,
+        error_code: 0,
+        error_line: 0,
+        error_column: 0
+    };
+}
+
+fn make_error(code: i64, next: i64, line: i64, column: i64) -> Token {
+    return Token {
+        kind: TokenKind.Error,
+        start: 0,
+        end: 0,
+        next: next,
+        line: line,
+        column: column,
+        next_line: line,
+        next_column: column,
+        error_code: code,
+        error_line: line,
+        error_column: column
+    };
+}
+
+fn is_digit(byte: u8) -> bool {
+    return byte >= '0' && byte <= '9';
+}
+
+fn is_hex(byte: u8) -> bool {
+    return is_digit(byte) || (byte >= 'a' && byte <= 'f') || (byte >= 'A' && byte <= 'F');
+}
+
+fn hex_value(byte: u8) -> i64 {
+    if byte >= '0' && byte <= '9' {
+        return (byte - '0') as i64;
+    }
+    if byte >= 'a' && byte <= 'f' {
+        return ((byte - 'a') as i64) + 10;
+    }
+    if byte >= 'A' && byte <= 'F' {
+        return ((byte - 'A') as i64) + 10;
+    }
+    return 0 - 1;
+}
+
+fn is_letter(byte: u8) -> bool {
+    return (byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z');
+}
+
+fn is_identifier_start(byte: u8) -> bool {
+    return is_letter(byte) || byte == '_';
+}
+
+fn is_identifier_continue(byte: u8) -> bool {
+    return is_identifier_start(byte) || is_digit(byte);
+}
+
+fn bytes_equal(left: []u8, right: []u8) -> bool {
+    if len(left) != len(right) {
+        return false;
+    }
+    let mut index: i64 = 0;
+    while index < len(left) {
+        if left[index] != right[index] {
+            return false;
+        }
+        index = index + 1;
+    }
+    return true;
+}
+
+fn is_keyword(word: []u8) -> bool {
+    match word[0] {
+        'a' => { return bytes_equal(word[..], "as") || bytes_equal(word[..], "alloc"); }
+        'b' => { return bytes_equal(word[..], "bool") || bytes_equal(word[..], "break"); }
+        'c' => { return bytes_equal(word[..], "continue") || bytes_equal(word[..], "const"); }
+        'd' => { return bytes_equal(word[..], "drop"); }
+        'e' => { return bytes_equal(word[..], "else") || bytes_equal(word[..], "error") ||
+                        bytes_equal(word[..], "effects") || bytes_equal(word[..], "enum") ||
+                        bytes_equal(word[..], "extern"); }
+        'f' => { return bytes_equal(word[..], "fn") || bytes_equal(word[..], "false") ||
+                        bytes_equal(word[..], "fail") || bytes_equal(word[..], "for"); }
+        'i' => { return bytes_equal(word[..], "if") || bytes_equal(word[..], "i64") ||
+                        bytes_equal(word[..], "in"); }
+        'l' => { return bytes_equal(word[..], "let") || bytes_equal(word[..], "len") ||
+                        bytes_equal(word[..], "loop"); }
+        'm' => { return bytes_equal(word[..], "mut") || bytes_equal(word[..], "match") ||
+                        bytes_equal(word[..], "module"); }
+        'o' => { return bytes_equal(word[..], "own"); }
+        'p' => { return bytes_equal(word[..], "pub"); }
+        'r' => { return bytes_equal(word[..], "return"); }
+        's' => { return bytes_equal(word[..], "struct") || bytes_equal(word[..], "static"); }
+        't' => { return bytes_equal(word[..], "true") || bytes_equal(word[..], "try") ||
+                        bytes_equal(word[..], "type"); }
+        'u' => { return bytes_equal(word[..], "u8") || bytes_equal(word[..], "u16") ||
+                        bytes_equal(word[..], "u32") || bytes_equal(word[..], "u64") ||
+                        bytes_equal(word[..], "unsafe") || bytes_equal(word[..], "use"); }
+        'w' => { return bytes_equal(word[..], "while"); }
+        else => { return false; }
+    }
+}
+
+fn scan_identifier(source: []u8, start: i64, line: i64, column: i64) -> Token {
+    let mut cursor: i64 = start + 1;
+    while cursor < len(source) && is_identifier_continue(source[cursor]) {
+        cursor = cursor + 1;
+    }
+    if cursor == start + 1 && source[start] == '_' {
+        return make_error(3, start, line, column);
+    }
+    let mut kind: TokenKind = TokenKind.Ident;
+    if is_keyword(source[start..cursor]) {
+        kind = TokenKind.Kw;
+    }
+    return make_token(kind, start, cursor, cursor, line, column, line, column + cursor - start);
+}
+
+fn scan_number(source: []u8, start: i64, line: i64, column: i64) -> Token {
+    let mut cursor: i64 = start + 1;
+    if source[start] == '0' {
+        if cursor < len(source) && source[cursor] == 'x' {
+            cursor = cursor + 1;
+            if cursor >= len(source) || !is_hex(source[cursor]) {
+                return make_error(4, start, line, column);
+            }
+            while cursor < len(source) && is_hex(source[cursor]) {
+                cursor = cursor + 1;
+            }
+        } else if cursor < len(source) && is_digit(source[cursor]) {
+            return make_error(4, start, line, column);
+        }
+    } else {
+        while cursor < len(source) && is_digit(source[cursor]) {
+            cursor = cursor + 1;
+        }
+    }
+    return make_token(TokenKind.Int, start, cursor, cursor, line, column, line, column + cursor - start);
+}
+
+fn scan_escape(source: []u8, slash: i64) -> Escape {
+    let escaped: u8 = source[slash + 1];
+    if escaped == 0 {
+        return Escape { next: slash + 1, value: 0, error_code: 6 };
+    }
+    if escaped == 'n' {
+        return Escape { next: slash + 2, value: '\n', error_code: 0 };
+    }
+    if escaped == 'r' {
+        return Escape { next: slash + 2, value: '\r', error_code: 0 };
+    }
+    if escaped == 't' {
+        return Escape { next: slash + 2, value: '\t', error_code: 0 };
+    }
+    if escaped == '0' {
+        return Escape { next: slash + 2, value: '\0', error_code: 0 };
+    }
+    if escaped == '\\' {
+        return Escape { next: slash + 2, value: '\\', error_code: 0 };
+    }
+    if escaped == '"' {
+        return Escape { next: slash + 2, value: '"', error_code: 0 };
+    }
+    if escaped == '\'' {
+        return Escape { next: slash + 2, value: '\'', error_code: 0 };
+    }
+    if escaped == 'x' {
+        if slash + 2 >= len(source) || source[slash + 2] == '\n' || source[slash + 2] == '\r' {
+            return Escape { next: slash + 1, value: 0, error_code: 5 };
+        }
+        if slash + 3 >= len(source) || source[slash + 3] == '\n' || source[slash + 3] == '\r' {
+            return Escape { next: slash + 1, value: 0, error_code: 5 };
+        }
+        let high: i64 = hex_value(source[slash + 2]);
+        let low: i64 = hex_value(source[slash + 3]);
+        if high < 0 || low < 0 {
+            return Escape { next: slash + 1, value: 0, error_code: 6 };
+        }
+        return Escape { next: slash + 4, value: (high * 16 + low) as u8, error_code: 0 };
+    }
+    return Escape { next: slash + 1, value: 0, error_code: 6 };
+}
+
+fn scan_string(source: []u8, start: i64, line: i64, column: i64, max_value_length: i64) -> Token {
+    let mut cursor: i64 = start + 1;
+    let mut current_column: i64 = column + 1;
+    let mut value_length: i64 = 0;
+    while cursor < len(source) {
+        let byte: u8 = source[cursor];
+        if byte == '"' {
+            cursor = cursor + 1;
+            current_column = current_column + 1;
+            return make_token(TokenKind.Str, start, cursor, cursor, line, column, line, current_column);
+        }
+        if byte == '\n' || byte == '\r' {
+            return make_error(5, cursor, line, column);
+        }
+        if byte == '\\' {
+            let slash: i64 = cursor;
+            let slash_column: i64 = current_column;
+            if cursor + 1 >= len(source) || source[cursor + 1] == '\n' || source[cursor + 1] == '\r' {
+                return make_error(5, cursor, line, column);
+            }
+            let escaped: Escape = scan_escape(source[..], slash);
+            if escaped.error_code == 5 {
+                return make_error(5, start, line, column);
+            }
+            if escaped.error_code == 1 {
+                return make_error(1, escaped.next, line, slash_column + escaped.next - slash);
+            }
+            if escaped.error_code != 0 {
+                return make_error(6, slash, line, slash_column);
+            }
+            cursor = escaped.next;
+            current_column = current_column + cursor - slash;
+            value_length = value_length + 1;
+            if value_length > max_value_length {
+                return make_error(8, start, line, column);
+            }
+            continue;
+        }
+        if byte < 32 || byte >= 127 {
+            return make_error(1, cursor, line, current_column);
+        }
+        cursor = cursor + 1;
+        current_column = current_column + 1;
+        value_length = value_length + 1;
+        if value_length > max_value_length {
+            return make_error(8, start, line, column);
+        }
+    }
+    return make_error(5, start, line, column);
+}
+
+fn scan_character(source: []u8, start: i64, line: i64, column: i64) -> Token {
+    let mut cursor: i64 = start + 1;
+    let mut current_column: i64 = column + 1;
+    if cursor >= len(source) || source[cursor] == '\n' || source[cursor] == '\r' {
+        return make_error(5, start, line, column);
+    }
+    if source[cursor] == 39 {
+        return make_error(7, start, line, column);
+    }
+    if source[cursor] == '\\' {
+        let slash: i64 = cursor;
+        let slash_column: i64 = current_column;
+        if cursor + 1 >= len(source) || source[cursor + 1] == '\n' || source[cursor + 1] == '\r' {
+            return make_error(5, start, line, column);
+        }
+        let escaped: Escape = scan_escape(source[..], slash);
+        if escaped.error_code == 5 {
+            return make_error(5, start, line, column);
+        }
+        if escaped.error_code == 1 {
+            return make_error(1, escaped.next, line, slash_column + escaped.next - slash);
+        }
+        if escaped.error_code != 0 {
+            return make_error(6, slash, line, slash_column);
+        }
+        cursor = escaped.next;
+        current_column = current_column + cursor - slash;
+    } else {
+        let byte: u8 = source[cursor];
+        if byte < 32 || byte >= 127 {
+            return make_error(1, cursor, line, current_column);
+        }
+        cursor = cursor + 1;
+        current_column = current_column + 1;
+    }
+    if cursor >= len(source) || source[cursor] == '\n' || source[cursor] == '\r' {
+        return make_error(5, start, line, column);
+    }
+    if source[cursor] == 0 {
+        return make_error(1, cursor, line, current_column);
+    }
+    if source[cursor] < 32 || source[cursor] >= 127 {
+        return make_error(1, cursor, line, current_column);
+    }
+    if source[cursor] != 39 {
+        return make_error(7, start, line, column);
+    }
+    cursor = cursor + 1;
+    current_column = current_column + 1;
+    return make_token(TokenKind.Char, start, cursor, cursor, line, column, line, current_column);
+}
+
+fn scan_punctuator(source: []u8, start: i64, line: i64, column: i64, byte: u8) -> Token {
+    let mut width: i64 = 1;
+    match byte {
+        '-' => { if start + 1 < len(source) && source[start + 1] == '>' { width = 2; } }
+        '=' => { if start + 1 < len(source) && (source[start + 1] == '=' || source[start + 1] == '>') { width = 2; } }
+        '!' => { if start + 1 < len(source) && source[start + 1] == '=' { width = 2; } }
+        '<' => { if start + 1 < len(source) && (source[start + 1] == '=' || source[start + 1] == '<') { width = 2; } }
+        '>' => { if start + 1 < len(source) && (source[start + 1] == '=' || source[start + 1] == '>') { width = 2; } }
+        '&' => { if start + 1 < len(source) && source[start + 1] == '&' { width = 2; } }
+        '|' => { if start + 1 < len(source) && source[start + 1] == '|' { width = 2; } }
+        '.' => { if start + 1 < len(source) && source[start + 1] == '.' { width = 2; } }
+        '(' => { }
+        ')' => { }
+        '{' => { }
+        '}' => { }
+        '[' => { }
+        ']' => { }
+        ',' => { }
+        ';' => { }
+        ':' => { }
+        '+' => { }
+        '*' => { }
+        '/' => { }
+        '%' => { }
+        '^' => { }
+        '~' => { }
+        else => { return make_error(1, start, line, column); }
+    }
+    return make_token(TokenKind.Punct, start, start + width, start + width,
+                      line, column, line, column + width);
+}
+
+// Every source is validated first (validate_source), with its profile's string limit, so
+// the scans after that have no limit to apply.
+fn next_token(source: []u8, initial: i64, initial_line: i64, initial_column: i64) -> Token {
+    return next_token_limit(source[..], initial, initial_line, initial_column, 9223372036854775807);
+}
+
+fn next_token_limit(source: []u8, initial: i64, initial_line: i64, initial_column: i64, string_limit: i64) -> Token {
+    let mut cursor: i64 = initial;
+    let mut line: i64 = initial_line;
+    let mut column: i64 = initial_column;
+    while cursor < len(source) {
+        let byte: u8 = source[cursor];
+        if byte == 0 {
+            return make_error(1, cursor, line, column);
+        }
+        if byte == ' ' || byte == '\t' {
+            cursor = cursor + 1;
+            column = column + 1;
+            continue;
+        }
+        if byte == '\n' {
+            cursor = cursor + 1;
+            line = line + 1;
+            column = 1;
+            continue;
+        }
+        if byte == '\r' {
+            if cursor + 1 >= len(source) || source[cursor + 1] != '\n' {
+                return make_error(2, cursor, line, column);
+            }
+            cursor = cursor + 2;
+            line = line + 1;
+            column = 1;
+            continue;
+        }
+        if byte == '/' && cursor + 1 < len(source) && source[cursor + 1] == '/' {
+            cursor = cursor + 2;
+            column = column + 2;
+            let mut in_comment: bool = true;
+            while in_comment && cursor < len(source) {
+                let comment_byte: u8 = source[cursor];
+                if comment_byte == 0 {
+                    return make_error(1, cursor, line, column);
+                }
+                if comment_byte == '\n' {
+                    in_comment = false;
+                } else if comment_byte == '\r' {
+                    if cursor + 1 >= len(source) || source[cursor + 1] != '\n' {
+                        return make_error(2, cursor, line, column);
+                    }
+                    in_comment = false;
+                } else {
+                    cursor = cursor + 1;
+                    column = column + 1;
+                }
+            }
+            continue;
+        }
+        break;
+    }
+
+    if cursor >= len(source) {
+        return make_token(TokenKind.Eof, cursor, cursor, cursor, line, column, line, column);
+    }
+
+    let byte: u8 = source[cursor];
+    if byte < 32 || byte >= 127 {
+        return make_error(1, cursor, line, column);
+    }
+    if is_identifier_start(byte) {
+        return scan_identifier(source[..], cursor, line, column);
+    }
+    if is_digit(byte) {
+        return scan_number(source[..], cursor, line, column);
+    }
+    if byte == '"' {
+        return scan_string(source[..], cursor, line, column, string_limit);
+    }
+    if byte == 39 {
+        return scan_character(source[..], cursor, line, column);
+    }
+    return scan_punctuator(source[..], cursor, line, column, byte);
+}
+
+fn write_decimal(value: i64) -> i64 {
+    let mut digits: [10]u8 = [0; 10];
+    let mut current: i64 = value;
+    let mut position: i64 = 10;
+    if current == 0 {
+        write_stdout("0");
+        return 0;
+    }
+    while current > 0 {
+        position = position - 1;
+        digits[position] = ((current % 10) as u8) + '0';
+        current = current / 10;
+    }
+    write_stdout(digits[position..10]);
+    return 0;
+}
+
+fn write_error(code: i64, line: i64, column: i64) -> i64 {
+    write_stdout("L00");
+    write_decimal(code);
+    write_stdout(" ");
+    write_decimal(line);
+    write_stdout(":");
+    write_decimal(column);
+    write_stdout("\n");
+    return 0;
+}
+
+fn write_token(source: []u8, token: Token) -> i64 {
+    match token.kind {
+        TokenKind.Kw => { write_stdout("KW "); }
+        TokenKind.Ident => { write_stdout("IDENT "); }
+        TokenKind.Int => { write_stdout("INT "); }
+        TokenKind.Punct => { write_stdout("PUNCT "); }
+        TokenKind.Str => { write_stdout("STR "); }
+        TokenKind.Char => { write_stdout("CHAR "); }
+        TokenKind.Eof => { write_stdout("EOF\n"); return 0; }
+        TokenKind.Error => { write_error(token.error_code, token.error_line, token.error_column); return 1; }
+    }
+    write_stdout(source[token.start..token.end]);
+    write_stdout("\n");
+    return 0;
+}
+
+fn validate_source(source: []u8) -> Token {
+    return validate_source_limit(source[..], 65536);  // B8-CORE §2.2 (L008)
+}
+
+fn validate_source_limit(source: []u8, string_limit: i64) -> Token {
+    let mut cursor: i64 = 0;
+    let mut line: i64 = 1;
+    let mut column: i64 = 1;
+    while true {
+        let token: Token = next_token_limit(source[..], cursor, line, column, string_limit);
+        if token.kind == TokenKind.Error || token.kind == TokenKind.Eof {
+            return token;
+        }
+        cursor = token.next;
+        line = token.next_line;
+        column = token.next_column;
+    }
+    return make_token(TokenKind.Eof, cursor, cursor, cursor, line, column, line, column);
+}
+
+fn lex_source(source: []u8) -> i64 {
+    let first_pass: Token = validate_source(source[..]);
+    if first_pass.kind == TokenKind.Error {
+        write_token(source[..], first_pass);
+        return 1;
+    }
+    let mut cursor: i64 = 0;
+    let mut line: i64 = 1;
+    let mut column: i64 = 1;
+    let mut done: bool = false;
+    while !done {
+        let token: Token = next_token_limit(source[..], cursor, line, column, 65536);
+        if token.kind == TokenKind.Eof {
+            write_token(source[..], token);
+            done = true;
+        } else {
+            write_token(source[..], token);
+            cursor = token.next;
+            line = token.next_line;
+            column = token.next_column;
+        }
+    }
+    return 0;
+}

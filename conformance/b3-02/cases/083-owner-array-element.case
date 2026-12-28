@@ -1,0 +1,9 @@
+// case: b302-083
+// expect: reject P001
+// spec: B3-02 §4.2
+// why: an array element is a scalar (grammar)
+// ---
+fn main() -> i64 {
+    let a: [2]own []u8 = [0, 0];
+    return 0;
+}

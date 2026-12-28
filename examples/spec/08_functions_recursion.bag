@@ -1,0 +1,12 @@
+// SPEC-07: Functions and bounded recursion within 1,000 call depth
+fn sum_down(n: i64) -> i64 {
+    if n <= 0 { return 0; }
+    return n + sum_down(n - 1);
+}
+
+fn main() -> i64 {
+    if sum_down(100) == 5050 {
+        return 0;
+    }
+    return 1;
+}

@@ -1,0 +1,45 @@
+// Count bytes, lines and words on standard input, printing `lines words bytes`.
+// Numbers are printed by hand: the language has no formatted output (see lib/util).
+fn print_i64(v: i64) -> i64 {
+    let mut d: [24]u8 = [0; 24];
+    let mut k: i64 = 24;
+    let mut n: i64 = v;
+    if n == 0 {
+        k = 23;
+        d[23] = '0';
+    }
+    while n > 0 {
+        k = k - 1;
+        d[k] = ((n % 10) + 48) as u8;
+        n = n / 10;
+    }
+    write_stdout(d[k..24]);
+    return 0;
+}
+
+fn main() -> i64 {
+    let mut b: [4096]u8 = [0; 4096];
+    let mut lines: i64 = 0;
+    let mut words: i64 = 0;
+    let mut bytes: i64 = 0;
+    let mut in_word: bool = false;
+    loop {
+        let n: i64 = read_stdin(mut b[..]);
+        if n == 0 { break; }
+        bytes = bytes + n;
+        for i in 0..n {
+            let c: u8 = b[i];
+            if c == '\n' { lines = lines + 1; }
+            let space: bool = c == ' ' || c == '\t' || c == '\n' || c == '\r';
+            if !space && !in_word { words = words + 1; }
+            in_word = !space;
+        }
+    }
+    print_i64(lines);
+    write_stdout(" ");
+    print_i64(words);
+    write_stdout(" ");
+    print_i64(bytes);
+    write_stdout("\n");
+    return 0;
+}

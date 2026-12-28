@@ -1,0 +1,14 @@
+// case: b302-007
+// expect: return 3
+// spec: B3-02 §5.3
+// why: x = x: the move kills x, the assignment revives it
+// ---
+fn body() -> i64 ! Alloc {
+    let mut x = try alloc [3; 1];
+    x = x;
+    return x[0];
+}
+fn main() -> i64 {
+    let r = body() else e { return 0 - (e as i64); }
+    return r;
+}

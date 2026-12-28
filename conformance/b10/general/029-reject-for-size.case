@@ -1,0 +1,11 @@
+// case: b10-general-reject-for-size
+// expect: reject T003
+// profile: general
+// spec: proposed ADR-0026; docs/spec/B10-GENERAL.md
+// why: a for range stays i64
+// ---
+fn main() -> i64 {
+    let n: size = 3;
+    for i in 0..n { return i; }
+    return 0;
+}

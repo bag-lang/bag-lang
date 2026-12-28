@@ -1,0 +1,9 @@
+// case: b1-008
+// expect: return 42
+// spec: §6.2 §7.8
+// ---
+fn main() -> i64 {
+    let mut x = 1;
+    x = x + 41;
+    return x;
+}

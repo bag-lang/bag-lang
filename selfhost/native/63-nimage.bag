@@ -1,0 +1,504 @@
+// B9 native backend: the executable image (ADR-0025). The compiler writes the
+// whole file itself, so no assembler or linker runs: a static ELF64 executable
+// for x86_64-linux, or a PE32+ console executable importing kernel32.dll for
+// x86_64-windows. Neither has a timestamp, a build id or any other value that
+// changes between runs: the same input gives the same bytes.
+//
+// Text: the runtime (62-nrt.bag) at offset 0, then each function at a multiple
+// of 16. Read-only data (the runtime messages, then the string literals)
+// follows the text in the same mapping. The writable data (bss) is separate.
+
+fn elf_base() -> i64 { return 4194304; }       // 0x400000
+fn elf_text_off() -> i64 { return 256; }
+fn pe_base() -> i64 { return 5368709120; }     // 0x140000000
+fn pe_text_rva() -> i64 { return 4096; }
+fn pe_file_align() -> i64 { return 512; }
+fn pe_sect_align() -> i64 { return 4096; }
+
+struct NImage {
+    text_size: i64,   // runtime and functions, a multiple of 16
+    rdata_size: i64,
+    file_size: i64,   // ELF: the file; PE: the raw .text size
+    idata_rva: i64,
+    bss_rva: i64,
+    image_size: i64,
+    sys: i64          // B-03: the allowed host services (the import list and bss size depend on them)
+}
+
+// ---- bytes on standard output ----
+
+fn nx_w(v: i64) -> i64 {
+    let mut b: [1]u8 = [0];
+    b[0] = (((v % 256) + 256) % 256) as u8;
+    write_stdout(b[0..1]);
+    return 0;
+}
+
+fn nx_wn(v: i64, n: i64) -> i64 {
+    let mut u: i64 = v;
+    let mut k: i64 = 0;
+    let mut b: [8]u8 = [0; 8];
+    while k < n {  // little-endian; v is never negative here
+        b[k] = (u % 256) as u8;
+        u = u / 256;
+        k = k + 1;
+    }
+    write_stdout(b[0..n]);
+    return 0;
+}
+
+fn nx_fill_bytes(n: i64, v: u8) -> i64 {
+    let z: [64]u8 = [v; 64];
+    let mut left: i64 = n;
+    while left > 0 {
+        let mut k: i64 = left;
+        if k > 64 { k = 64; }
+        write_stdout(z[0..k]);
+        left = left - k;
+    }
+    return 0;
+}
+
+// ---- layout ----
+
+fn nx_text_va(target: i64) -> i64 {
+    if target == 1 { return pe_base() + pe_text_rva(); }
+    return elf_base() + elf_text_off();
+}
+
+// Places rdata and bss once the text and rdata sizes are known; sets g's addresses.
+// Import-only bit 16 selects VirtualFree for the general allocator. It is not a host capability.
+fn nx_import_sys(g: []NG) -> i64 {
+    let base: i64 = g[0].sys % 16;
+    if g[0].general || g[0].embed { return base + 16; }  // VirtualFree: general buffers; library shutdown
+    return base;
+}
+
+fn nx_place_image(g: []mut NG, text_size: i64, rdata_size: i64) -> NImage {
+    let tr: i64 = text_size + rdata_size;
+    if g[0].target == 1 {
+        let raw: i64 = nx_round(tr, pe_file_align());
+        let idata: i64 = nx_round(pe_text_rva() + tr, pe_sect_align());
+        let bss: i64 = nx_round(idata + nx_idata_size(nx_import_sys(g[..])), pe_sect_align());
+        g[0].rdata_va = g[0].text_va + text_size;
+        g[0].idata_va = pe_base() + idata;
+        g[0].bss_va = pe_base() + bss;
+        return NImage { text_size: text_size, rdata_size: rdata_size, file_size: raw, idata_rva: idata, bss_rva: bss,
+                        image_size: nx_round(bss + bss_size_of(g[0].sys, 1), pe_sect_align()), sys: nx_import_sys(g[..]) };
+    }
+    let file: i64 = elf_text_off() + tr;
+    g[0].rdata_va = g[0].text_va + text_size;
+    g[0].idata_va = 0;
+    g[0].bss_va = nx_round(elf_base() + file, 4096);
+    return NImage { text_size: text_size, rdata_size: rdata_size, file_size: file, idata_rva: 0, bss_rva: 0,
+                    image_size: 0, sys: nx_import_sys(g[..]) };
+}
+
+// ---- ELF64 ----
+
+fn nx_phdr(kind: i64, flags: i64, off: i64, va: i64, filesz: i64, memsz: i64, align: i64) -> i64 {
+    nx_wn(kind, 4);
+    nx_wn(flags, 4);
+    nx_wn(off, 8);
+    nx_wn(va, 8);
+    nx_wn(va, 8);
+    nx_wn(filesz, 8);
+    nx_wn(memsz, 8);
+    nx_wn(align, 8);
+    return 0;
+}
+
+fn nx_elf_headers(g: []NG, im: NImage) -> i64 {
+    nx_w(127);
+    write_stdout("ELF");
+    nx_w(2);    // ELFCLASS64
+    nx_w(1);    // little-endian
+    nx_w(1);    // EV_CURRENT
+    nx_fill_bytes(9, 0);
+    nx_wn(2, 2);     // ET_EXEC
+    nx_wn(62, 2);    // EM_X86_64
+    nx_wn(1, 4);
+    nx_wn(g[0].text_va, 8);  // the runtime's entry is the first byte of the text
+    nx_wn(64, 8);    // program headers
+    nx_wn(0, 8);     // no section headers
+    nx_wn(0, 4);
+    nx_wn(64, 2);
+    nx_wn(56, 2);
+    nx_wn(3, 2);
+    nx_wn(64, 2);
+    nx_wn(0, 2);
+    nx_wn(0, 2);
+    nx_phdr(1, 5, 0, elf_base(), im.file_size, im.file_size, 4096);    // PT_LOAD R+X: headers, text, rdata
+    nx_phdr(1, 6, 0, g[0].bss_va, 0, bss_size_of(g[0].sys, 0), 4096);               // PT_LOAD R+W: bss
+    nx_phdr(1685382481, 6, 0, 0, 0, 0, 16);                            // PT_GNU_STACK: not executable
+    nx_fill_bytes(elf_text_off() - 64 - 3 * 56, 0);
+    return 0;
+}
+
+// ---- PE32+ ----
+
+// Import names: their hint/name entry's length (2-byte hint, name, NUL, padded to even), written when w.
+fn nx_imp_do(s: []u8, w: bool) -> i64 {
+    let n: i64 = 2 + len(s) + 1 + (len(s) + 1) % 2;
+    if w {
+        nx_wn(0, 2);
+        write_stdout(s[..]);
+        nx_fill_bytes(n - 2 - len(s), 0);
+    }
+    return n;
+}
+
+// Import id: 0-5 always; B-03 (B8-CORE §4.9, ADR-0028 §6.2 option A), only when the service is
+// allowed: 6-11 files (11 also window), 12-14 clock, 15-20 console, 21 window: KERNEL32.dll;
+// B-04: 22-32 USER32.dll and 33 GDI32.dll, window only. #118, window only: 35-37 KERNEL32.dll and
+// 38 USER32.dll; Q2, window only: 39 USER32.dll. nx_imp_order keeps each DLL's entries together.
+fn nx_imp_name(id: i64, w: bool) -> i64 {
+    match id {
+        0 => { return nx_imp_do("GetStdHandle", w); }
+        1 => { return nx_imp_do("WriteFile", w); }
+        2 => { return nx_imp_do("ReadFile", w); }
+        3 => { return nx_imp_do("ExitProcess", w); }
+        4 => { return nx_imp_do("VirtualAlloc", w); }
+        5 => { return nx_imp_do("GetLastError", w); }
+        6 => { return nx_imp_do("CreateFileW", w); }
+        7 => { return nx_imp_do("CloseHandle", w); }
+        8 => { return nx_imp_do("SetFilePointerEx", w); }
+        9 => { return nx_imp_do("GetFileAttributesExW", w); }
+        10 => { return nx_imp_do("GetFileAttributesW", w); }
+        11 => { return nx_imp_do("MultiByteToWideChar", w); }
+        12 => { return nx_imp_do("QueryPerformanceCounter", w); }
+        13 => { return nx_imp_do("QueryPerformanceFrequency", w); }
+        14 => { return nx_imp_do("Sleep", w); }
+        15 => { return nx_imp_do("GetConsoleMode", w); }
+        16 => { return nx_imp_do("SetConsoleMode", w); }
+        17 => { return nx_imp_do("GetNumberOfConsoleInputEvents", w); }
+        18 => { return nx_imp_do("ReadConsoleInputW", w); }
+        19 => { return nx_imp_do("GetFileType", w); }
+        20 => { return nx_imp_do("PeekNamedPipe", w); }
+        21 => { return nx_imp_do("GetModuleHandleW", w); }
+        22 => { return nx_imp_do("RegisterClassExW", w); }
+        23 => { return nx_imp_do("CreateWindowExW", w); }
+        24 => { return nx_imp_do("DefWindowProcW", w); }
+        25 => { return nx_imp_do("PeekMessageW", w); }
+        26 => { return nx_imp_do("DispatchMessageW", w); }
+        27 => { return nx_imp_do("DestroyWindow", w); }
+        28 => { return nx_imp_do("AdjustWindowRect", w); }
+        29 => { return nx_imp_do("GetDC", w); }
+        30 => { return nx_imp_do("ReleaseDC", w); }
+        31 => { return nx_imp_do("LoadCursorW", w); }
+        32 => { return nx_imp_do("GetClientRect", w); }
+        33 => { return nx_imp_do("StretchDIBits", w); }
+        35 => { return nx_imp_do("ConvertThreadToFiber", w); }
+        36 => { return nx_imp_do("CreateFiber", w); }
+        37 => { return nx_imp_do("SwitchToFiber", w); }
+        38 => { return nx_imp_do("SetTimer", w); }
+        39 => { return nx_imp_do("SystemParametersInfoW", w); }
+        40 => { return nx_imp_do("GetFullPathNameW", w); }   // W5 (D-40), files: KERNEL32.dll
+        else => { return nx_imp_do("VirtualFree", w); }
+    }
+}
+
+fn nx_imp_ids() -> i64 { return 41; }
+
+fn nx_imp_service(id: i64) -> i64 {
+    if id == 40 { return 1; }
+    if id == 34 { return 16; }
+    if id < 6 { return 0; }
+    if id < 11 { return 1; }
+    if id == 11 { return 9; }  // files or window
+    if id < 15 { return 2; }
+    if id < 21 { return 4; }
+    return 8;
+}
+
+fn nx_imp_used(sys: i64, id: i64) -> bool {
+    let s: i64 = nx_imp_service(id);
+    if s == 9 { return (sys / 1) % 2 == 1 || (sys / 8) % 2 == 1; }
+    return s == 0 || (sys / s) % 2 == 1;
+}
+
+// The DLL of import id: 0 KERNEL32.dll, 1 USER32.dll, 2 GDI32.dll.
+fn nx_imp_dll(id: i64) -> i64 {
+    if id == 38 || id == 39 { return 1; }
+    if id >= 34 { return 0; }
+    if id < 22 { return 0; }
+    if id < 33 { return 1; }
+    return 2;
+}
+
+fn nx_dll_used(sys: i64, d: i64) -> bool {
+    return d == 0 || (sys / 8) % 2 == 1;
+}
+
+fn nx_dll_count(sys: i64) -> i64 {
+    if (sys / 8) % 2 == 1 { return 3; }
+    return 1;
+}
+
+fn nx_dll_name(d: i64, w: bool) -> i64 {
+    match d {
+        0 => {
+            if w { write_stdout("KERNEL32.dll"); nx_fill_bytes(1, 0); }
+            return 13;
+        }
+        1 => {
+            if w { write_stdout("USER32.dll"); nx_fill_bytes(1, 0); }
+            return 11;
+        }
+        else => {
+            if w { write_stdout("GDI32.dll"); nx_fill_bytes(1, 0); }
+            return 10;
+        }
+    }
+}
+
+// Keep stable service ids while placing general VirtualFree and the fibers before USER32, and
+// SetTimer and SystemParametersInfoW before GDI32. Order: 0-21, 34, 35-37, 22-32, 38, 39, 33.
+// W5: id 40 (KERNEL32) at order 26, so that KERNEL32's entries stay together; USER32 and GDI32
+// follow one later.
+fn nx_imp_order_id(order: i64) -> i64 {
+    if order == 22 { return 34; }
+    if order >= 23 && order < 26 { return order + 12; }
+    if order == 26 { return 40; }
+    if order >= 27 && order < 38 { return order - 5; }
+    if order == 38 { return 38; }
+    if order == 39 { return 39; }
+    if order == 40 { return 33; }
+    return order;
+}
+
+fn nx_imp_order(id: i64) -> i64 {
+    if id == 34 { return 22; }
+    if id >= 35 && id < 38 { return id - 12; }
+    if id == 40 { return 26; }
+    if id >= 22 && id < 33 { return id + 5; }
+    if id == 38 { return 38; }
+    if id == 39 { return 39; }
+    if id == 33 { return 40; }
+    return id;
+}
+
+fn nx_imp_id(sys: i64, k: i64) -> i64 {
+    let mut order: i64 = 0;
+    let mut n: i64 = 0 - 1;
+    loop {
+        let id: i64 = nx_imp_order_id(order);
+        if nx_imp_used(sys, id) {
+            n = n + 1;
+            if n == k { return id; }
+        }
+        order = order + 1;
+    }
+}
+
+fn nx_imp_before(sys: i64, id: i64) -> i64 {
+    let mut n: i64 = 0;
+    let mut order: i64 = 0;
+    while order < nx_imp_order(id) {
+        if nx_imp_used(sys, nx_imp_order_id(order)) { n = n + 1; }
+        order = order + 1;
+    }
+    return n;
+}
+
+// The position of import `id` in the lookup and address tables: each DLL's entries end with a 0.
+fn nx_imp_slot(sys: i64, id: i64) -> i64 {
+    return nx_imp_before(sys, id) + nx_imp_dll(id);
+}
+
+fn nx_imp(sys: i64, k: i64, w: bool) -> i64 {
+    return nx_imp_name(nx_imp_id(sys, k), w);
+}
+
+fn nx_imp_count(sys: i64) -> i64 { return nx_imp_before(sys, nx_imp_ids()); }
+
+// The table entries, terminators included.
+fn nx_thunks(sys: i64) -> i64 { return nx_imp_count(sys) + nx_dll_count(sys); }
+
+// .idata: the directory (20 bytes per DLL and a null entry), the lookup table, the address table
+// (IAT), the hint/name entries, the DLL names. One DLL: the layout of B9 (directory 40 bytes).
+fn nx_dir_size(sys: i64) -> i64 { return 20 * (nx_dll_count(sys) + 1); }
+
+fn nx_iat_off(sys: i64) -> i64 { return nx_dir_size(sys) + 8 * nx_thunks(sys); }
+
+fn nx_imp_off(sys: i64, k: i64) -> i64 {
+    let mut off: i64 = nx_dir_size(sys) + 16 * nx_thunks(sys);
+    let mut j: i64 = 0;
+    while j < k {
+        off = off + nx_imp(sys, j, false);
+        j = j + 1;
+    }
+    return off;
+}
+
+fn nx_dll_off(sys: i64, d: i64) -> i64 {
+    let mut off: i64 = nx_imp_off(sys, nx_imp_count(sys));
+    let mut j: i64 = 0;
+    while j < d {
+        off = off + nx_dll_name(j, false);
+        j = j + 1;
+    }
+    return off;
+}
+
+fn nx_idata_size(sys: i64) -> i64 {
+    return nx_round(nx_dll_off(sys, nx_dll_count(sys)), 4);
+}
+
+// The table position of DLL d's first entry.
+fn nx_dll_first(sys: i64, d: i64) -> i64 {
+    let mut id: i64 = 0;
+    while nx_imp_dll(id) < d {
+        id = id + 1;
+    }
+    return nx_imp_slot(sys, id);
+}
+
+fn nx_section(name: []u8, vsize: i64, rva: i64, raw: i64, ptr: i64, flags: i64) -> i64 {
+    write_stdout(name[..]);
+    nx_fill_bytes(8 - len(name), 0);
+    nx_wn(vsize, 4);
+    nx_wn(rva, 4);
+    nx_wn(raw, 4);
+    nx_wn(ptr, 4);
+    nx_fill_bytes(12, 0);
+    nx_wn(flags, 4);
+    return 0;
+}
+
+fn nx_pe_headers(g: []NG, im: NImage) -> i64 {
+    let idraw: i64 = nx_round(nx_idata_size(im.sys), pe_file_align());
+    write_stdout("MZ");
+    nx_fill_bytes(58, 0);
+    nx_wn(64, 4);           // e_lfanew
+    write_stdout("PE");
+    nx_wn(0, 2);
+    nx_wn(34404, 2);        // IMAGE_FILE_MACHINE_AMD64
+    nx_wn(3, 2);            // sections
+    nx_wn(0, 4);            // no timestamp
+    nx_wn(0, 4);
+    nx_wn(0, 4);
+    nx_wn(240, 2);          // optional header size
+    nx_wn(34, 2);           // EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE. Not RELOCS_STRIPPED: the code is RIP-relative, so no base relocation is needed and mandatory ASLR can move the image
+    nx_wn(523, 2);          // PE32+
+    nx_wn(0, 2);
+    nx_wn(im.file_size, 4);
+    nx_wn(idraw, 4);
+    nx_wn(nx_round(bss_size_of(im.sys, 1), pe_sect_align()), 4);
+    nx_wn(pe_text_rva(), 4);  // entry: the runtime's start
+    nx_wn(pe_text_rva(), 4);
+    nx_wn(pe_base(), 8);
+    nx_wn(pe_sect_align(), 4);
+    nx_wn(pe_file_align(), 4);
+    nx_wn(6, 2);
+    nx_wn(0, 2);
+    nx_wn(0, 4);
+    nx_wn(6, 2);
+    nx_wn(0, 2);
+    nx_wn(0, 4);
+    nx_wn(im.image_size, 4);
+    nx_wn(pe_file_align(), 4);  // headers
+    nx_wn(0, 4);                // no checksum
+    nx_wn(3, 2);                // IMAGE_SUBSYSTEM_WINDOWS_CUI
+    nx_wn(33024, 2);            // NX_COMPAT | TERMINAL_SERVER_AWARE (fixed base, no ASLR)
+    nx_wn(1048576, 8);
+    nx_wn(65536, 8);
+    nx_wn(1048576, 8);
+    nx_wn(4096, 8);
+    nx_wn(0, 4);
+    nx_wn(16, 4);
+    let mut d: i64 = 0;
+    while d < 16 {
+        if d == 1 {
+            nx_wn(im.idata_rva, 4);
+            nx_wn(nx_dir_size(im.sys), 4);
+        } else if d == 12 {
+            nx_wn(im.idata_rva + nx_iat_off(im.sys), 4);
+            nx_wn(8 * nx_thunks(im.sys), 4);
+        } else {
+            nx_wn(0, 8);
+        }
+        d = d + 1;
+    }
+    nx_section(".text", im.text_size + im.rdata_size, pe_text_rva(), im.file_size, pe_file_align(), 1610612768);
+    nx_section(".idata", nx_idata_size(im.sys), im.idata_rva, idraw, pe_file_align() + im.file_size, 3221225536);
+    nx_section(".bss", bss_size_of(im.sys, 1), im.bss_rva, 0, 0, 3221225600);
+    nx_fill_bytes(pe_file_align() - (64 + 4 + 20 + 240 + 3 * 40), 0);
+    return 0;
+}
+
+// The import directory, lookup table, address table, names and the DLL names.
+fn nx_pe_idata(im: NImage) -> i64 {
+    let r: i64 = im.idata_rva;
+    let sys: i64 = im.sys;
+    let mut d: i64 = 0;
+    while d < nx_dll_count(sys) {
+        nx_wn(r + nx_dir_size(sys) + 8 * nx_dll_first(sys, d), 4);
+        nx_wn(0, 4);
+        nx_wn(0, 4);
+        nx_wn(r + nx_dll_off(sys, d), 4);
+        nx_wn(r + nx_iat_off(sys) + 8 * nx_dll_first(sys, d), 4);
+        d = d + 1;
+    }
+    nx_fill_bytes(20, 0);
+    let mut table: i64 = 0;
+    while table < 2 {
+        let mut k: i64 = 0;
+        while k < nx_imp_count(sys) {
+            nx_wn(r + nx_imp_off(sys, k), 8);
+            let id: i64 = nx_imp_id(sys, k);
+            if k + 1 == nx_imp_count(sys) {
+                nx_wn(0, 8);  // the end of the last DLL's entries
+            } else if nx_imp_dll(nx_imp_id(sys, k + 1)) != nx_imp_dll(id) {
+                nx_wn(0, 8);  // the end of this DLL's entries
+            }
+            k = k + 1;
+        }
+        table = table + 1;
+    }
+    let mut k2: i64 = 0;
+    while k2 < nx_imp_count(sys) {
+        nx_imp(sys, k2, true);
+        k2 = k2 + 1;
+    }
+    let mut d2: i64 = 0;
+    while d2 < nx_dll_count(sys) {
+        nx_dll_name(d2, true);
+        d2 = d2 + 1;
+    }
+    nx_fill_bytes(nx_idata_size(sys) - nx_dll_off(sys, nx_dll_count(sys)), 0);
+    nx_fill_bytes(nx_round(nx_idata_size(sys), pe_file_align()) - nx_idata_size(sys), 0);
+    return 0;
+}
+
+// ---- read-only data ----
+
+fn nx_rdata(source: []u8, ek: []i64, es: []EState, g: []NG) -> i64 {
+    let mut m: i64 = 0;
+    while m < nx_msgs(g[..]) {
+        nx_msg(m, true);
+        m = m + 1;
+    }
+    let mut n: i64 = 0;
+    while n < es[0].nstrings {
+        let mut k: i64 = ek[es[0].l0 + n] + 1;
+        while source[k] != '"' {
+            let x: Escape = str_byte(source[..], k);
+            nx_w(x.value as i64);
+            k = x.next;
+        }
+        n = n + 1;
+    }
+    return 0;
+}
+
+fn nx_rdata_size(source: []u8, ek: []i64, es: []EState, nm: []mut i64, g: []NG) -> i64 {
+    let mut off: i64 = nx_msg_off(nx_msgs(g[..]));
+    let mut n: i64 = 0;
+    while n < es[0].nstrings {
+        nm[g[0].so0 + n] = off;
+        off = off + str_len(source[..], ek[es[0].l0 + n]);
+        n = n + 1;
+    }
+    return off;
+}

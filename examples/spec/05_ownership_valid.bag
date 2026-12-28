@@ -1,0 +1,26 @@
+// SPEC-08: Valid owned buffer allocation, call-scoped mutable borrow, move, and drop
+fn fill_seq(xs: []mut u8) -> i64 {
+    for i in 0..len(xs) {
+        xs[i] = (i as u8) + 1;
+    }
+    return len(xs);
+}
+
+fn consume_sum(buf: own []u8) -> i64 {
+    let mut s: i64 = 0;
+    for i in 0..len(buf) {
+        s = s + (buf[i] as i64);
+    }
+    drop buf;
+    return s;
+}
+
+fn main() -> i64 {
+    let mut b: own []u8 = alloc [0 as u8; 4] else _e { return 2; }
+    let _n: i64 = fill_seq(mut b[..]);
+    let total: i64 = consume_sum(b);
+    if total == 10 {
+        return 0;
+    }
+    return 1;
+}

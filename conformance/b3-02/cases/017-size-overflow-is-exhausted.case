@@ -1,0 +1,13 @@
+// case: b302-017
+// expect: return -1
+// spec: B3-02 §6.2
+// why: 2^61 x 8 bytes = 2^64 bytes > H: EXHAUSTED (a 64-bit wrap would give 0)
+// ---
+fn body() -> i64 ! Alloc {
+    let b: own []u64 = try alloc [0; 2305843009213693952];
+    return len(b);
+}
+fn main() -> i64 {
+    let r = body() else e { return 0 - (e as i64); }
+    return r;
+}

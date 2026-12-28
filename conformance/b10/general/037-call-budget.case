@@ -1,0 +1,9 @@
+// case: b10-general-call-budget
+// expect: resource
+// profile: general
+// call-budget: 100
+// spec: proposed ADR-0026; docs/spec/B10-GENERAL.md
+// why: one call past an injected budget of active calls is a resource failure, never STACK_LIMIT.
+// ---
+fn down(n: i64) -> i64 { if n == 0 { return 0; } return 1 + down(n - 1); }
+fn main() -> i64 { return down(99); }

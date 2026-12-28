@@ -1,0 +1,6 @@
+// case: b8-003
+// expect: return 5
+// spec: B8-CORE §7.1
+// why: break ends the loop when i reaches 5
+// ---
+fn main() -> i64 { let mut i: i64 = 0; loop { if i == 5 { break; } i = i + 1; } return i; }

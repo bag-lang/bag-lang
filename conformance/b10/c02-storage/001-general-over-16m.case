@@ -1,0 +1,18 @@
+// case: b10-c02-general-over-16m
+// expect: return 8
+// spec: proposed ADR-0026 §6; B3-02-OWNERSHIP §6.1
+// why: grow an owned buffer from just below to just above 16 MiB, copy the live element, then drop and replace the old owner.
+// ---
+fn main() -> i64 {
+    let mut data: own []u8 = alloc [0; 8388609] else e {
+        match e { Alloc.EXHAUSTED => { return 42; } }
+    }
+    data[0] = 7;
+    let mut grown: own []u8 = alloc [0; 16777218] else e2 {
+        match e2 { Alloc.EXHAUSTED => { return data[0] as i64; } }
+    }
+    grown[0] = data[0] + 1;
+    drop data;
+    data = grown;
+    return data[0] as i64;
+}

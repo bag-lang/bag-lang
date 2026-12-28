@@ -1,0 +1,8 @@
+// case: b3-125
+// expect: return 3
+// spec: B3-CORE §7.7
+// ---
+error E { A = 3 }
+fn g() -> i64 ! E { fail E.A; }
+fn h() -> i64 ! E { let v = try g(); return v + 100; }
+fn main() -> i64 { let x = h() else e { return e as i64; } return x; }

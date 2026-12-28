@@ -1,0 +1,5 @@
+IDENT a
+PUNCT &&
+PUNCT &
+IDENT b
+EOF

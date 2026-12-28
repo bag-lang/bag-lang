@@ -1,0 +1,20 @@
+// case: b1-077
+// expect: return 600
+// spec: §7.10
+// ---
+// 1 202 calls in total, but nesting never exceeds depth 602: depth counts
+// nesting, not calls (§7.10). Sum of k % 3 for k = 1..600 = 200 * (1 + 2 + 0).
+fn step(k: i64) -> i64 {
+    return k % 3;
+}
+
+fn work(n: i64) -> i64 {
+    if n == 0 {
+        return 0;
+    }
+    return step(n) + work(n - 1);
+}
+
+fn main() -> i64 {
+    return work(600);
+}

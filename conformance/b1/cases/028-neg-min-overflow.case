@@ -1,0 +1,8 @@
+// case: b1-028
+// expect: trap OVERFLOW
+// spec: §7.4
+// ---
+fn main() -> i64 {
+    let m = -9223372036854775807 - 1;
+    return -m;
+}

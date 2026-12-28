@@ -1,0 +1,6 @@
+// case: b3-124
+// expect: return 4
+// spec: B3-CORE §7.2
+// ---
+fn f() -> i64 { for i in 0..10 { if i == 4 { return i; } } return 99; }
+fn main() -> i64 { return f(); }

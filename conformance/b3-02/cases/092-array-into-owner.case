@@ -1,0 +1,12 @@
+// case: b302-092
+// expect: reject T003
+// spec: B3-02 §4.7
+// why: arrays do not convert to owned buffers
+// ---
+fn take(p: own []u8) -> i64 {
+    return len(p);
+}
+fn main() -> i64 {
+    let a: [2]u8 = [1, 2];
+    return take(a);
+}

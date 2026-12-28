@@ -1,0 +1,2 @@
+(fn a () bool (block (return (< (+ x 1) (* y 2)))))
+(fn b () bool (block (return (>= (- x 1) (neg y)))))

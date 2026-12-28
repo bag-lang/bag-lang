@@ -1,0 +1,6 @@
+// case: b8-006
+// expect: return 6
+// spec: B8-CORE §7.1
+// why: break at i = 4 leaves 0+1+2+3
+// ---
+fn main() -> i64 { let mut s: i64 = 0; for i in 0..100 { if i == 4 { break; } s = s + i; } return s; }

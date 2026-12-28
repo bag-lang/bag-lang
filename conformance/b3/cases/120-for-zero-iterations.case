@@ -1,0 +1,5 @@
+// case: b3-120
+// expect: return 0
+// spec: B3-CORE §7.2
+// ---
+fn main() -> i64 { let mut s = 0; for i in 5..5 { s = s + 1; } return s; }

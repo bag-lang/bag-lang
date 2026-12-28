@@ -1,0 +1,12 @@
+// case: b8-015
+// expect: return 3
+// spec: B8-CORE §6.1, §6.2
+// why: a let-else block may end with break; f fails on the 4th call (k = 3)
+// ---
+error E { A = 1 }
+fn f(k: i64) -> i64 ! E { if k == 3 { fail E.A; } return k; }
+fn main() -> i64 {
+    let mut k: i64 = 0;
+    loop { let v = f(k) else e { break; } k = v + 1; }
+    return k;
+}

@@ -1,0 +1,5 @@
+// case: b3-092
+// expect: return 240
+// spec: B3-CORE §7.4: ~0x0F = 0xF0
+// ---
+fn main() -> i64 { let x: u8 = 0x0F; return (~x) as i64; }

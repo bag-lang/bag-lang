@@ -1,0 +1,25 @@
+// case: b302-016
+// expect: return 3
+// spec: B3-02 §6.4
+// why: big is moved into take's argument list, then try g() propagates before take begins: big is still f's and is dropped
+// ---
+error E { BAD = 1 }
+fn g() -> i64 ! E {
+    fail E.BAD;
+}
+fn take(p: own []u8, k: i64) -> i64 {
+    return len(p) + k;
+}
+fn f() -> i64 ! E {
+    let big: own []u8 = alloc [0; 10000000] else e { return 0 - 5; }
+    return take(big, try g());
+}
+fn attempt() -> i64 {
+    let r = f() else e { return 1; }
+    return 100;
+}
+fn main() -> i64 {
+    let mut t = 0;
+    for i in 0..3 { t = t + attempt(); }
+    return t;
+}

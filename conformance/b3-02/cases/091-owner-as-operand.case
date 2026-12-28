@@ -1,0 +1,9 @@
+// case: b302-091
+// expect: reject T003
+// spec: B3-02 §4.7
+// why: len(x) + x
+// ---
+fn main() -> i64 {
+    let x: own []u8 = alloc [1; 2] else e { return 99; }
+    return len(x) + x;
+}

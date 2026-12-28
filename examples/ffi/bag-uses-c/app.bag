@@ -1,0 +1,48 @@
+// A Bag-Lang program using an independent C library (examples/ffi/bag-uses-c/cmath.c) through
+// the EXPERIMENTAL B5 C ABI. Build with --allow foreign --ffi-allow cm_gcd,cm_stats,cm_rot13,cm_is_prime
+// and link with cmath. Returns 0 when every result is the one stated here (worked out by hand),
+// else the number of the first check that failed.
+
+extern "C" struct Stats { count: u64, sum: u64, min: u32, max: u32 }
+
+extern "C" fn cm_gcd(a: u64, b: u64) -> u64;
+extern "C" fn cm_stats(data: []u8) -> Stats;
+extern "C" fn cm_rot13(buf: []mut u8) -> u64;
+extern "C" fn cm_is_prime(n: u64) -> bool;
+
+fn run() -> i64 ! Alloc {
+    if cm_gcd(1071, 462) != 21 { return 1; }
+    if cm_gcd(0, 9) != 9 { return 2; }
+
+    let mut text: own []u8 = try alloc [0; 11];
+    // "Hello, Bag!" as bytes
+    text[0] = 72; text[1] = 101; text[2] = 108; text[3] = 108; text[4] = 111; text[5] = 44;
+    text[6] = 32; text[7] = 66; text[8] = 97; text[9] = 103; text[10] = 33;
+
+    let s: Stats = cm_stats(text[..]);
+    if s.count != 11 { return 3; }
+    if s.sum != 875 { return 4; }
+    if s.min != 32 { return 5; }
+    if s.max != 111 { return 6; }
+
+    // ROT13 in place through a mutable borrow: "Uryyb, Ont!" — 8 letters change.
+    if cm_rot13(mut text[..]) != 8 { return 7; }
+    if text[0] != 85 { return 8; }
+    if text[7] != 79 { return 9; }
+    if text[5] != 44 { return 10; }
+    if cm_rot13(mut text[..]) != 8 { return 11; }
+    if text[0] != 72 { return 12; }
+
+    if !cm_is_prime(97) { return 13; }
+    if cm_is_prime(91) { return 14; }
+
+    let e: Stats = cm_stats(text[0..0]);
+    if e.count != 0 || e.min != 255 || e.max != 0 { return 15; }
+    drop text;
+    return 0;
+}
+
+fn main() -> i64 {
+    let r: i64 = run() else e { return 100; }
+    return r;
+}

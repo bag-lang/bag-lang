@@ -1,0 +1,8 @@
+// SPEC-12: Module helper for 10_modules_main.bag
+pub fn triple(x: i64) -> i64 {
+    return x * 3;
+}
+
+fn private_secret() -> i64 {
+    return 99;
+}

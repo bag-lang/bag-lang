@@ -1,0 +1,12 @@
+// case: b1-034
+// expect: trap DIV_ZERO
+// spec: §7.9 §6.9
+// ---
+fn boom() -> i64 {
+    return 1 / 0;
+}
+
+fn main() -> i64 {
+    boom();
+    return 0;
+}

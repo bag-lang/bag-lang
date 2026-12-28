@@ -1,0 +1,14 @@
+// case: b10-general-match-size
+// expect: return 5
+// profile: general
+// spec: proposed ADR-0026; docs/spec/B10-GENERAL.md
+// why: match on size needs an else, as for any wide integer
+// ---
+fn main() -> i64 {
+    let a: size = 18446744073709551615;
+    match a {
+        0 => { return 0; }
+        18446744073709551615 => { return 5; }
+        else => { return 1; }
+    }
+}

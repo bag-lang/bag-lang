@@ -1,0 +1,7 @@
+fn f(p: bool, q: bool) -> bool {
+    return p == q && p != false;
+}
+
+fn main() -> i64 {
+    return 0;
+}

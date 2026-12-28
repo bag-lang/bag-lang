@@ -1,0 +1,1549 @@
+// The lowering of one function (lower.cpp class Lowerer). Every function
+// returns as soon as LState.err is set.
+
+struct ValErr {
+    v: i64,
+    e: i64
+}
+
+struct SliceRes {
+    t: i64,
+    lo: i64,
+    hi: i64
+}
+
+// ---- small emitters ----
+
+fn l_load(ins: []mut PInst, bl: []mut IBlock, sl: []mut Slot, lw: []mut i64, ls: []mut LState, slot: i64, pos: i64) -> i64 {
+    let mut i: Inst = mk(op_load(), pos);
+    i.slot = slot;
+    i.dst = new_temp(mut lw[..], mut ls[..], sl[slot].ty);
+    if l_failed(ls[..]) { return 0 - 1; }
+    emit(mut ins[..], mut bl[..], mut lw[..], mut ls[..], i, 0, 0, 0);
+    return i.dst;
+}
+
+fn l_store(ins: []mut PInst, bl: []mut IBlock, sl: []mut Slot, lw: []mut i64, ls: []mut LState, slot: i64, v: i64, pos: i64) -> i64 {
+    let mut i: Inst = mk(op_store(), pos);
+    i.slot = slot;
+    return emit(mut ins[..], mut bl[..], mut lw[..], mut ls[..], i, v, 0, 1);
+}
+
+// An owned value moves out of its slot (B3-02 §6.4); anything else is loaded.
+fn l_load_or_take(ins: []mut PInst, bl: []mut IBlock, sl: []mut Slot, lw: []mut i64, ls: []mut LState, slot: i64, pos: i64) -> i64 {
+    if !it_own(sl[slot].ty) {
+        return l_load(mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], slot, pos);
+    }
+    let mut i: Inst = mk(op_take(), pos);
+    i.slot = slot;
+    i.dst = new_temp(mut lw[..], mut ls[..], sl[slot].ty);
+    if l_failed(ls[..]) { return 0 - 1; }
+    emit(mut ins[..], mut bl[..], mut lw[..], mut ls[..], i, 0, 0, 0);
+    return i.dst;
+}
+
+fn l_drop(ins: []mut PInst, bl: []mut IBlock, sl: []mut Slot, lw: []mut i64, ls: []mut LState, slot: i64, pos: i64) -> i64 {
+    let mut i: Inst = mk(op_drop(), pos);
+    i.slot = slot;
+    return emit(mut ins[..], mut bl[..], mut lw[..], mut ls[..], i, 0, 0, 0);
+}
+
+fn l_jmp(ins: []mut PInst, bl: []mut IBlock, sl: []mut Slot, lw: []mut i64, ls: []mut LState, target: i64, pos: i64) -> i64 {
+    let mut i: Inst = mk(op_jmp(), pos);
+    i.target = target;
+    return emit(mut ins[..], mut bl[..], mut lw[..], mut ls[..], i, 0, 0, 0);
+}
+
+fn l_br(ins: []mut PInst, bl: []mut IBlock, sl: []mut Slot, lw: []mut i64, ls: []mut LState, c: i64, yes: i64, no: i64, pos: i64) -> i64 {
+    let mut i: Inst = mk(op_br(), pos);
+    i.target = yes;
+    i.target2 = no;
+    return emit(mut ins[..], mut bl[..], mut lw[..], mut ls[..], i, c, 0, 1);
+}
+
+// An instruction defining a new temporary of type ty from nargs operands a, b.
+fn l_value(ins: []mut PInst, bl: []mut IBlock, sl: []mut Slot, lw: []mut i64, ls: []mut LState, op: i64, ty: i64, a: i64, b: i64, nargs: i64, pos: i64) -> i64 {
+    let mut i: Inst = mk(op, pos);
+    i.dst = new_temp(mut lw[..], mut ls[..], ty);
+    if l_failed(ls[..]) { return 0 - 1; }
+    emit(mut ins[..], mut bl[..], mut lw[..], mut ls[..], i, a, b, nargs);
+    return i.dst;
+}
+
+fn l_cnst(ins: []mut PInst, bl: []mut IBlock, sl: []mut Slot, lw: []mut i64, ls: []mut LState, v: i64, pos: i64) -> i64 {
+    let mut i: Inst = mk(op_const_i64(), pos);
+    i.imm = v;
+    i.dst = new_temp(mut lw[..], mut ls[..], it_i64());
+    if l_failed(ls[..]) { return 0 - 1; }
+    emit(mut ins[..], mut bl[..], mut lw[..], mut ls[..], i, 0, 0, 0);
+    return i.dst;
+}
+
+fn l_const_u(ins: []mut PInst, bl: []mut IBlock, sl: []mut Slot, lw: []mut i64, ls: []mut LState, ty: i64, v: u64, pos: i64) -> i64 {
+    let mut i: Inst = mk(op_const_u(), pos);
+    i.ty = ty;
+    i.uimm = v;
+    i.dst = new_temp(mut lw[..], mut ls[..], ty);
+    if l_failed(ls[..]) { return 0 - 1; }
+    emit(mut ins[..], mut bl[..], mut lw[..], mut ls[..], i, 0, 0, 0);
+    return i.dst;
+}
+
+fn l_const_bool(ins: []mut PInst, bl: []mut IBlock, sl: []mut Slot, lw: []mut i64, ls: []mut LState, v: bool, pos: i64) -> i64 {
+    let mut i: Inst = mk(op_const_bool(), pos);
+    if v { i.imm = 1; }
+    i.dst = new_temp(mut lw[..], mut ls[..], it_bool());
+    if l_failed(ls[..]) { return 0 - 1; }
+    emit(mut ins[..], mut bl[..], mut lw[..], mut ls[..], i, 0, 0, 0);
+    return i.dst;
+}
+
+// Hidden slot tags: 0 spill, 1 call.v, 2 call.e, 3 for.lo, 4 for.hi, 5 match.
+fn l_hidden(sl: []mut Slot, ls: []mut LState, tag: i64, ty: i64) -> i64 {
+    let n: i64 = ls[0].hidden;
+    ls[0].hidden = n + 1;
+    return add_slot(mut sl[..], mut ls[..], 1, tag, n, ty);
+}
+
+// ADR-0016 D4a: keep a temporary alive across blocks opened by a later operand.
+fn l_spill(ins: []mut PInst, bl: []mut IBlock, sl: []mut Slot, lw: []mut i64, ls: []mut LState, t: i64, pos: i64) -> i64 {
+    let s: i64 = l_hidden(mut sl[..], mut ls[..], 0, temp_ty(lw[..], ls[..], t));
+    if l_failed(ls[..]) { return 0 - 1; }
+    l_store(mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], s, t, pos);
+    return s;
+}
+
+// ---- scopes ----
+
+fn l_push_scope(lw: []mut i64, ls: []mut LState) -> i64 {
+    let entry: i64 = ls[0].nstack;
+    push_stack(mut lw[..], mut ls[..], 4 * (ls[0].scope_top + 1));
+    ls[0].scope_top = entry;
+    return 0;
+}
+
+// A slot named after source name `sym`, unique within the function (sibling scopes may reuse a name).
+fn l_unique_slot(sy: []mut Sym, sl: []mut Slot, lw: []mut i64, ls: []mut LState, sym: i64, ty: i64) -> i64 {
+    let n: i64 = sy[sym].uses;
+    if n == 0 {
+        if ls[0].ntouched >= ls[0].cap_slot {
+            return l_fail(mut ls[..], capacity_code(), 3);
+        }
+        lw[ls[0].u0 + ls[0].ntouched] = sym;
+        ls[0].ntouched = ls[0].ntouched + 1;
+    }
+    sy[sym].uses = n + 1;
+    return add_slot(mut sl[..], mut ls[..], 0, sym, n, ty);
+}
+
+// Binds name `sym` to slot in the innermost scope.
+fn l_bind_slot(sy: []mut Sym, lw: []mut i64, ls: []mut LState, sym: i64, slot: i64) -> i64 {
+    sy[sym].lslot = slot;
+    return push_stack(mut lw[..], mut ls[..], 1 + 4 * sym);
+}
+
+fn l_bind(sy: []mut Sym, sl: []mut Slot, lw: []mut i64, ls: []mut LState, sym: i64, ty: i64) -> i64 {
+    let slot: i64 = l_unique_slot(mut sy[..], mut sl[..], mut lw[..], mut ls[..], sym, ty);
+    if l_failed(ls[..]) { return 0 - 1; }
+    l_bind_slot(mut sy[..], mut lw[..], mut ls[..], sym, slot);
+    if it_own(ty) {
+        push_stack(mut lw[..], mut ls[..], 2 + 4 * slot);
+    }
+    return slot;
+}
+
+// Drops the owners on the scope stack above entry `floor`, newest first.
+fn drop_above(ins: []mut PInst, bl: []mut IBlock, sl: []mut Slot, lw: []mut i64, ls: []mut LState, floor: i64, pos: i64) -> i64 {
+    let mut k: i64 = ls[0].nstack - 1;
+    while k > floor {
+        let e: i64 = lw[ls[0].k0 + k];
+        if e % 4 == 2 {
+            l_drop(mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], e / 4, pos);
+            if l_failed(ls[..]) { return 0 - 1; }
+        }
+        k = k - 1;
+    }
+    return 0;
+}
+
+// Leaving a scope normally drops its owners, newest first (B3-02 §6.3).
+fn l_pop_scope(sy: []mut Sym, ins: []mut PInst, bl: []mut IBlock, sl: []mut Slot, lw: []mut i64, ls: []mut LState, pos: i64) -> i64 {
+    let top: i64 = ls[0].scope_top;
+    if ls[0].cur >= 0 {
+        drop_above(mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], top, pos);
+        if l_failed(ls[..]) { return 0 - 1; }
+    }
+    return l_pop_entries(mut sy[..], lw[..], mut ls[..], top);
+}
+
+// Removes the innermost scope's entries without drops.
+fn l_pop_entries(sy: []mut Sym, lw: []i64, ls: []mut LState, top: i64) -> i64 {
+    while ls[0].nstack > top + 1 {
+        ls[0].nstack = ls[0].nstack - 1;
+        let e: i64 = lw[ls[0].k0 + ls[0].nstack];
+        if e % 4 == 1 {
+            sy[e / 4].lslot = 0 - 1;
+        }
+    }
+    ls[0].nstack = top;
+    ls[0].scope_top = lw[ls[0].k0 + top] / 4 - 1;
+    return 0;
+}
+
+// ---- struct fields ----
+
+fn struct_node(lw: []i64, sid: i64) -> i64 {
+    return lw[sid];
+}
+
+// The index of field name_pos in struct type ty.
+fn field_index(source: []u8, nd: []Node, lw: []i64, ty: i64, name_pos: i64) -> i64 {
+    let mut f: i64 = nd[struct_node(lw[..], it_sid(ty))].a;
+    let mut k: i64 = 0;
+    while f >= 0 {
+        if same_text(source[..], nd[f].pos, name_pos) {
+            return k;
+        }
+        k = k + 1;
+        f = nd[f].next;
+    }
+    return 0 - 1;
+}
+
+fn field_node(nd: []Node, lw: []i64, ty: i64, k: i64) -> i64 {
+    let mut f: i64 = nd[struct_node(lw[..], it_sid(ty))].a;
+    let mut j: i64 = 0;
+    while j < k {
+        f = nd[f].next;
+        j = j + 1;
+    }
+    return f;
+}
+
+fn struct_ty_field(source: []u8, nd: []Node, tn: []TName, sy: []Sym, wk: []i64, cs: []CheckState, lw: []i64, ty: i64, k: i64) -> i64 {
+    return value_ty(source[..], tn[..], sy[..], wk[..], cs[..], nd[field_node(nd[..], lw[..], ty, k)].b);
+}
+
+// Field indices of a place's path (NPath nodes), into the pool. Sets i.q0 and i.nq.
+fn field_path_into(source: []u8, nd: []Node, tn: []TName, sy: []mut Sym, wk: []i64, cs: []CheckState, ins: []mut PInst, bl: []mut IBlock, sl: []mut Slot, lw: []mut i64, ls: []mut LState, x: Inst, ty0: i64, path: i64) -> Inst {
+    let mut i: Inst = x;
+    let n: i64 = list_count(nd[..], path);
+    let at: i64 = pool_reserve(mut ls[..], n);
+    if at < 0 { return i; }
+    let mut ty: i64 = ty0;
+    let mut p: i64 = path;
+    let mut j: i64 = 0;
+    while p >= 0 {
+        let k: i64 = field_index(source[..], nd[..], lw[..], ty, nd[p].pos);
+        lw[ls[0].p0 + at + j] = k;
+        ty = struct_ty_field(source[..], nd[..], tn[..], sy[..], wk[..], cs[..], lw[..], ty, k);
+        j = j + 1;
+        p = nd[p].next;
+    }
+    i.q0 = at;
+    i.nq = n;
+    return i;
+}
+
+fn ty_of_expr(source: []u8, nd: []Node, tn: []TName, sy: []Sym, wk: []i64, cs: []CheckState, e: i64) -> i64 {
+    return to_ty(source[..], tn[..], sy[..], wk[..], cs[..], nd[e].ty);
+}
+
+fn slot_at(source: []u8, sy: []Sym, wk: []i64, cs: []CheckState, pos: i64) -> i64 {
+    return sy[sym_at(source[..], sy[..], wk[..], cs[..], pos)].lslot;
+}
+
+// ---- statements ----
+
+fn l_block(source: []u8, nd: []Node, tn: []TName, sy: []mut Sym, wk: []i64, cs: []CheckState, ins: []mut PInst, bl: []mut IBlock, sl: []mut Slot, lw: []mut i64, ls: []mut LState, b: i64, end: i64) -> i64 {
+    l_push_scope(mut lw[..], mut ls[..]);
+    let mut s: i64 = nd[b].a;
+    while s >= 0 {
+        l_stmt(source[..], nd[..], tn[..], mut sy[..], wk[..], cs[..], mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], s);
+        if l_failed(ls[..]) { return 0 - 1; }
+        s = nd[s].next;
+    }
+    return l_pop_scope(mut sy[..], mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], end);
+}
+
+// Returns the continue target, which a `for` passes as -1 to have it created on demand.
+fn l_loop_body(source: []u8, nd: []Node, tn: []TName, sy: []mut Sym, wk: []i64, cs: []CheckState, ins: []mut PInst, bl: []mut IBlock, sl: []mut Slot, lw: []mut i64, ls: []mut LState, s: i64, body: i64, continue_b: i64, break_b: i64) -> i64 {
+    let first: i64 = ls[0].nstack;
+    push_stack(mut lw[..], mut ls[..], 3 + 4 * (continue_b + 1));
+    push_stack(mut lw[..], mut ls[..], 3 + 4 * (break_b + 1));
+    push_stack(mut lw[..], mut ls[..], 3 + 4 * (ls[0].loop_top + 1));
+    if l_failed(ls[..]) { return 0 - 1; }
+    ls[0].loop_top = first;
+    l_block(source[..], nd[..], tn[..], mut sy[..], wk[..], cs[..], mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], body, nd[s].pos);
+    if l_failed(ls[..]) { return 0 - 1; }
+    let c: i64 = lw[ls[0].k0 + first] / 4 - 1;
+    ls[0].loop_top = lw[ls[0].k0 + first + 2] / 4 - 1;
+    ls[0].nstack = first;
+    return c;
+}
+
+fn l_stmt(source: []u8, nd: []Node, tn: []TName, sy: []mut Sym, wk: []i64, cs: []CheckState, ins: []mut PInst, bl: []mut IBlock, sl: []mut Slot, lw: []mut i64, ls: []mut LState, s: i64) -> i64 {
+    let k: NodeKind = nd[s].kind;
+    let pos: i64 = nd[s].pos;
+    if k == NodeKind.SLet {
+        let init: i64 = nd[s].a;
+        if nd[init].kind == NodeKind.EArrayRep || nd[init].kind == NodeKind.EArrayList {
+            return l_array_let(source[..], nd[..], tn[..], mut sy[..], wk[..], cs[..], mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], s);
+        }
+        let v: i64 = l_expr(source[..], nd[..], tn[..], mut sy[..], wk[..], cs[..], mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], init);
+        if l_failed(ls[..]) { return 0 - 1; }
+        let slot: i64 = l_bind(mut sy[..], mut sl[..], mut lw[..], mut ls[..], sym_at(source[..], sy[..], wk[..], cs[..], nd[s].ts),
+                             temp_ty(lw[..], ls[..], v));
+        if l_failed(ls[..]) { return 0 - 1; }
+        sl[slot].is_mut = has_flag(nd[s], f_mut());
+        return l_store(mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], slot, v, pos);
+    }
+    if k == NodeKind.SLetElse {  // ADR-0016 D4; B3-02 §3.1
+        let init: i64 = nd[s].a;
+        let mut r: ValErr = ValErr { v: 0, e: 0 };
+        if nd[init].kind == NodeKind.EAlloc {
+            r = l_alloc(source[..], nd[..], tn[..], mut sy[..], wk[..], cs[..], mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], init);
+        } else {
+            r = l_call(source[..], nd[..], tn[..], mut sy[..], wk[..], cs[..], mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], init, true);
+        }
+        if l_failed(ls[..]) { return 0 - 1; }
+        let else_b: i64 = new_block(mut bl[..], mut ls[..], 1);
+        let ok_b: i64 = new_block(mut bl[..], mut ls[..], 2);
+        if l_failed(ls[..]) { return 0 - 1; }
+        l_branch_on_err(mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], r.v, r.e, else_b, ok_b, pos);
+        if l_failed(ls[..]) { return 0 - 1; }
+        let value_ok: i64 = ls[0].v_ok;
+        let err_reloaded: i64 = ls[0].reload_err;
+        l_push_scope(mut lw[..], mut ls[..]);
+        let es: i64 = l_bind(mut sy[..], mut sl[..], mut lw[..], mut ls[..], sym_at(source[..], sy[..], wk[..], cs[..], nd[s].d), it_err());
+        if l_failed(ls[..]) { return 0 - 1; }
+        l_store(mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], es, err_reloaded, pos);
+        l_block(source[..], nd[..], tn[..], mut sy[..], wk[..], cs[..], mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], nd[s].b, pos);
+        if l_failed(ls[..]) { return 0 - 1; }
+        l_pop_scope(mut sy[..], mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], pos);
+        if ls[0].cur >= 0 {
+            return l_fail(mut ls[..], 4000, pos);
+        }
+        ls[0].cur = ok_b;
+        let slot: i64 = l_bind(mut sy[..], mut sl[..], mut lw[..], mut ls[..], sym_at(source[..], sy[..], wk[..], cs[..], nd[s].ts),
+                             temp_ty(lw[..], ls[..], value_ok));
+        if l_failed(ls[..]) { return 0 - 1; }
+        sl[slot].is_mut = has_flag(nd[s], f_mut());
+        return l_store(mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], slot, value_ok, pos);
+    }
+    if k == NodeKind.SAssign {
+        let v: i64 = l_expr(source[..], nd[..], tn[..], mut sy[..], wk[..], cs[..], mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], nd[s].a);
+        if l_failed(ls[..]) { return 0 - 1; }
+        let slot: i64 = slot_at(source[..], sy[..], wk[..], cs[..], nd[s].ts);
+        if nd[s].b < 0 {
+            return l_store(mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], slot, v, pos);
+        }
+        let mut i: Inst = mk(op_store_field(), pos);  // B8-CORE §7.2
+        i.slot = slot;
+        i = field_path_into(source[..], nd[..], tn[..], mut sy[..], wk[..], cs[..], mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], i, sl[slot].ty, nd[s].b);
+        if l_failed(ls[..]) { return 0 - 1; }
+        return emit(mut ins[..], mut bl[..], mut lw[..], mut ls[..], i, v, 0, 1);
+    }
+    if k == NodeKind.SAssignIndex {  // B3-CORE §7.2: index, then value, then the bounds check
+        let slot: i64 = slot_at(source[..], sy[..], wk[..], cs[..], nd[s].ts);
+        let mut idx: i64 = l_extent(source[..], nd[..], tn[..], mut sy[..], wk[..], cs[..], mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], nd[s].c);
+        if l_failed(ls[..]) { return 0 - 1; }
+        let mut spilled: i64 = 0 - 1;
+        if branches(nd[..], nd[s].a) {
+            spilled = l_spill(mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], idx, pos);
+        }
+        let v: i64 = l_expr(source[..], nd[..], tn[..], mut sy[..], wk[..], cs[..], mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], nd[s].a);
+        if l_failed(ls[..]) { return 0 - 1; }
+        if spilled >= 0 {
+            idx = l_load(mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], spilled, pos);
+        }
+        let mut i: Inst = mk(op_index_store(), pos);
+        i.slot = slot;
+        if nd[s].b >= 0 {
+            i.op = op_index_store_field();
+            i = field_path_into(source[..], nd[..], tn[..], mut sy[..], wk[..], cs[..], mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], i, it_elem(sl[slot].ty), nd[s].b);
+            if l_failed(ls[..]) { return 0 - 1; }
+        }
+        return emit(mut ins[..], mut bl[..], mut lw[..], mut ls[..], i, idx, v, 2);
+    }
+    if k == NodeKind.SWhile {  // B8-CORE §7.1
+        let head: i64 = new_block(mut bl[..], mut ls[..], 3);
+        let body: i64 = new_block(mut bl[..], mut ls[..], 4);
+        let exit: i64 = new_block(mut bl[..], mut ls[..], 5);
+        if l_failed(ls[..]) { return 0 - 1; }
+        l_jmp(mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], head, pos);
+        ls[0].cur = head;
+        let c: i64 = l_expr(source[..], nd[..], tn[..], mut sy[..], wk[..], cs[..], mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], nd[s].a);
+        if l_failed(ls[..]) { return 0 - 1; }
+        l_br(mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], c, body, exit, pos);
+        ls[0].cur = body;
+        l_loop_body(source[..], nd[..], tn[..], mut sy[..], wk[..], cs[..], mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], s, nd[s].b, head, exit);
+        if l_failed(ls[..]) { return 0 - 1; }
+        if ls[0].cur >= 0 {
+            l_jmp(mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], head, pos);
+        }
+        ls[0].cur = exit;
+        return 0;
+    }
+    if k == NodeKind.SLoop {
+        let body: i64 = new_block(mut bl[..], mut ls[..], 6);
+        if l_failed(ls[..]) { return 0 - 1; }
+        l_jmp(mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], body, pos);
+        ls[0].cur = body;
+        let mut exit: i64 = 0 - 1;
+        if has_break(nd[..], nd[s].b) {
+            exit = new_block(mut bl[..], mut ls[..], 7);
+        }
+        l_loop_body(source[..], nd[..], tn[..], mut sy[..], wk[..], cs[..], mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], s, nd[s].b, body, exit);
+        if l_failed(ls[..]) { return 0 - 1; }
+        if ls[0].cur >= 0 {
+            l_jmp(mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], body, pos);
+        }
+        ls[0].cur = exit;  // -1 without a break: nothing follows (B8 §6.2)
+        return 0;
+    }
+    if k == NodeKind.SBreak || k == NodeKind.SContinue {  // leaving blocks drops their owners (B8 §7.1)
+        let lt: i64 = ls[0].loop_top;
+        drop_above(mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], lt + 2, pos);
+        if l_failed(ls[..]) { return 0 - 1; }
+        if k == NodeKind.SBreak {
+            return l_jmp(mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], lw[ls[0].k0 + lt + 1] / 4 - 1, pos);
+        }
+        let mut c: i64 = lw[ls[0].k0 + lt] / 4 - 1;
+        if c < 0 {
+            c = new_block(mut bl[..], mut ls[..], 8);
+            if l_failed(ls[..]) { return 0 - 1; }
+            lw[ls[0].k0 + lt] = 3 + 4 * (c + 1);
+        }
+        return l_jmp(mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], c, pos);
+    }
+    if k == NodeKind.SMatch {
+        return l_match(source[..], nd[..], tn[..], mut sy[..], wk[..], cs[..], mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], s);
+    }
+    if k == NodeKind.SReturn || k == NodeKind.SFail {  // the value first (it may move an owner), then every drop
+        let v: i64 = l_expr(source[..], nd[..], tn[..], mut sy[..], wk[..], cs[..], mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], nd[s].a);
+        if l_failed(ls[..]) { return 0 - 1; }
+        drop_above(mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], 0 - 1, pos);
+        if l_failed(ls[..]) { return 0 - 1; }
+        let mut op: i64 = op_ret();
+        if k == NodeKind.SFail { op = op_fail(); }
+        return emit(mut ins[..], mut bl[..], mut lw[..], mut ls[..], mk(op, pos), v, 0, 1);
+    }
+    if k == NodeKind.SDrop {
+        return l_drop(mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], slot_at(source[..], sy[..], wk[..], cs[..], nd[s].ts), pos);
+    }
+    if k == NodeKind.SCall {
+        return l_expr(source[..], nd[..], tn[..], mut sy[..], wk[..], cs[..], mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], nd[s].a);
+    }
+    if k == NodeKind.SFor {  // ADR-0016 D4: bounds once, into hidden slots
+        let lo_s: i64 = l_hidden(mut sl[..], mut ls[..], 3, it_i64());
+        let lo: i64 = l_expr(source[..], nd[..], tn[..], mut sy[..], wk[..], cs[..], mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], nd[s].a);
+        if l_failed(ls[..]) { return 0 - 1; }
+        l_store(mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], lo_s, lo, pos);
+        let hi_s: i64 = l_hidden(mut sl[..], mut ls[..], 4, it_i64());
+        let hi: i64 = l_expr(source[..], nd[..], tn[..], mut sy[..], wk[..], cs[..], mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], nd[s].b);
+        if l_failed(ls[..]) { return 0 - 1; }
+        l_store(mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], hi_s, hi, pos);
+        l_push_scope(mut lw[..], mut ls[..]);
+        let i_s: i64 = l_bind(mut sy[..], mut sl[..], mut lw[..], mut ls[..], sym_at(source[..], sy[..], wk[..], cs[..], nd[s].ts), it_i64());
+        if l_failed(ls[..]) { return 0 - 1; }
+        l_store(mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], i_s, l_load(mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], lo_s, pos), pos);
+        let head: i64 = new_block(mut bl[..], mut ls[..], 9);
+        let body: i64 = new_block(mut bl[..], mut ls[..], 10);
+        let exit: i64 = new_block(mut bl[..], mut ls[..], 11);
+        if l_failed(ls[..]) { return 0 - 1; }
+        l_jmp(mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], head, pos);
+        ls[0].cur = head;
+        let iv: i64 = l_load(mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], i_s, pos);
+        let hv: i64 = l_load(mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], hi_s, pos);
+        let c: i64 = l_value(mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], op_lt(), it_bool(), iv, hv, 2, pos);
+        if l_failed(ls[..]) { return 0 - 1; }
+        l_br(mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], c, body, exit, pos);
+        ls[0].cur = body;
+        // ADR-0024 D2: a `continue` targets a for.next block, created on first use.
+        let next_b: i64 = l_loop_body(source[..], nd[..], tn[..], mut sy[..], wk[..], cs[..], mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], s, nd[s].c, 0 - 1, exit);
+        if l_failed(ls[..]) { return 0 - 1; }
+        if next_b >= 0 {
+            if ls[0].cur >= 0 {
+                l_jmp(mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], next_b, pos);
+            }
+            ls[0].cur = next_b;
+        }
+        if ls[0].cur >= 0 {  // i < hi <= INT64_MAX, so this checked add never traps
+            let iv2: i64 = l_load(mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], i_s, pos);
+            let one: i64 = l_cnst(mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], 1, pos);
+            let next: i64 = l_value(mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], op_add(), it_i64(), iv2, one, 2, pos);
+            l_store(mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], i_s, next, pos);
+            l_jmp(mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], head, pos);
+        }
+        if l_failed(ls[..]) { return 0 - 1; }
+        l_pop_entries(mut sy[..], lw[..], mut ls[..], ls[0].scope_top);  // only the loop variable: nothing to drop
+        ls[0].cur = exit;
+        return 0;
+    }
+    if k == NodeKind.SIf {
+        let cond: i64 = l_expr(source[..], nd[..], tn[..], mut sy[..], wk[..], cs[..], mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], nd[s].a);
+        if l_failed(ls[..]) { return 0 - 1; }
+        let then_b: i64 = new_block(mut bl[..], mut ls[..], 12);
+        let mut else_b: i64 = 0 - 1;
+        if nd[s].c >= 0 {
+            else_b = new_block(mut bl[..], mut ls[..], 13);
+        }
+        let mut join_b: i64 = 0 - 1;
+        let mut no: i64 = else_b;
+        if else_b < 0 {
+            join_b = new_block(mut bl[..], mut ls[..], 14);
+            no = join_b;
+        }
+        if l_failed(ls[..]) { return 0 - 1; }
+        l_br(mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], cond, then_b, no, pos);
+        ls[0].cur = then_b;
+        l_block(source[..], nd[..], tn[..], mut sy[..], wk[..], cs[..], mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], nd[s].b, pos);
+        if l_failed(ls[..]) { return 0 - 1; }
+        if ls[0].cur >= 0 {
+            if join_b < 0 { join_b = new_block(mut bl[..], mut ls[..], 14); }
+            l_jmp(mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], join_b, pos);
+        }
+        if else_b >= 0 {
+            ls[0].cur = else_b;
+            l_stmt(source[..], nd[..], tn[..], mut sy[..], wk[..], cs[..], mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], nd[s].c);
+            if l_failed(ls[..]) { return 0 - 1; }
+            if ls[0].cur >= 0 {
+                if join_b < 0 { join_b = new_block(mut bl[..], mut ls[..], 14); }
+                l_jmp(mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], join_b, pos);
+            }
+        }
+        ls[0].cur = join_b;  // -1 if both branches terminated
+        return 0;
+    }
+    // SBlock: a nested block.
+    return l_block(source[..], nd[..], tn[..], mut sy[..], wk[..], cs[..], mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], s, pos);
+}
+
+// B8-CORE §7.3: the scrutinee once, then one test per pattern, in order.
+fn l_match(source: []u8, nd: []Node, tn: []TName, sy: []mut Sym, wk: []i64, cs: []CheckState, ins: []mut PInst, bl: []mut IBlock, sl: []mut Slot, lw: []mut i64, ls: []mut LState, s: i64) -> i64 {
+    let pos: i64 = nd[s].pos;
+    let v: i64 = l_expr(source[..], nd[..], tn[..], mut sy[..], wk[..], cs[..], mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], nd[s].a);
+    if l_failed(ls[..]) { return 0 - 1; }
+    let t: i64 = temp_ty(lw[..], ls[..], v);
+    let compact: bool = nd[s].c >= 128;
+    let mut vs: i64 = 0 - 1;
+    if !compact {
+        vs = l_hidden(mut sl[..], mut ls[..], 5, t);
+        if l_failed(ls[..]) { return 0 - 1; }
+        l_store(mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], vs, v, pos);
+    }
+    let narms: i64 = list_count(nd[..], nd[s].b);
+    let first_arm: i64 = ls[0].nblock;  // the arms' blocks are consecutive
+    let mut a: i64 = 0;
+    let mut else_arm: i64 = 0 - 1;
+    let mut arm: i64 = nd[s].b;
+    while arm >= 0 {
+        new_block(mut bl[..], mut ls[..], 15);
+        if has_flag(nd[arm], f_else()) { else_arm = a; }
+        a = a + 1;
+        arm = nd[arm].next;
+    }
+    if l_failed(ls[..]) { return 0 - 1; }
+    let mut fallback: i64 = first_arm + narms - 1;
+    if else_arm >= 0 { fallback = first_arm + else_arm; }
+    if compact {
+        let mut dispatch: Inst = mk(op_match(), pos);
+        dispatch.target = fallback;
+        dispatch.target2 = first_arm;
+        dispatch.imm = narms;
+        dispatch.q0 = ls[0].npool;
+        dispatch.nq = l_match_ranges(nd[..], mut lw[..], mut ls[..], nd[s].b, first_arm);
+        if l_failed(ls[..]) { return 0 - 1; }
+        emit(mut ins[..], mut bl[..], mut lw[..], mut ls[..], dispatch, v, 0, 1);
+    } else {
+        a = 0;
+        arm = nd[s].b;
+        while arm >= 0 {
+            let mut p: i64 = nd[arm].a;
+            while p >= 0 {
+                let lhs: i64 = l_load(mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], vs, nd[p].pos);
+                let rhs: i64 = l_pattern(source[..], nd[..], tn[..], mut sy[..], wk[..], cs[..], mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], p, t);
+                let eq: i64 = l_value(mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], op_eq(), it_bool(), lhs, rhs, 2, nd[p].pos);
+                let next_b: i64 = new_block(mut bl[..], mut ls[..], 16);
+                if l_failed(ls[..]) { return 0 - 1; }
+                l_br(mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], eq, first_arm + a, next_b, nd[p].pos);
+                ls[0].cur = next_b;
+                p = nd[p].next;
+            }
+            a = a + 1;
+            arm = nd[arm].next;
+        }
+        l_jmp(mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], fallback, pos);
+    }
+    let mut join_b: i64 = 0 - 1;
+    a = 0;
+    arm = nd[s].b;
+    while arm >= 0 {
+        ls[0].cur = first_arm + a;
+        l_block(source[..], nd[..], tn[..], mut sy[..], wk[..], cs[..], mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], nd[arm].b, nd[nd[arm].b].pos);
+        if l_failed(ls[..]) { return 0 - 1; }
+        if ls[0].cur >= 0 {
+            if join_b < 0 { join_b = new_block(mut bl[..], mut ls[..], 17); }
+            l_jmp(mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], join_b, pos);
+        }
+        a = a + 1;
+        arm = nd[arm].next;
+    }
+    ls[0].cur = join_b;
+    return 0;
+}
+
+// Sort nonmonotone input in the operand pool with constant scratch space.
+fn l_match_sift(table: []mut i64, root: i64, end: i64) -> i64 {
+    let mut r: i64 = root;
+    while 2 * r + 1 < end {
+        let mut child: i64 = 2 * r + 1;
+        if child + 1 < end && match_low(table[..], 3 * child) < match_low(table[..], 3 * (child + 1)) {
+            child = child + 1;
+        }
+        if match_low(table[..], 3 * r) >= match_low(table[..], 3 * child) { break; }
+        l_match_swap(mut table[..], 3 * r, 3 * child);
+        r = child;
+    }
+    return 0;
+}
+
+fn l_match_swap(table: []mut i64, a: i64, b: i64) -> i64 {
+    let mut k: i64 = 0;
+    while k < 3 {
+        let v: i64 = table[a + k];
+        table[a + k] = table[b + k];
+        table[b + k] = v;
+        k = k + 1;
+    }
+    return 0;
+}
+
+fn l_match_adjacent(lw: []i64, at: i64, value: u64, target: i64) -> bool {
+    let high: u64 = match_high(lw[..], at);
+    return lw[at + 2] == target && high != 18446744073709551615 && high + 1 == value;
+}
+
+fn l_match_ranges(nd: []Node, lw: []mut i64, ls: []mut LState, first: i64, first_block: i64) -> i64 {
+    let base: i64 = ls[0].p0 + ls[0].npool;
+    let mut n: i64 = 0;
+    let mut sorted: bool = true;
+    let mut target: i64 = first_block;
+    let mut arm: i64 = first;
+    while arm >= 0 {
+        let mut p: i64 = nd[arm].a;
+        while p >= 0 {
+            let bits: i64 = nd[p].c;
+            let value: u64 = unsigned_bits(bits);
+            let prev: i64 = base + 3 * (n - 1);
+            if n > 0 && l_match_adjacent(lw[..], prev, value, target) {
+                lw[prev + 1] = bits;
+            } else {
+                if n > 0 && match_high(lw[..], prev) >= value { sorted = false; }
+                let at: i64 = pool_reserve(mut ls[..], 3);
+                if at < 0 { return 0 - 1; }
+                let w: i64 = ls[0].p0 + at;
+                lw[w] = bits;
+                lw[w + 1] = bits;
+                lw[w + 2] = target;
+                n = n + 1;
+            }
+            p = nd[p].next;
+        }
+        target = target + 1;
+        arm = nd[arm].next;
+    }
+    if sorted { return n; }
+    let mut root: i64 = n / 2;
+    while root > 0 {
+        root = root - 1;
+        l_match_sift(mut lw[base..base + 3 * n], root, n);
+    }
+    let mut end: i64 = n;
+    while end > 1 {
+        end = end - 1;
+        l_match_swap(mut lw[base..base + 3 * n], 0, 3 * end);
+        l_match_sift(mut lw[base..base + 3 * n], 0, end);
+    }
+    let mut kept: i64 = 1;
+    let mut k: i64 = 1;
+    while k < n {
+        let at: i64 = base + 3 * k;
+        let write: i64 = base + 3 * kept;
+        if l_match_adjacent(lw[..], write - 3, match_low(lw[..], at), lw[at + 2]) {
+            lw[write - 2] = lw[at + 1];
+        } else {
+            lw[write] = lw[at];
+            lw[write + 1] = lw[at + 1];
+            lw[write + 2] = lw[at + 2];
+            kept = kept + 1;
+        }
+        k = k + 1;
+    }
+    ls[0].npool = ls[0].npool - 3 * (n - kept);
+    return kept;
+}
+
+fn l_pattern(source: []u8, nd: []Node, tn: []TName, sy: []mut Sym, wk: []i64, cs: []CheckState, ins: []mut PInst, bl: []mut IBlock, sl: []mut Slot, lw: []mut i64, ls: []mut LState, p: i64, t: i64) -> i64 {
+    if nd[p].kind == NodeKind.EUnary {  // -INT on i64: the literal is at most 2^63 - 1 (T008)
+        let v: u64 = literal_value(source[..], nd[nd[p].a].ts).value;
+        return l_cnst(mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], 0 - (v as i64), nd[p].pos);
+    }
+    if nd[p].kind == NodeKind.EVariant {
+        return l_expr(source[..], nd[..], tn[..], mut sy[..], wk[..], cs[..], mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], p);
+    }
+    let v: u64 = literal_value(source[..], nd[p].ts).value;
+    if t == it_i64() {
+        return l_cnst(mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], v as i64, nd[p].pos);
+    }
+    return l_const_u(mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], t, v, nd[p].pos);
+}
+
+struct ConstElem {
+    ok: bool,
+    value: u64
+}
+
+fn l_const_array_elem(source: []u8, nd: []Node, tn: []TName, sy: []Sym, wk: []i64, cs: []CheckState, e: i64, elem_ty: i64) -> ConstElem {
+    let k: NodeKind = nd[e].kind;
+    if elem_ty == it_bool() {
+        if k == NodeKind.EBool {
+            if has_flag(nd[e], f_boolv()) { return ConstElem { ok: true, value: 1 }; }
+            return ConstElem { ok: true, value: 0 };
+        }
+        return ConstElem { ok: false, value: 0 };
+    }
+    if elem_ty < 0 || elem_ty > 4 { return ConstElem { ok: false, value: 0 }; }
+    if k == NodeKind.EInt {
+        return ConstElem { ok: true, value: literal_value(source[..], nd[e].ts).value };
+    }
+    if elem_ty == 0 && k == NodeKind.EUnary && nd[e].op == 19 && nd[nd[e].a].kind == NodeKind.EInt {
+        let v: u64 = literal_value(source[..], nd[nd[e].a].ts).value;
+        if v == 0 { return ConstElem { ok: true, value: 0 }; }
+        return ConstElem { ok: true, value: 18446744073709551615 - (v - 1) };
+    }
+    if elem_ty == 2 && k == NodeKind.EVariant {
+        return ConstElem { ok: true, value: c_variant_number(source[..], nd[..], tn[..], sy[..], wk[..], cs[..], nd[e].ty, nd[e].b) };
+    }
+    return ConstElem { ok: false, value: 0 };
+}
+
+fn l_array_let(source: []u8, nd: []Node, tn: []TName, sy: []mut Sym, wk: []i64, cs: []CheckState, ins: []mut PInst, bl: []mut IBlock, sl: []mut Slot, lw: []mut i64, ls: []mut LState, s: i64) -> i64 {  // B3-CORE §4.5, §7.2; ADR-0016 D3
+    let init: i64 = nd[s].a;
+    let t: i64 = nd[init].ty;
+    let sym: i64 = sym_at(source[..], sy[..], wk[..], cs[..], nd[s].ts);
+    // The slot exists before its elements are evaluated, but the name is bound only afterwards.
+    let slot: i64 = l_unique_slot(mut sy[..], mut sl[..], mut lw[..], mut ls[..], sym,
+                                value_ty(source[..], tn[..], sy[..], wk[..], cs[..], ty_element(t)));
+    if l_failed(ls[..]) { return 0 - 1; }
+    sl[slot].array = true;
+    sl[slot].alen = ty_len(t);
+    sl[slot].is_mut = has_flag(nd[s], f_mut());
+    let et: i64 = sl[slot].ty;
+    if nd[init].kind == NodeKind.EArrayRep {  // v exactly once, even for N = 0
+        let v: i64 = l_expr(source[..], nd[..], tn[..], mut sy[..], wk[..], cs[..], mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], nd[init].a);
+        if l_failed(ls[..]) { return 0 - 1; }
+        let mut i: Inst = mk(op_array_fill(), nd[s].pos);
+        i.slot = slot;
+        emit(mut ins[..], mut bl[..], mut lw[..], mut ls[..], i, v, 0, 1);
+    } else if nd[init].kind == NodeKind.EArrayList && nd[init].b >= 128 && et >= 0 && et <= 5 {
+        let total: i64 = nd[init].b;
+        let mut kid: i64 = nd[init].a;
+        let mut k: i64 = 0;
+        while kid >= 0 {
+            let first: ConstElem = l_const_array_elem(source[..], nd[..], tn[..], sy[..], wk[..], cs[..], kid, et);
+            if !first.ok {
+                let v: i64 = l_expr(source[..], nd[..], tn[..], mut sy[..], wk[..], cs[..], mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], kid);
+                if l_failed(ls[..]) { return 0 - 1; }
+                let mut i: Inst = mk(op_array_set(), nd[kid].pos);
+                i.slot = slot;
+                i.uimm = k as u64;
+                emit(mut ins[..], mut bl[..], mut lw[..], mut ls[..], i, v, 0, 1);
+                if l_failed(ls[..]) { return 0 - 1; }
+                k = k + 1;
+                kid = nd[kid].next;
+                continue;
+            }
+            let mut run: i64 = 1;
+            let mut all_same: bool = true;
+            let mut scan: i64 = nd[kid].next;
+            while scan >= 0 {
+                let next_c: ConstElem = l_const_array_elem(source[..], nd[..], tn[..], sy[..], wk[..], cs[..], scan, et);
+                if !next_c.ok { break; }
+                if next_c.value != first.value { all_same = false; }
+                run = run + 1;
+                scan = nd[scan].next;
+            }
+            if k == 0 && run == total && all_same {
+                let v: i64 = l_expr(source[..], nd[..], tn[..], mut sy[..], wk[..], cs[..], mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], kid);
+                if l_failed(ls[..]) { return 0 - 1; }
+                let mut i: Inst = mk(op_array_fill(), nd[s].pos);
+                i.slot = slot;
+                emit(mut ins[..], mut bl[..], mut lw[..], mut ls[..], i, v, 0, 1);
+            } else if run >= 4 && all_same {
+                let v: i64 = l_expr(source[..], nd[..], tn[..], mut sy[..], wk[..], cs[..], mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], kid);
+                if l_failed(ls[..]) { return 0 - 1; }
+                let mut i: Inst = mk(op_array_fill(), nd[kid].pos);
+                i.slot = slot;
+                i.uimm = k as u64;
+                i.imm = run;
+                emit(mut ins[..], mut bl[..], mut lw[..], mut ls[..], i, v, 0, 1);
+            } else {
+                let mut data: Inst = mk(op_array_data(), nd[kid].pos);
+                data.slot = slot;
+                data.uimm = k as u64;
+                data.nq = run;
+                data.q0 = pool_reserve(mut ls[..], run);
+                if l_failed(ls[..]) { return 0 - 1; }
+                let mut cur: i64 = kid;
+                let mut w: i64 = ls[0].p0 + data.q0;
+                let mut j: i64 = 0;
+                while j < run {
+                    lw[w + j] = signed_bits(l_const_array_elem(source[..], nd[..], tn[..], sy[..], wk[..], cs[..], cur, et).value);
+                    cur = nd[cur].next;
+                    j = j + 1;
+                }
+                emit(mut ins[..], mut bl[..], mut lw[..], mut ls[..], data, 0, 0, 0);
+            }
+            if l_failed(ls[..]) { return 0 - 1; }
+            k = k + run;
+            kid = scan;
+        }
+    } else {
+        let mut kid: i64 = nd[init].a;
+        let mut k: u64 = 0;
+        while kid >= 0 {  // left to right, each stored at once
+            let v: i64 = l_expr(source[..], nd[..], tn[..], mut sy[..], wk[..], cs[..], mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], kid);
+            if l_failed(ls[..]) { return 0 - 1; }
+            let mut i: Inst = mk(op_array_set(), nd[kid].pos);
+            i.slot = slot;
+            i.uimm = k;
+            emit(mut ins[..], mut bl[..], mut lw[..], mut ls[..], i, v, 0, 1);
+            k = k + 1;
+            kid = nd[kid].next;
+        }
+    }
+    if l_failed(ls[..]) { return 0 - 1; }
+    return l_bind_slot(mut sy[..], mut lw[..], mut ls[..], sym, slot);
+}
+
+// After a fallible call defining v and e in the current block: branch to fail_b
+// if e is an error, else to ok_b, carrying v and e through hidden slots. Sets
+// v_ok (in ok_b) and reload_err (in fail_b), and leaves cur = fail_b.
+fn l_branch_on_err(ins: []mut PInst, bl: []mut IBlock, sl: []mut Slot, lw: []mut i64, ls: []mut LState, v: i64, e: i64, fail_b: i64, ok_b: i64, pos: i64) -> i64 {
+    let vs: i64 = l_hidden(mut sl[..], mut ls[..], 1, temp_ty(lw[..], ls[..], v));
+    if l_failed(ls[..]) { return 0 - 1; }
+    l_store(mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], vs, v, pos);
+    let es: i64 = l_hidden(mut sl[..], mut ls[..], 2, it_err());
+    if l_failed(ls[..]) { return 0 - 1; }
+    l_store(mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], es, e, pos);
+    let is: i64 = l_value(mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], op_iserr(), it_bool(), e, 0, 1, pos);
+    l_br(mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], is, fail_b, ok_b, pos);
+    ls[0].cur = fail_b;
+    ls[0].reload_err = l_load(mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], es, pos);
+    if it_own(sl[vs].ty) {
+        l_drop(mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], vs, pos);
+    }
+    ls[0].cur = ok_b;
+    ls[0].v_ok = l_load_or_take(mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], vs, pos);
+    ls[0].cur = fail_b;
+    return 0;
+}
+
+// B3-02 §6.2: alloc [v; n]: v, then n, then the allocation (Alloc may fail).
+fn l_alloc(source: []u8, nd: []Node, tn: []TName, sy: []mut Sym, wk: []i64, cs: []CheckState, ins: []mut PInst, bl: []mut IBlock, sl: []mut Slot, lw: []mut i64, ls: []mut LState, e: i64) -> ValErr {
+    let none: ValErr = ValErr { v: 0 - 1, e: 0 - 1 };
+    let t: i64 = ty_of_expr(source[..], nd[..], tn[..], sy[..], wk[..], cs[..], e);
+    let mut v: i64 = l_expr(source[..], nd[..], tn[..], mut sy[..], wk[..], cs[..], mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], nd[e].a);
+    if l_failed(ls[..]) { return none; }
+    let mut spilled: i64 = 0 - 1;
+    if branches(nd[..], nd[e].b) {
+        spilled = l_spill(mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], v, nd[e].pos);
+    }
+    let n: i64 = l_extent(source[..], nd[..], tn[..], mut sy[..], wk[..], cs[..], mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], nd[e].b);
+    if l_failed(ls[..]) { return none; }
+    if spilled >= 0 {
+        v = l_load(mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], spilled, nd[e].pos);
+    }
+    let mut i: Inst = mk(op_alloc(), nd[e].pos);
+    i.ty = t;
+    i.dst = new_temp(mut lw[..], mut ls[..], t);
+    i.dst2 = new_temp(mut lw[..], mut ls[..], it_err());
+    if l_failed(ls[..]) { return none; }
+    emit(mut ins[..], mut bl[..], mut lw[..], mut ls[..], i, v, n, 2);
+    return ValErr { v: i.dst, e: i.dst2 };
+}
+
+// A call. With `fallible`, returns (value, err); otherwise (value, -1).
+// ADR-0016 D4a: an argument followed by a branching argument is kept in a slot.
+fn l_call(source: []u8, nd: []Node, tn: []TName, sy: []mut Sym, wk: []i64, cs: []CheckState, ins: []mut PInst, bl: []mut IBlock, sl: []mut Slot, lw: []mut i64, ls: []mut LState, e: i64, fallible: bool) -> ValErr {
+    let none: ValErr = ValErr { v: 0 - 1, e: 0 - 1 };
+    let pos: i64 = nd[e].pos;
+    let callee: i64 = sym_at(source[..], sy[..], wk[..], cs[..], nd[e].ts);
+    if sy[callee].item < 0 && callee <= 3 {  // B8-CORE §7.5: one slice or string argument
+        let a: i64 = nd[e].a;
+        let mut arg: i64 = 0;
+        if nd[a].kind == NodeKind.EStr {
+            arg = l_str(mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], source[..], a, nd[a].ts, nd[a].pos);
+        } else {
+            arg = l_slice(source[..], nd[..], tn[..], mut sy[..], wk[..], cs[..], mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], a).t;
+        }
+        if l_failed(ls[..]) { return none; }
+        let mut io: Inst = mk(op_io(), pos);
+        io.callee = callee;
+        io.dst = new_temp(mut lw[..], mut ls[..], it_i64());
+        if l_failed(ls[..]) { return none; }
+        emit(mut ins[..], mut bl[..], mut lw[..], mut ls[..], io, arg, 0, 1);
+        return ValErr { v: io.dst, e: 0 - 1 };
+    }
+    let f: i64 = sy[callee].item;
+    let n: i64 = nd[e].b;
+    if n > 127 {  // general profile only (ADR-0026): the arrays below hold the bounded maximum
+        return l_call_many(source[..], nd[..], tn[..], mut sy[..], wk[..], cs[..], mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], e, fallible, callee, n, pos);
+    }
+    let mut a_temp: [127]i64 = [0 - 1; 127];
+    let mut a_spill: [127]i64 = [0 - 1; 127];
+    let mut a_kind: [127]i64 = [0; 127];   // 0 value, 1 owner, 2 string, 3 slice
+    let mut a_node: [127]i64 = [0 - 1; 127];
+    let mut a_lo: [127]i64 = [0 - 1; 127];
+    let mut a_hi: [127]i64 = [0 - 1; 127];
+    let mut a_again: [127]bool = [false; 127];
+    let mut param: i64 = 0 - 1;  // B8-CORE §4.9: a host primitive (f < 0) has its parameters in builtin_param
+    if f >= 0 { param = nd[f].a; }
+    let mut a: i64 = nd[e].a;
+    let mut k: i64 = 0;
+    while a >= 0 {
+        let mut later: bool = false;
+        let mut j: i64 = nd[a].next;
+        while j >= 0 && !later {
+            later = branches(nd[..], j);
+            j = nd[j].next;
+        }
+        a_node[k] = a;
+        let mut pty: i64 = builtin_param(f, k);
+        if f >= 0 { pty = nd[param].b; }
+        if ty_kind(pty) == 4 {
+            a_kind[k] = 1;
+            a_temp[k] = slot_at(source[..], sy[..], wk[..], cs[..], nd[a].ts);
+        } else if nd[a].kind == NodeKind.EStr {  // static: formed again just before the call if needed
+            a_kind[k] = 2;
+            a_temp[k] = l_str(mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], source[..], a, nd[a].ts, nd[a].pos);
+            a_again[k] = later;
+        } else if nd[a].kind == NodeKind.ESlice {
+            a_kind[k] = 3;
+            let r: SliceRes = l_slice(source[..], nd[..], tn[..], mut sy[..], wk[..], cs[..], mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], a);
+            if l_failed(ls[..]) { return none; }
+            a_temp[k] = r.t;
+            if later {
+                a_again[k] = true;
+                if r.lo >= 0 {
+                    a_lo[k] = l_spill(mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], r.lo, nd[a].pos);
+                    a_hi[k] = l_spill(mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], r.hi, nd[a].pos);
+                }
+            }
+        } else {
+            a_temp[k] = l_expr(source[..], nd[..], tn[..], mut sy[..], wk[..], cs[..], mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], a);
+            if l_failed(ls[..]) { return none; }
+            if later {
+                a_spill[k] = l_spill(mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], a_temp[k], nd[a].pos);
+            }
+        }
+        if l_failed(ls[..]) { return none; }
+        k = k + 1;
+        a = nd[a].next;
+        if f >= 0 { param = nd[param].next; }
+    }
+    k = 0;
+    while k < n {
+        if a_kind[k] == 1 {
+            a_temp[k] = l_load_or_take(mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], a_temp[k], pos);
+        }
+        if a_spill[k] >= 0 {
+            a_temp[k] = l_load(mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], a_spill[k], pos);
+        }
+        if a_kind[k] == 2 && a_again[k] {
+            a_temp[k] = l_str(mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], source[..], a_node[k], nd[a_node[k]].ts, nd[a_node[k]].pos);
+        }
+        if a_kind[k] == 3 && a_again[k] {
+            let mut lo: i64 = 0 - 1;
+            let mut hi: i64 = 0 - 1;
+            if a_lo[k] >= 0 { lo = l_load(mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], a_lo[k], pos); }
+            if a_hi[k] >= 0 { hi = l_load(mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], a_hi[k], pos); }
+            a_temp[k] = l_make_slice(source[..], nd[..], tn[..], mut sy[..], wk[..], cs[..], mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], a_node[k], lo, hi);
+        }
+        if l_failed(ls[..]) { return none; }
+        k = k + 1;
+    }
+    let mut c: Inst = mk(op_call(), pos);
+    c.callee = callee;
+    if f < 0 {  // B8-CORE §4.9: io sys_NAME, an i64 result (lower.cpp Signature::host)
+        c.op = op_io();
+        c.dst = new_temp(mut lw[..], mut ls[..], it_i64());
+    } else {
+        if has_flag(nd[f], f_extern_import()) { c.op = op_call_foreign(); }
+        c.dst = new_temp(mut lw[..], mut ls[..], to_ty(source[..], tn[..], sy[..], wk[..], cs[..], nd[f].b));
+    }
+    if fallible {
+        c.dst2 = new_temp(mut lw[..], mut ls[..], it_err());
+    }
+    let at: i64 = pool_reserve(mut ls[..], n);
+    if l_failed(ls[..]) { return none; }
+    k = 0;
+    while k < n {
+        lw[ls[0].p0 + at + k] = a_temp[k];
+        k = k + 1;
+    }
+    c.a0 = at;
+    c.na = n;
+    emit(mut ins[..], mut bl[..], mut lw[..], mut ls[..], c, 0, 0, 0 - 1);
+    return ValErr { v: c.dst, e: c.dst2 };
+}
+
+// l_call, for more arguments than its frame's arrays hold: the same steps, on owned tables.
+fn l_call_many(source: []u8, nd: []Node, tn: []TName, sy: []mut Sym, wk: []i64, cs: []CheckState, ins: []mut PInst, bl: []mut IBlock, sl: []mut Slot, lw: []mut i64, ls: []mut LState, e: i64, fallible: bool, callee: i64, n: i64, pos: i64) -> ValErr {
+    let none: ValErr = ValErr { v: 0 - 1, e: 0 - 1 };
+    let f: i64 = sy[callee].item;
+    let mut a_temp: own []i64 = alloc [0 - 1; n] else e_a_temp {
+        l_fail(mut ls[..], host_limit_code(), pos);
+        return none;
+    }
+    let mut a_spill: own []i64 = alloc [0 - 1; n] else e_a_spill {
+        l_fail(mut ls[..], host_limit_code(), pos);
+        return none;
+    }
+    let mut a_kind: own []i64 = alloc [0; n] else e_a_kind {
+        l_fail(mut ls[..], host_limit_code(), pos);
+        return none;
+    }
+    let mut a_node: own []i64 = alloc [0 - 1; n] else e_a_node {
+        l_fail(mut ls[..], host_limit_code(), pos);
+        return none;
+    }
+    let mut a_lo: own []i64 = alloc [0 - 1; n] else e_a_lo {
+        l_fail(mut ls[..], host_limit_code(), pos);
+        return none;
+    }
+    let mut a_hi: own []i64 = alloc [0 - 1; n] else e_a_hi {
+        l_fail(mut ls[..], host_limit_code(), pos);
+        return none;
+    }
+    let mut a_again: own []bool = alloc [false; n] else e_again {
+        l_fail(mut ls[..], host_limit_code(), pos);
+        return none;
+    }
+    let mut param: i64 = 0 - 1;  // B8-CORE §4.9: a host primitive (f < 0) has its parameters in builtin_param
+    if f >= 0 { param = nd[f].a; }
+    let mut a: i64 = nd[e].a;
+    let mut k: i64 = 0;
+    while a >= 0 {
+        let mut later: bool = false;
+        let mut j: i64 = nd[a].next;
+        while j >= 0 && !later {
+            later = branches(nd[..], j);
+            j = nd[j].next;
+        }
+        a_node[k] = a;
+        let mut pty: i64 = builtin_param(f, k);
+        if f >= 0 { pty = nd[param].b; }
+        if ty_kind(pty) == 4 {
+            a_kind[k] = 1;
+            a_temp[k] = slot_at(source[..], sy[..], wk[..], cs[..], nd[a].ts);
+        } else if nd[a].kind == NodeKind.EStr {  // static: formed again just before the call if needed
+            a_kind[k] = 2;
+            a_temp[k] = l_str(mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], source[..], a, nd[a].ts, nd[a].pos);
+            a_again[k] = later;
+        } else if nd[a].kind == NodeKind.ESlice {
+            a_kind[k] = 3;
+            let r: SliceRes = l_slice(source[..], nd[..], tn[..], mut sy[..], wk[..], cs[..], mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], a);
+            if l_failed(ls[..]) { return none; }
+            a_temp[k] = r.t;
+            if later {
+                a_again[k] = true;
+                if r.lo >= 0 {
+                    a_lo[k] = l_spill(mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], r.lo, nd[a].pos);
+                    a_hi[k] = l_spill(mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], r.hi, nd[a].pos);
+                }
+            }
+        } else {
+            a_temp[k] = l_expr(source[..], nd[..], tn[..], mut sy[..], wk[..], cs[..], mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], a);
+            if l_failed(ls[..]) { return none; }
+            if later {
+                a_spill[k] = l_spill(mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], a_temp[k], nd[a].pos);
+            }
+        }
+        if l_failed(ls[..]) { return none; }
+        k = k + 1;
+        a = nd[a].next;
+        if f >= 0 { param = nd[param].next; }
+    }
+    k = 0;
+    while k < n {
+        if a_kind[k] == 1 {
+            a_temp[k] = l_load_or_take(mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], a_temp[k], pos);
+        }
+        if a_spill[k] >= 0 {
+            a_temp[k] = l_load(mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], a_spill[k], pos);
+        }
+        if a_kind[k] == 2 && a_again[k] {
+            a_temp[k] = l_str(mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], source[..], a_node[k], nd[a_node[k]].ts, nd[a_node[k]].pos);
+        }
+        if a_kind[k] == 3 && a_again[k] {
+            let mut lo: i64 = 0 - 1;
+            let mut hi: i64 = 0 - 1;
+            if a_lo[k] >= 0 { lo = l_load(mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], a_lo[k], pos); }
+            if a_hi[k] >= 0 { hi = l_load(mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], a_hi[k], pos); }
+            a_temp[k] = l_make_slice(source[..], nd[..], tn[..], mut sy[..], wk[..], cs[..], mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], a_node[k], lo, hi);
+        }
+        if l_failed(ls[..]) { return none; }
+        k = k + 1;
+    }
+    let mut c: Inst = mk(op_call(), pos);
+    c.callee = callee;
+    if f < 0 {  // B8-CORE §4.9: io sys_NAME, an i64 result (lower.cpp Signature::host)
+        c.op = op_io();
+        c.dst = new_temp(mut lw[..], mut ls[..], it_i64());
+    } else {
+        if has_flag(nd[f], f_extern_import()) { c.op = op_call_foreign(); }
+        c.dst = new_temp(mut lw[..], mut ls[..], to_ty(source[..], tn[..], sy[..], wk[..], cs[..], nd[f].b));
+    }
+    if fallible {
+        c.dst2 = new_temp(mut lw[..], mut ls[..], it_err());
+    }
+    let at: i64 = pool_reserve(mut ls[..], n);
+    if l_failed(ls[..]) { return none; }
+    k = 0;
+    while k < n {
+        lw[ls[0].p0 + at + k] = a_temp[k];
+        k = k + 1;
+    }
+    c.a0 = at;
+    c.na = n;
+    emit(mut ins[..], mut bl[..], mut lw[..], mut ls[..], c, 0, 0, 0 - 1);
+    return ValErr { v: c.dst, e: c.dst2 };
+}
+
+// A slice argument: evaluates lo then hi, then forms (and checks) the view.
+fn l_slice(source: []u8, nd: []Node, tn: []TName, sy: []mut Sym, wk: []i64, cs: []CheckState, ins: []mut PInst, bl: []mut IBlock, sl: []mut Slot, lw: []mut i64, ls: []mut LState, a: i64) -> SliceRes {
+    if has_flag(nd[a], f_full()) {
+        return SliceRes { t: l_make_slice(source[..], nd[..], tn[..], mut sy[..], wk[..], cs[..], mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], a, 0 - 1, 0 - 1), lo: 0 - 1, hi: 0 - 1 };
+    }
+    let none: SliceRes = SliceRes { t: 0 - 1, lo: 0 - 1, hi: 0 - 1 };
+    let mut lo: i64 = l_extent(source[..], nd[..], tn[..], mut sy[..], wk[..], cs[..], mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], nd[a].b);
+    if l_failed(ls[..]) { return none; }
+    let mut lo_s: i64 = 0 - 1;
+    if branches(nd[..], nd[a].c) {
+        lo_s = l_spill(mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], lo, nd[a].pos);
+    }
+    let hi: i64 = l_extent(source[..], nd[..], tn[..], mut sy[..], wk[..], cs[..], mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], nd[a].c);
+    if l_failed(ls[..]) { return none; }
+    if lo_s >= 0 {
+        lo = l_load(mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], lo_s, nd[a].pos);
+    }
+    return SliceRes { t: l_make_slice(source[..], nd[..], tn[..], mut sy[..], wk[..], cs[..], mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], a, lo, hi), lo: lo, hi: hi };
+}
+
+fn l_make_slice(source: []u8, nd: []Node, tn: []TName, sy: []mut Sym, wk: []i64, cs: []CheckState, ins: []mut PInst, bl: []mut IBlock, sl: []mut Slot, lw: []mut i64, ls: []mut LState, a: i64, lo: i64, hi: i64) -> i64 {
+    let src: i64 = slot_at(source[..], sy[..], wk[..], cs[..], nd[nd[a].a].ts);
+    let mut t: i64 = it_elem(sl[src].ty) + 8;
+    if has_flag(nd[a], f_mut()) { t = t + 16; }
+    let mut i: Inst = mk(op_slice(), nd[a].pos);
+    i.slot = src;
+    i.dst = new_temp(mut lw[..], mut ls[..], t);
+    if l_failed(ls[..]) { return 0 - 1; }
+    if lo >= 0 {
+        emit(mut ins[..], mut bl[..], mut lw[..], mut ls[..], i, lo, hi, 2);
+    } else {
+        emit(mut ins[..], mut bl[..], mut lw[..], mut ls[..], i, 0, 0, 0);
+    }
+    return i.dst;
+}
+
+fn l_str(ins: []mut PInst, bl: []mut IBlock, sl: []mut Slot, lw: []mut i64, ls: []mut LState, source: []u8, a: i64, token: i64, pos: i64) -> i64 {  // B8-CORE §4.6, §7.4
+    let mut i: Inst = mk(op_const_str(), pos);
+    i.str = token;
+    i.dst = new_temp(mut lw[..], mut ls[..], it_str());
+    if l_failed(ls[..]) { return 0 - 1; }
+    emit(mut ins[..], mut bl[..], mut lw[..], mut ls[..], i, 0, 0, 0);
+    return i.dst;
+}
+
+// ---- expressions ----
+
+fn binary_ir_op(op: u8) -> i64 {
+    match op {
+        3 => { return op_eq(); }
+        4 => { return op_ne(); }
+        5 => { return op_lt(); }
+        6 => { return op_le(); }
+        7 => { return op_gt(); }
+        8 => { return op_ge(); }
+        9 => { return op_or(); }
+        10 => { return op_xor(); }
+        11 => { return op_and(); }
+        12 => { return op_shl(); }
+        13 => { return op_shr(); }
+        14 => { return op_add(); }
+        15 => { return op_sub(); }
+        16 => { return op_mul(); }
+        17 => { return op_div(); }
+        else => { return op_rem(); }
+    }
+}
+
+fn l_is_size(nd: []Node, e: i64) -> bool {
+    return ty_kind(nd[e].ty) == 0 && ty_scalar(nd[e].ty) == 6;
+}
+
+// An index, slice bound or count: a size operand reaches the (i64) check saturated, so
+// one past any object is BOUNDS or EXHAUSTED (ADR-0026 D3; lower.cpp extent_value).
+fn l_extent(source: []u8, nd: []Node, tn: []TName, sy: []mut Sym, wk: []i64, cs: []CheckState, ins: []mut PInst, bl: []mut IBlock, sl: []mut Slot, lw: []mut i64, ls: []mut LState, e: i64) -> i64 {
+    let v: i64 = l_expr(source[..], nd[..], tn[..], mut sy[..], wk[..], cs[..], mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], e);
+    if l_failed(ls[..]) || !l_is_size(nd[..], e) { return v; }
+    return l_value(mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], op_size_sat(), it_i64(), v, 0, 1, nd[e].pos);
+}
+
+fn l_expr(source: []u8, nd: []Node, tn: []TName, sy: []mut Sym, wk: []i64, cs: []CheckState, ins: []mut PInst, bl: []mut IBlock, sl: []mut Slot, lw: []mut i64, ls: []mut LState, e: i64) -> i64 {
+    let k: NodeKind = nd[e].kind;
+    let pos: i64 = nd[e].pos;
+    if k == NodeKind.EInt {
+        let t: i64 = ty_of_expr(source[..], nd[..], tn[..], sy[..], wk[..], cs[..], e);
+        let v: u64 = literal_value(source[..], nd[e].ts).value;
+        if t == it_i64() {
+            return l_cnst(mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], v as i64, pos);
+        }
+        return l_const_u(mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], t, v, pos);
+    }
+    if k == NodeKind.EBool {
+        return l_const_bool(mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], has_flag(nd[e], f_boolv()), pos);
+    }
+    if k == NodeKind.EName {
+        return l_load_or_take(mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], slot_at(source[..], sy[..], wk[..], cs[..], nd[e].ts), pos);
+    }
+    if k == NodeKind.EUnary {
+        let v: i64 = l_expr(source[..], nd[..], tn[..], mut sy[..], wk[..], cs[..], mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], nd[e].a);
+        if l_failed(ls[..]) { return 0 - 1; }
+        let mut op: i64 = op_bitnot();
+        if nd[e].op == 19 { op = op_neg(); }
+        if nd[e].op == 20 { op = op_not(); }
+        return l_value(mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], op, temp_ty(lw[..], ls[..], v), v, 0, 1, pos);
+    }
+    if k == NodeKind.EBinary {
+        if nd[e].op == 1 || nd[e].op == 2 {
+            return l_short(source[..], nd[..], tn[..], mut sy[..], wk[..], cs[..], mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], e);
+        }
+        let mut l: i64 = l_expr(source[..], nd[..], tn[..], mut sy[..], wk[..], cs[..], mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], nd[e].a);  // §7.2: left before right
+        if l_failed(ls[..]) { return 0 - 1; }
+        let mut spilled: i64 = 0 - 1;
+        if branches(nd[..], nd[e].b) {
+            spilled = l_spill(mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], l, pos);
+        }
+        let r: i64 = l_expr(source[..], nd[..], tn[..], mut sy[..], wk[..], cs[..], mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], nd[e].b);
+        if l_failed(ls[..]) { return 0 - 1; }
+        if spilled >= 0 {
+            l = l_load(mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], spilled, pos);
+        }
+        let mut op: i64 = binary_ir_op(nd[e].op);
+        if l_is_size(nd[..], nd[e].a) {
+            if op == op_add() { op = op_size_add(); }
+            if op == op_mul() { op = op_size_mul(); }
+        }
+        let mut t: i64 = temp_ty(lw[..], ls[..], l);
+        if op >= op_lt() && op <= op_ne() {
+            t = it_bool();
+        }
+        return l_value(mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], op, t, l, r, 2, pos);
+    }
+    if k == NodeKind.ECall {
+        return l_call(source[..], nd[..], tn[..], mut sy[..], wk[..], cs[..], mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], e, false).v;
+    }
+    if k == NodeKind.ETry {  // ADR-0016 D4
+        let inner: i64 = nd[e].a;
+        let mut r: ValErr = ValErr { v: 0, e: 0 };
+        if nd[inner].kind == NodeKind.EAlloc {
+            r = l_alloc(source[..], nd[..], tn[..], mut sy[..], wk[..], cs[..], mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], inner);
+        } else {
+            r = l_call(source[..], nd[..], tn[..], mut sy[..], wk[..], cs[..], mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], inner, true);
+        }
+        if l_failed(ls[..]) { return 0 - 1; }
+        let fail_b: i64 = new_block(mut bl[..], mut ls[..], 18);
+        let ok_b: i64 = new_block(mut bl[..], mut ls[..], 19);
+        if l_failed(ls[..]) { return 0 - 1; }
+        l_branch_on_err(mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], r.v, r.e, fail_b, ok_b, pos);
+        if l_failed(ls[..]) { return 0 - 1; }
+        let err: i64 = ls[0].reload_err;
+        drop_above(mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], 0 - 1, pos);  // B3-02 §6.3: the propagating failure drops the call's owners
+        emit(mut ins[..], mut bl[..], mut lw[..], mut ls[..], mk(op_fail(), pos), err, 0, 1);
+        ls[0].cur = ok_b;
+        return ls[0].v_ok;
+    }
+    if k == NodeKind.EIndex {
+        let slot: i64 = slot_at(source[..], sy[..], wk[..], cs[..], nd[nd[e].a].ts);
+        let idx: i64 = l_extent(source[..], nd[..], tn[..], mut sy[..], wk[..], cs[..], mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], nd[e].b);
+        if l_failed(ls[..]) { return 0 - 1; }
+        let mut i: Inst = mk(op_index_load(), pos);
+        i.slot = slot;
+        i.dst = new_temp(mut lw[..], mut ls[..], it_elem(sl[slot].ty));
+        if l_failed(ls[..]) { return 0 - 1; }
+        emit(mut ins[..], mut bl[..], mut lw[..], mut ls[..], i, idx, 0, 1);
+        return i.dst;
+    }
+    if k == NodeKind.ELen {
+        let mut i: Inst = mk(op_len(), pos);
+        i.slot = slot_at(source[..], sy[..], wk[..], cs[..], nd[nd[e].a].ts);
+        i.dst = new_temp(mut lw[..], mut ls[..], it_i64());
+        if l_failed(ls[..]) { return 0 - 1; }
+        emit(mut ins[..], mut bl[..], mut lw[..], mut ls[..], i, 0, 0, 0);
+        if !has_flag(nd[e], f_sized()) { return i.dst; }
+        let mut c: Inst = mk(op_cast(), pos);  // extent(x): never negative, so the checked cast cannot trap
+        c.ty = 4;
+        c.dst = new_temp(mut lw[..], mut ls[..], 4);
+        if l_failed(ls[..]) { return 0 - 1; }
+        emit(mut ins[..], mut bl[..], mut lw[..], mut ls[..], c, i.dst, 0, 1);
+        return c.dst;
+    }
+    if k == NodeKind.ECast {
+        let v: i64 = l_expr(source[..], nd[..], tn[..], mut sy[..], wk[..], cs[..], mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], nd[e].a);
+        if l_failed(ls[..]) { return 0 - 1; }
+        let mut i: Inst = mk(op_cast(), pos);
+        i.ty = nd[e].op as i64;
+        if i.ty == 6 { i.ty = 4; }  // size is a u64 cell
+        i.dst = new_temp(mut lw[..], mut ls[..], i.ty);
+        if l_failed(ls[..]) { return 0 - 1; }
+        emit(mut ins[..], mut bl[..], mut lw[..], mut ls[..], i, v, 0, 1);
+        return i.dst;
+    }
+    if k == NodeKind.EVariant {
+        let s: i64 = sym_at(source[..], sy[..], wk[..], cs[..], nd[e].ts);
+        if sy[s].item_kind == 4 {  // ADR-0024 D1: an ordinal
+            return l_const_u(mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], 2, c_variant_number(source[..], nd[..], tn[..], sy[..], wk[..], cs[..], nd[e].ty, nd[e].b), pos);
+        }
+        let mut i: Inst = mk(op_const_err(), pos);
+        i.uimm = c_variant_number(source[..], nd[..], tn[..], sy[..], wk[..], cs[..], nd[e].ty, nd[e].b);
+        i.dst = new_temp(mut lw[..], mut ls[..], it_err());
+        if l_failed(ls[..]) { return 0 - 1; }
+        emit(mut ins[..], mut bl[..], mut lw[..], mut ls[..], i, 0, 0, 0);
+        return i.dst;
+    }
+    if k == NodeKind.EField {  // B8-CORE §7.2: the struct value, then the field
+        let v: i64 = l_expr(source[..], nd[..], tn[..], mut sy[..], wk[..], cs[..], mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], nd[e].a);
+        if l_failed(ls[..]) { return 0 - 1; }
+        let vt: i64 = temp_ty(lw[..], ls[..], v);
+        let f: i64 = field_index(source[..], nd[..], lw[..], vt, nd[e].b);
+        let mut i: Inst = mk(op_field(), pos);
+        i.uimm = f as u64;
+        i.dst = new_temp(mut lw[..], mut ls[..], struct_ty_field(source[..], nd[..], tn[..], sy[..], wk[..], cs[..], lw[..], vt, f));
+        if l_failed(ls[..]) { return 0 - 1; }
+        emit(mut ins[..], mut bl[..], mut lw[..], mut ls[..], i, v, 0, 1);
+        return i.dst;
+    }
+    if k == NodeKind.EStructLit {
+        return l_struct_lit(source[..], nd[..], tn[..], mut sy[..], wk[..], cs[..], mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], e);
+    }
+    return l_fail(mut ls[..], 4000, pos);  // IR00: slices, arrays, alloc and strings are lowered by their consumers
+}
+
+// B8-CORE §7.2: initialisers in written order, then the value in declaration order.
+fn l_struct_lit(source: []u8, nd: []Node, tn: []TName, sy: []mut Sym, wk: []i64, cs: []CheckState, ins: []mut PInst, bl: []mut IBlock, sl: []mut Slot, lw: []mut i64, ls: []mut LState, e: i64) -> i64 {
+    let t: i64 = ty_of_expr(source[..], nd[..], tn[..], sy[..], wk[..], cs[..], e);
+    let n: i64 = list_count(nd[..], nd[e].a);
+    // The written initialisers' temporaries, then the declaration-order operands, in the pool.
+    let at: i64 = pool_reserve(mut ls[..], 2 * n);
+    if l_failed(ls[..]) { return 0 - 1; }
+    let base: i64 = ls[0].p0 + at;
+    let mut kid: i64 = nd[e].a;
+    let mut k: i64 = 0;
+    while kid >= 0 {
+        let mut later: bool = false;
+        let mut j: i64 = nd[kid].next;
+        while j >= 0 && !later {
+            later = branches(nd[..], nd[j].a);
+            j = nd[j].next;
+        }
+        let v: i64 = l_expr(source[..], nd[..], tn[..], mut sy[..], wk[..], cs[..], mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], nd[kid].a);
+        if l_failed(ls[..]) { return 0 - 1; }
+        lw[base + k] = v;
+        lw[base + n + k] = 0 - 1;
+        if later {
+            lw[base + n + k] = l_spill(mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], v, pos_of(nd[..], e));
+            if l_failed(ls[..]) { return 0 - 1; }
+        }
+        k = k + 1;
+        kid = nd[kid].next;
+    }
+    k = 0;
+    while k < n {
+        if lw[base + n + k] >= 0 {
+            lw[base + k] = l_load(mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], lw[base + n + k], nd[e].pos);
+            if l_failed(ls[..]) { return 0 - 1; }
+        }
+        k = k + 1;
+    }
+    // Declaration order: field f takes the written initialiser of the same name.
+    let mut f: i64 = nd[struct_node(lw[..], it_sid(t))].a;
+    let mut d: i64 = 0;
+    while f >= 0 {
+        let mut w: i64 = nd[e].a;
+        let mut j: i64 = 0;
+        while !same_text(source[..], nd[w].pos, nd[f].pos) {
+            w = nd[w].next;
+            j = j + 1;
+        }
+        lw[base + n + d] = lw[base + j];
+        d = d + 1;
+        f = nd[f].next;
+    }
+    let mut i: Inst = mk(op_struct_new(), nd[e].pos);
+    i.ty = t;
+    i.dst = new_temp(mut lw[..], mut ls[..], t);
+    if l_failed(ls[..]) { return 0 - 1; }
+    i.a0 = at + n;
+    i.na = n;
+    emit(mut ins[..], mut bl[..], mut lw[..], mut ls[..], i, 0, 0, 0 - 1);
+    return i.dst;
+}
+
+fn pos_of(nd: []Node, e: i64) -> i64 {
+    return nd[e].pos;
+}
+
+// a && b  ==>  slot = a ? b : false ;   a || b  ==>  slot = a ? true : b   (§7.2)
+fn l_short(source: []u8, nd: []Node, tn: []TName, sy: []mut Sym, wk: []i64, cs: []CheckState, ins: []mut PInst, bl: []mut IBlock, sl: []mut Slot, lw: []mut i64, ls: []mut LState, e: i64) -> i64 {
+    let pos: i64 = nd[e].pos;
+    let is_and: bool = nd[e].op == 2;
+    let slot: i64 = add_slot(mut sl[..], mut ls[..], 2, ls[0].nslot, 0, it_bool());
+    if l_failed(ls[..]) { return 0 - 1; }
+    let l: i64 = l_expr(source[..], nd[..], tn[..], mut sy[..], wk[..], cs[..], mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], nd[e].a);
+    if l_failed(ls[..]) { return 0 - 1; }
+    let mut h: i64 = 20;  // and.rhs, and.false, and.join; or.rhs, or.true, or.join
+    if !is_and { h = 23; }
+    let rhs_b: i64 = new_block(mut bl[..], mut ls[..], h);
+    let short_b: i64 = new_block(mut bl[..], mut ls[..], h + 1);
+    let join_b: i64 = new_block(mut bl[..], mut ls[..], h + 2);
+    if l_failed(ls[..]) { return 0 - 1; }
+    if is_and {
+        l_br(mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], l, rhs_b, short_b, pos);
+    } else {
+        l_br(mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], l, short_b, rhs_b, pos);
+    }
+    ls[0].cur = rhs_b;
+    let r: i64 = l_expr(source[..], nd[..], tn[..], mut sy[..], wk[..], cs[..], mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], nd[e].b);
+    if l_failed(ls[..]) { return 0 - 1; }
+    l_store(mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], slot, r, pos);
+    l_jmp(mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], join_b, pos);
+    ls[0].cur = short_b;
+    let c: i64 = l_const_bool(mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], !is_and, pos);
+    l_store(mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], slot, c, pos);
+    l_jmp(mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], join_b, pos);
+    ls[0].cur = join_b;
+    return l_load(mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], slot, pos);
+}
+
+// ---- a function ----
+
+// Lowers function node f into the IR buffers (lower.cpp Lowerer::run).
+fn lower_function(source: []u8, nd: []Node, tn: []TName, sy: []mut Sym, wk: []i64, cs: []CheckState, ins: []mut PInst, bl: []mut IBlock, sl: []mut Slot, lw: []mut i64, ls: []mut LState, f: i64) -> i64 {
+    let mut k: i64 = 0;
+    while k < ls[0].ntouched {  // unique slot names are per function
+        sy[lw[ls[0].u0 + k]].uses = 0;
+        k = k + 1;
+    }
+    ls[0].err = 0;
+    ls[0].fn_node = f;
+    ls[0].cur = 0 - 1;
+    ls[0].labels = 0;
+    ls[0].hidden = 0;
+    ls[0].ninst = 0;
+    ls[0].nblock = 0;
+    ls[0].nslot = 0;
+    ls[0].ntemp = 0;
+    ls[0].npool = 0;
+    ls[0].nstack = 0;
+    ls[0].scope_top = 0 - 1;
+    ls[0].loop_top = 0 - 1;
+    ls[0].ntouched = 0;
+    l_push_scope(mut lw[..], mut ls[..]);
+    let mut p: i64 = nd[f].a;
+    while p >= 0 {
+        let s: i64 = l_bind(mut sy[..], mut sl[..], mut lw[..], mut ls[..], sym_at(source[..], sy[..], wk[..], cs[..], nd[p].pos),
+                          to_ty(source[..], tn[..], sy[..], wk[..], cs[..], nd[p].b));
+        if l_failed(ls[..]) { return 0 - 1; }
+        sl[s].is_mut = false;  // B3-02 §4.6: owned parameters are not mut
+        p = nd[p].next;
+    }
+    ls[0].nparams = ls[0].nslot;
+    if has_flag(nd[f], f_extern_import()) {
+        l_pop_entries(mut sy[..], lw[..], mut ls[..], ls[0].scope_top);
+        return 0;
+    }
+    ls[0].cur = new_block(mut bl[..], mut ls[..], 0);
+    if l_failed(ls[..]) { return 0 - 1; }
+    l_block(source[..], nd[..], tn[..], mut sy[..], wk[..], cs[..], mut ins[..], mut bl[..], mut sl[..], mut lw[..], mut ls[..], nd[f].d, nd[nd[f].d].pos);
+    if l_failed(ls[..]) { return 0 - 1; }
+    l_pop_entries(mut sy[..], lw[..], mut ls[..], ls[0].scope_top);  // the parameters' scope
+    if ls[0].cur >= 0 {
+        return l_fail(mut ls[..], 4000, nd[f].pos);
+    }
+    return 0;
+}
+
+// ---- buffer sizes ----
+
+struct LCaps {
+    inst: i64,
+    block: i64,
+    slot: i64,
+    temp: i64,
+    pool: i64,
+    stack: i64
+}
+
+fn first_caps() -> LCaps {
+    return LCaps { inst: 1024, block: 256, slot: 256, temp: 2048, pool: 2048, stack: 256 };
+}
+
+fn grow_step(cur: i64) -> i64 {
+    if cur >= 32768 { return cur + 16384; }
+    return 2 * cur;
+}
+
+// Grows the buffer that overflowed: the err_pos of a capacity failure (1 inst, 2 block, 3 slot, 4 temp,
+// 5 pool, 6 stack). Past 32,768 entries, grows in 16,384-entry steps to avoid 2x overshoot in bounded memory.
+fn grown(c: LCaps, which: i64) -> LCaps {
+    let mut g: LCaps = c;
+    if which == 1 { g.inst = grow_step(c.inst); }
+    if which == 2 { g.block = grow_step(c.block); }
+    if which == 3 { g.slot = grow_step(c.slot); }
+    if which == 4 { g.temp = grow_step(c.temp); }
+    if which == 5 { g.pool = grow_step(c.pool); }
+    if which == 6 { g.stack = grow_step(c.stack); }
+    return g;
+}
+
+// msize: the module region (3 * structs + 3 entries) at the start of lw.
+fn make_lstate(msize: i64, c: LCaps) -> LState {
+    let t0: i64 = msize;
+    let p0: i64 = t0 + c.temp;
+    let k0: i64 = p0 + c.pool;
+    let u0: i64 = k0 + c.stack;
+    return LState { general: false, err: 0, err_pos: 0, fn_node: 0 - 1, cur: 0 - 1, labels: 0, hidden: 0, ninst: 0, cap_inst: c.inst,
+                    nblock: 0, cap_block: c.block, nslot: 0, cap_slot: c.slot, nparams: 0, ntemp: 0, cap_temp: c.temp,
+                    npool: 0, cap_pool: c.pool, t0: t0, p0: p0, k0: k0, nstack: 0, cap_stack: c.stack,
+                    scope_top: 0 - 1, loop_top: 0 - 1, u0: u0, ntouched: 0, v_ok: 0 - 1, reload_err: 0 - 1,
+                    x0: u0 + c.slot, v0: u0 + c.slot + c.temp };
+}
+
+fn lw_size(msize: i64, c: LCaps) -> i64 {
+    return msize + c.temp + c.pool + c.stack + c.slot + c.temp;
+}
+
+// Before the buffers are replaced: forget the use counts of the last function's names.
+fn reset_uses(sy: []mut Sym, lw: []i64, ls: []mut LState) -> i64 {
+    let mut k: i64 = 0;
+    while k < ls[0].ntouched {
+        sy[lw[ls[0].u0 + k]].uses = 0;
+        k = k + 1;
+    }
+    ls[0].ntouched = 0;
+    return 0;
+}

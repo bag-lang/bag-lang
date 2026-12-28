@@ -1,0 +1,2 @@
+use extra;
+fn main() -> i64 { return extra::five(); }

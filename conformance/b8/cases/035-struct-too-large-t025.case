@@ -1,0 +1,11 @@
+// case: b8-035
+// expect: reject T025
+// spec: B8-CORE §4.3
+// why: S0 is 64 bytes, S1 512, S2 4 096, S3 32 768, so S4 is 98 304 > 65 536
+// ---
+struct S0 { a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64, h: i64 }
+struct S1 { a: S0, b: S0, c: S0, d: S0, e: S0, f: S0, g: S0, h: S0 }
+struct S2 { a: S1, b: S1, c: S1, d: S1, e: S1, f: S1, g: S1, h: S1 }
+struct S3 { a: S2, b: S2, c: S2, d: S2, e: S2, f: S2, g: S2, h: S2 }
+struct S4 { a: S3, b: S3, c: S3 }
+fn main() -> i64 { return 0; }

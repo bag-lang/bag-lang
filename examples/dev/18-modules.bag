@@ -1,0 +1,23 @@
+// A module of the package: lib/util/text.bag is the module util::text. Its items are reached through
+// the alias, here its last segment, and only its `pub` items can be.
+use util::text;
+
+fn sum_to(n: i64) -> i64 {
+    let mut total: i64 = 0;
+    for i in 1..n + 1 {
+        total = total + i;
+    }
+    return total;
+}
+
+fn main() -> i64 {
+    let v: i64 = text::parse_i64("41") else e {
+        if e == text::ParseInt.EMPTY { return 1; }
+        return 2;
+    }
+    text::print_i64(v + 1);
+    write_stdout(" ");
+    text::print_i64(sum_to(4));
+    write_stdout("\n");
+    return 0;
+}

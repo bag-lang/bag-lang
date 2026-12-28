@@ -1,0 +1,23 @@
+// case: b302-038
+// expect: return 6
+// spec: B3-02 B3 §5.5
+// why: the shared view belongs to h's call, which finishes before f begins: not T013
+// ---
+fn sum8(s: []u8) -> i64 {
+    let mut t = 0;
+    for i in 0..len(s) { t = t + (s[i] as i64); }
+    return t;
+}
+fn f(s: []mut u8, k: i64) -> i64 {
+    s[0] = 3;
+    return k;
+}
+fn body() -> i64 ! Alloc {
+    let mut x: own []u8 = try alloc [1; 3];
+    let k = f(mut x[..], sum8(x[..]));
+    return k + (x[0] as i64);
+}
+fn main() -> i64 {
+    let r = body() else e { return 0 - (e as i64); }
+    return r;
+}

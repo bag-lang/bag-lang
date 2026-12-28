@@ -1,0 +1,22 @@
+// Multi-library consumer example (Library 2: prefix `scr`):
+// Independent scoring library coexisting with `ldg` in one C host.
+extern "C" struct ScoreInput {
+    net: i64,
+    weight: u32,
+    capped: bool
+}
+
+extern "C" fn scr_score(inp: ScoreInput, tags: []mut u8) -> i64 as "scr_score" {
+    let raw: i64 = inp.net * (inp.weight as i64);
+    let mut res: i64 = raw;
+    if inp.capped && res > 50000 { res = 50000; }
+    if len(tags) >= 2 {
+        tags[0] = 0x53;
+        if inp.capped { tags[1] = 0x43; } else { tags[1] = 0x52; }
+    }
+    return res;
+}
+
+extern "C" fn scr_div_trap(a: i64, b: i64) -> i64 as "scr_div_trap" {
+    return a / b;
+}

@@ -1,0 +1,1107 @@
+// Driver: the B9 native compiler (ADR-0025, PROPOSED). Standard input is one
+// header line naming the target, `target x86_64-linux` or `target
+// x86_64-windows`, then the source; standard output is the executable for that
+// target, written by the compiler itself (63-nimage.bag). No C is generated and
+// no other program runs. A source error is reported like `bagc build` reports
+// it (the diagnostic on stdout, exit status 1); a malformed header is exit 3.
+// B-03 (B8-CORE §4.9): an optional second header line `allow S...` names the
+// host services the build allows (files, clock, console), as bagc --allow.
+//
+// The front end, the lowering and the IR validator are the B8 compiler's
+// (selfhost/src); the backend is selfhost/native. The driver lowers every
+// function twice: pass 1 validates it and measures its code, pass 2 writes the
+// image once every function's address is known.
+
+fn nx_count_strings(nd: []Node, count: i64) -> i64 {
+    let mut n: i64 = 0;
+    let mut k: i64 = 0;
+    while k < count {
+        if nd[k].kind == NodeKind.EStr { n = n + 1; }
+        k = k + 1;
+    }
+    return n;
+}
+
+fn nx_count_fns(nd: []Node, root: i64) -> i64 {
+    let mut n: i64 = 0;
+    let mut f: i64 = root;
+    while f >= 0 {
+        if nd[f].kind == NodeKind.IFn { n = n + 1; }
+        f = nd[f].next;
+    }
+    return n;
+}
+
+fn nx_count_fields(nd: []Node, lw: []i64, nstructs: i64) -> i64 {
+    let mut n: i64 = 0;
+    let mut s: i64 = 0;
+    while s < nstructs {
+        n = n + list_count(nd[..], nd[lw[s]].a);
+        s = s + 1;
+    }
+    return n;
+}
+
+// Struct sizes and packed field offsets (B8-CORE §4.3: a struct is the sum of its fields).
+fn nx_struct_tables(source: []u8, nd: []Node, tn: []TName, sy: []Sym, wk: []i64, cs: []CheckState, lw: []i64,
+                    nm: []mut i64, g: []NG) -> i64 {
+    let mut at: i64 = 0;
+    let mut s: i64 = 0;
+    while s < g[0].nstructs {
+        let d: i64 = lw[s];
+        nm[g[0].ff0 + s] = at;
+        let mut off: i64 = 0;
+        let mut f: i64 = nd[d].a;
+        while f >= 0 {
+            let t: i64 = value_ty(source[..], tn[..], sy[..], wk[..], cs[..], nd[f].b);
+            nm[g[0].ft0 + 2 * at] = off;
+            nm[g[0].ft0 + 2 * at + 1] = t;
+            off = off + nx_esize(nm[..], g[..], t);  // field structs have smaller ids: already sized
+            at = at + 1;
+            f = nd[f].next;
+        }
+        nm[g[0].s0 + s] = off;
+        s = s + 1;
+    }
+    return 0;
+}
+
+fn nx_scan_strings(source: []u8, ins: []PInst, ls: []LState, ek: []mut i64, es: []mut EState) -> i64 {
+    let mut k: i64 = 0;
+    while k < ls[0].ninst {
+        if inst_op(ins[k]) == op_const_str() {
+            let i: Inst = unpack_inst(ins[k]);
+            str_intern(source[..], mut ek[..], mut es[..], i.str);
+        }
+        k = k + 1;
+    }
+    return 0;
+}
+
+fn nx_scan_strings_live(source: []u8, ins: []PInst, bl: []IBlock, ls: []LState, ek: []mut i64, es: []mut EState) -> i64 {
+    let mut b: i64 = 0;
+    while b < ls[0].nblock {
+        let mut k: i64 = bl[b].first;
+        while k >= 0 {
+            if inst_op(ins[k]) == op_const_str() {
+                let i: Inst = unpack_inst(ins[k]);
+                str_intern(source[..], mut ek[..], mut es[..], i.str);
+            }
+            k = inst_next(ins[k]);
+        }
+        b = b + 1;
+    }
+    return 0;
+}
+
+fn nx_internal(code: i64) -> i64 {
+    write_stderr("bag native: internal error ");
+    write_decimal(code);
+    write_stderr("\n");
+    return 5;
+}
+
+fn run_native_image(source: []u8, nd: []mut Node, tn: []mut TName, sy: []mut Sym, wk: []i64, cs: []CheckState,
+                    z: CheckSizes, root: i64, count: i64, target: i64, general: bool, budget: i64, calls: i64, allowed: i64,
+                    obj_mode: bool, library_mode: bool, prefix: []u8, ffi_allow: []u8, faults: bool, header: bool, stack_budget: i64,
+                    opt: i64, report: bool) -> i64 {
+    let msize: i64 = 3 * z.structs + 3;
+    let mut caps: LCaps = first_caps();
+    let mut ins: own []PInst = alloc [empty_pinst(); caps.inst] else e1 { return 2; }
+    let mut bl: own []IBlock = alloc [empty_block(); caps.block] else e2 { return 2; }
+    let mut sl: own []Slot = alloc [empty_slot(); caps.slot] else e3 { return 2; }
+    let mut lw: own []i64 = alloc [0; lw_size(msize, caps)] else e4 { return 2; }
+    let mut ls: [1]LState = [make_lstate(msize, caps)];
+    ls[0].general = general;
+    let nstructs: i64 = number_items(source[..], nd[..], tn[..], mut sy[..], wk[..], cs[..], mut lw[..], root);
+    let maxstr: i64 = nx_count_strings(nd[..], count);
+    let io: bool = uses_io(source[..], nd[..], sy[..], wk[..], cs[..], count);
+    let mut es: [1]EState = [make_estate(nstructs, maxstr, io, 0)];
+    let mut ek: own []i64 = alloc [0 - 1; ek_size(es[0], maxstr)] else e5 { return 2; }
+    let mut g: [1]NG = [nx_new_ng(target, io, general, budget)];
+    g[0].sys = allowed;
+    g[0].calls = calls;
+    g[0].obj = obj_mode;
+    g[0].opt = opt;
+    // A2.6b: an embedded library (B5 §8). Its state follows the ordinary bss.
+    g[0].embed = library_mode;
+    g[0].faults = faults;
+    g[0].stack_budget = stack_budget;
+    if library_mode { g[0].ds_base = nx_round(bss_size_of(g[0].sys, target), 16); }
+    let nexp: i64 = nx_count_exports(nd[..], root);
+    let mut xt: own []i64 = alloc [0; xt_w() * (nexp + 1)] else e29 { return 2; }
+    let mut uo: [8]i64 = [0; 8];
+    let mut unit_at: i64 = 0;
+    let mut unit_size: i64 = 0;
+    g[0].nfn = nx_count_fns(nd[..], root);
+    g[0].nstructs = nstructs;
+    g[0].rt0 = g[0].nfn;
+    g[0].s0 = g[0].rt0 + 42;
+    g[0].ff0 = g[0].s0 + nstructs;
+    g[0].ft0 = g[0].ff0 + nstructs;
+    g[0].so0 = g[0].ft0 + 2 * nx_count_fields(nd[..], lw[..], nstructs);
+    if obj_mode { g[0].text_va = 0; } else { g[0].text_va = nx_text_va(target); }
+    let mut nm: own []i64 = alloc [0; g[0].so0 + maxstr + 1] else e6 { return 2; }
+    nx_struct_tables(source[..], nd[..], tn[..], sy[..], wk[..], cs[..], lw[..], mut nm[..], g[..]);
+    if header {  // A2.10: the library's C header instead of its object (68-nheader.bag)
+        return nx_write_header(source[..], nd[..], tn[..], sy[..], wk[..], cs[..], root, lw[..], nm[..], g[..], prefix[..]);
+    }
+    let mut cb: own []u8 = alloc [0; 65536] else e7 { return 2; }
+    let mut fx: own []i64 = alloc [0; 4096] else e8 { return 2; }
+    let mut im: NImage = NImage { text_size: 0, rdata_size: 0, file_size: 0, idata_rva: 0, bss_rva: 0, image_size: 0, sys: 0 };
+    // Object-mode accumulation buffers (minimal 1-element placeholders when obj_mode is false).
+    let mut text_buf: own []u8 = alloc [0; 1] else e18 { return 2; }
+    let mut rel_cap: i64 = 1;
+    if obj_mode { rel_cap = 1024; }
+    let mut rels: own []i64 = alloc [0; rel_cap] else e19 { return 2; }
+    let mut rcount: [1]i64 = [0];
+    // A8 (69-nopt.bag, 70-nopt-scalar.bag): with `reach`, pass 0 lowers and validates every function
+    // and records its calls; passes 1 and 2 lay out and emit only reachable ones. With scalar passes
+    // (opt / 2 != 0), pass 1 transforms each retained function and re-validates the transformed IR,
+    // and pass 2 applies the identical deterministic transformation.
+    let reach: bool = (opt / opt_reach_bit()) % 2 == 1;
+    let scalar: bool = ((opt / 2) % 32) != 0;
+    let backend: bool = (opt / 64) != 0;
+    let mut rk_cap: i64 = 1;
+    let mut eg_cap: i64 = 2;
+    if reach {
+        rk_cap = g[0].nfn + 1;
+        eg_cap = 2048;
+    }
+    let mut rk: own []i64 = alloc [0; rk_cap] else e40 { return nopt_limit(); }
+    let mut eg: own []i64 = alloc [0; eg_cap] else e41 { return nopt_limit(); }
+    let mut ne: [1]i64 = [0];
+    let mut ost: [5]i64 = [0; 5];
+    let mut sstat: [10]i64 = [0; 10];
+    let mut sstat_tmp: [10]i64 = [0; 10];
+    let mut bstat: [8]i64 = [0; 8];
+    let mut bstat_tmp: [8]i64 = [0; 8];
+    let mut bp_cap: i64 = 1;
+    if backend { bp_cap = 1024; }
+    let mut bp: own []i64 = alloc [0; bp_cap] else e44 { return nopt_limit(); }
+    if scalar { sstat[9] = ((opt / 2) % 32) * 2; }
+    let mut pass: i64 = 1;
+    if reach { pass = 0; }
+    while pass <= 2 {
+        g[0].rec_rel = obj_mode && pass == 2;
+        // The runtime first: its size, and its entry offsets.
+        loop {
+            let mut rrc: i64 = 0;
+            if library_mode {
+                rrc = nx_embed_runtime(mut cb[..], mut g[..], mut fx[..]);
+            } else {
+                rrc = nx_runtime(mut cb[..], mut g[..], mut fx[..]);
+            }
+            if rrc != 0 { return nx_internal(2); }
+            if g[0].over {
+                let n: i64 = 2 * len(cb);
+                drop cb;
+                let mut cb2: own []u8 = alloc [0; n] else e9 { return 2; }
+                cb = cb2;
+                continue;
+            }
+            if g[0].fix_over {
+                let n2: i64 = 2 * len(fx);
+                drop fx;
+                let mut fx2: own []i64 = alloc [0; n2] else e10 { return 2; }
+                fx = fx2;
+                continue;
+            }
+            break;
+        }
+        if g[0].obj_err { return nx_internal(6); }
+        let mut r: i64 = 0;
+        while r < 37 {  // entries 0-10 (61-ncode.bag) and the host primitives 25-31, 33-36 (64-nsys.bag)
+            if library_mode {  // 67-nembed.bag: frame grow, alloc, free, and the core entries 11-16
+                if (r >= 5 && r <= 7) || (r >= 11 && r < ne_count()) { nm[g[0].rt0 + r] = fx[r]; }
+            } else if r < 11 || r >= 25 {
+                nm[g[0].rt0 + r] = fx[r];
+            }
+            r = r + 1;
+        }
+        if general { nm[g[0].rt0 + rt_size_fail()] = fx[rt_size_fail()]; }
+        if obj_mode && allowed >= 16 && !library_mode { nm[g[0].rt0 + rt_invalid_foreign()] = fx[rt_invalid_foreign()]; }
+        let mut xe: i64 = 0;
+        let entry_size: i64 = fx[rt_trap_overflow()];
+        let mut off: i64 = g[0].pos;
+        if pass == 2 {
+            if obj_mode {
+                nx_copy_bytes(mut text_buf[..], 0, cb[0..g[0].pos]);
+                while 4 * (rcount[0] + g[0].nrel) > len(rels) {
+                    let nr_cap: i64 = 2 * len(rels);
+                    let mut rels2: own []i64 = alloc [0; nr_cap] else e21 { return 2; }
+                    let mut ri: i64 = 0;
+                    while ri < 4 * rcount[0] { rels2[ri] = rels[ri]; ri = ri + 1; }
+                    drop rels;
+                    rels = rels2;
+                }
+                nx_extract_rels(cb[..], g[..], 0, mut rels[..], mut rcount[..]);
+            } else {
+                if g[0].target == 1 { nx_pe_headers(g[..], im); } else { nx_elf_headers(g[..], im); }
+                write_stdout(cb[0..g[0].pos]);
+            }
+        }
+        let mut f: i64 = root;
+        while f >= 0 {
+            if reach && pass >= 1 && nd[f].kind == NodeKind.IFn && !has_flag(nd[f], f_extern_import()) {
+                if rk[sy[sym_at(source[..], sy[..], wk[..], cs[..], nd[f].pos)].index] == 0 {  // eliminated: no code
+                    f = nd[f].next;
+                    continue;
+                }
+            }
+            if nd[f].kind == NodeKind.IFn && (pass <= 1 || !has_flag(nd[f], f_extern_import())) {
+                lower_function(source[..], nd[..], tn[..], mut sy[..], wk[..], cs[..], mut ins[..], mut bl[..],
+                               mut sl[..], mut lw[..], mut ls[..], f);
+                if ls[0].err == capacity_code() {  // a larger buffer, then this function again
+                    reset_uses(mut sy[..], lw[..], mut ls[..]);
+                    caps = grown(caps, ls[0].err_pos);
+                    drop ins;
+                    drop bl;
+                    drop sl;
+                    drop lw;
+                    let mut ins2: own []PInst = alloc [empty_pinst(); caps.inst] else e11 { return 2; }
+                    let mut bl2: own []IBlock = alloc [empty_block(); caps.block] else e12 { return 2; }
+                    let mut sl2: own []Slot = alloc [empty_slot(); caps.slot] else e13 { return 2; }
+                    let mut lw2: own []i64 = alloc [0; lw_size(msize, caps)] else e14 { return 2; }
+                    ins = ins2;
+                    bl = bl2;
+                    sl = sl2;
+                    lw = lw2;
+                    ls[0] = make_lstate(msize, caps);
+                    ls[0].general = general;
+                    number_items(source[..], nd[..], tn[..], mut sy[..], wk[..], cs[..], mut lw[..], root);
+                    continue;
+                }
+                // Original IR validation:
+                // - O0 (!reach && !scalar): pass 1 validates every function (historical).
+                // - O1 (reach && !scalar): pass 0 validates every unmodified function (M26 preserved);
+                //   pass 1 skips redundant re-validation of identical unmodified IR (A8.4a / O-03).
+                // - O2 / scalar (scalar): pass 0 (or pass 1 if !reach) validates original IR; pass 1
+                //   ALWAYS validates the transformed IR after nopt_scalar (Gate G08).
+                if ls[0].err == 0 && (pass == 0 || (pass == 1 && !reach)) {
+                    let vrc: i64 = validate_function(source[..], nd[..], tn[..], sy[..], wk[..], cs[..], ins[..], bl[..], sl[..],
+                                                     mut lw[..], mut ls[..], nstructs, io);
+                    if vrc == 0 - 2 { return 2; }
+                }
+                if ls[0].err == host_limit_code() { return nx_host_limit("memory"); }
+                if ls[0].err != 0 {  // an internal error: the lowering failed or produced invalid IR
+                    report_at(source[..], ls[0].err, ls[0].err_pos);
+                    return 4;
+                }
+                // An import participates in the same first-pass validation as a
+                // definition. It has no body or private code address to emit.
+                if has_flag(nd[f], f_extern_import()) {
+                    f = nd[f].next;
+                    continue;
+                }
+                if pass == 0 {  // A8: this function's call edges, by resolved callee identity
+                    // A8-P1 review R-01: the per-function frame limit is part of accepting the program,
+                    // so it is checked here for every function, in source order as pass 1 does at O0,
+                    // not only for retained ones. The layout is recomputed in pass 1; only the
+                    // whole-program parameter margin (slack) must not see eliminated code.
+                    g[0].ret_ty = fn_ret_ty(source[..], nd[..], tn[..], sy[..], wk[..], cs[..], ls[..]);
+                    g[0].fallible = nd[f].c >= 0;
+                    let slack0: i64 = g[0].slack;
+                    nx_layout(mut sl[..], mut lw[..], ls[..], nm[..], mut g[..]);
+                    if obj_mode { nx_c_caller_layout(ins[..], lw[..], ls[..], nm[..], mut g[..]); }
+                    g[0].slack = slack0;
+                    if g[0].too_big { return nx_host_limit("a call frame does not fit this implementation's frame encoding; use own []T"); }
+                    if scalar && (opt / opt_cfg_bit()) % 2 == 1 {
+                        // Pass 0 only needs fold+prop+cfg to discover calls eliminated by dead branches;
+                        // CSE and DCE never add or remove Call instructions.
+                        let mut p0_opt: i64 = opt_cfg_bit();
+                        if (opt / opt_constfold_bit()) % 2 == 1 { p0_opt = p0_opt + opt_constfold_bit(); }
+                        if (opt / opt_prop_bit()) % 2 == 1 { p0_opt = p0_opt + opt_prop_bit(); }
+                        let src0: i64 = nopt_scalar(mut ins[..], mut bl[..], sl[..], mut lw[..], mut ls[..], p0_opt, mut sstat_tmp[..]);
+                        if src0 != 0 { return src0; }
+                    }
+                    let from: i64 = sy[sym_at(source[..], sy[..], wk[..], cs[..], nd[f].pos)].index;
+                    let mut ccnt: i64 = 0;
+                    if scalar { ccnt = nopt_count_calls_live(ins[..], bl[..], ls[..]); }
+                    else { ccnt = nopt_count_calls(ins[..], ls[..]); }
+                    let need: i64 = 2 * (ne[0] + ccnt);
+                    if need > len(eg) {
+                        let mut ncap: i64 = 2 * len(eg);
+                        while ncap < need { ncap = 2 * ncap; }
+                        let mut eg2: own []i64 = alloc [0; ncap] else e42 { return nopt_limit(); }
+                        let mut ek2: i64 = 0;
+                        while ek2 < 2 * ne[0] { eg2[ek2] = eg[ek2]; ek2 = ek2 + 1; }
+                        drop eg;
+                        eg = eg2;
+                    }
+                    let mut rrec: i64 = 0;
+                    if scalar { rrec = nopt_record_live(ins[..], bl[..], ls[..], sy[..], from, mut eg[..], mut ne[..]); }
+                    else { rrec = nopt_record(ins[..], ls[..], sy[..], from, mut eg[..], mut ne[..]); }
+                    if rrec != 0 { return nopt_internal(5); }
+                    f = nd[f].next;
+                    continue;
+                }
+                if scalar {
+                    if pass == 1 && !reach {
+                        // Preserve original frame-limit check before transformation (R-01).
+                        g[0].ret_ty = fn_ret_ty(source[..], nd[..], tn[..], sy[..], wk[..], cs[..], ls[..]);
+                        g[0].fallible = nd[f].c >= 0;
+                        let slack1: i64 = g[0].slack;
+                        nx_layout(mut sl[..], mut lw[..], ls[..], nm[..], mut g[..]);
+                        if obj_mode { nx_c_caller_layout(ins[..], lw[..], ls[..], nm[..], mut g[..]); }
+                        g[0].slack = slack1;
+                        if g[0].too_big { return nx_host_limit("a call frame does not fit this implementation's frame encoding; use own []T"); }
+                    }
+                    let mut scrc: i64 = 0;
+                    if pass == 1 {
+                        scrc = nopt_scalar(mut ins[..], mut bl[..], sl[..], mut lw[..], mut ls[..], opt, mut sstat[..]);
+                    } else {
+                        scrc = nopt_scalar(mut ins[..], mut bl[..], sl[..], mut lw[..], mut ls[..], opt, mut sstat_tmp[..]);
+                    }
+                    if scrc != 0 { return scrc; }
+                    if pass == 1 {
+                        // Mandatory post-transformation IR validation (A8 Phase II Gate G08).
+                        let vrc2: i64 = validate_function(source[..], nd[..], tn[..], sy[..], wk[..], cs[..], ins[..], bl[..], sl[..],
+                                                          mut lw[..], mut ls[..], nstructs, io);
+                        if vrc2 == 0 - 2 { return 2; }
+                        if ls[0].err != 0 { return nopt_internal(6); }
+                    }
+                }
+                if !scalar && backend && pass == 1 && !reach {
+                    // Preserve original frame-limit check before backend compaction (R-01).
+                    g[0].ret_ty = fn_ret_ty(source[..], nd[..], tn[..], sy[..], wk[..], cs[..], ls[..]);
+                    g[0].fallible = nd[f].c >= 0;
+                    let slack_b: i64 = g[0].slack;
+                    nx_layout(mut sl[..], mut lw[..], ls[..], nm[..], mut g[..]);
+                    if obj_mode { nx_c_caller_layout(ins[..], lw[..], ls[..], nm[..], mut g[..]); }
+                    g[0].slack = slack_b;
+                    if g[0].too_big { return nx_host_limit("a call frame does not fit this implementation's frame encoding; use own []T"); }
+                }
+                if pass == 1 {
+                    if scalar {
+                        nx_scan_strings_live(source[..], ins[..], bl[..], ls[..], mut ek[..], mut es[..]);
+                    } else {
+                        nx_scan_strings(source[..], ins[..], ls[..], mut ek[..], mut es[..]);
+                    }
+                }
+                let index: i64 = sy[sym_at(source[..], sy[..], wk[..], cs[..], nd[f].pos)].index;
+                if pass == 1 {
+                    nm[index] = off;
+                } else if nm[index] != off {
+                    return nx_internal(3);  // the two passes disagree on a size
+                }
+                g[0].ret_ty = fn_ret_ty(source[..], nd[..], tn[..], sy[..], wk[..], cs[..], ls[..]);
+                g[0].fallible = nd[f].c >= 0;
+                if backend {
+                    let bp_need: i64 = nb_bp_size(ls[0].ntemp);
+                    if bp_need > len(bp) {
+                        let mut nbp: i64 = 2 * len(bp);
+                        while nbp < bp_need { nbp = 2 * nbp; }
+                        drop bp;
+                        let mut bp2: own []i64 = alloc [0; nbp] else e45 { return nopt_limit(); }
+                        bp = bp2;
+                    }
+                    let mut lrc: i64 = 0;
+                    if pass == 1 {
+                        lrc = nb_prepare_function(ins[..], bl[..], mut sl[..], mut lw[..], ls[..], nm[..], mut g[..], mut bp[..], mut bstat[..]);
+                    } else {
+                        lrc = nb_prepare_function(ins[..], bl[..], mut sl[..], mut lw[..], ls[..], nm[..], mut g[..], mut bp[..], mut bstat_tmp[..]);
+                    }
+                    if lrc != 0 { return lrc; }
+                } else {
+                    nx_layout(mut sl[..], mut lw[..], ls[..], nm[..], mut g[..]);
+                }
+                if obj_mode { nx_c_caller_layout(ins[..], lw[..], ls[..], nm[..], mut g[..]); }
+                if g[0].too_big { return nx_host_limit("a call frame does not fit this implementation's frame encoding; use own []T"); }
+                if library_mode && has_flag(nd[f], f_extern_export()) {  // the adapter's view of the body
+                    let xb: i64 = xe * xt_w();
+                    if pass == 1 {
+                        xt[xb + xt_index()] = index;
+                        xt[xb + xt_np()] = ls[0].nparams;
+                        xt[xb + xt_ret()] = g[0].ret_ty;
+                        if g[0].fallible { xt[xb + xt_fallible()] = 1; }
+                        xt[xb + xt_node()] = f;
+                        let mut pk: i64 = 0;
+                        while pk < ls[0].nparams {
+                            xt[xb + xt_pty() + pk] = sl[pk].ty;
+                            xt[xb + xt_pcell() + pk] = sl[pk].pidx;
+                            pk = pk + 1;
+                        }
+                    } else if xt[xb + xt_node()] != f {
+                        return nx_internal(3);
+                    }
+                    xe = xe + 1;
+                }
+                loop {
+                    let mut rc: i64 = 0;
+                    if backend {
+                        let mut bsi: i64 = 2;
+                        while bsi < 7 { bstat_tmp[bsi] = 0; bsi = bsi + 1; }
+                        rc = nb_emit_function(source[..], sy[..], ins[..], bl[..], sl[..], lw[..], ls[..], ek[..], es[..],
+                                              nm[..], mut cb[..], mut g[..], mut fx[..], g[0].text_va + off, bp[..], mut bstat_tmp[..]);
+                    } else {
+                        rc = nx_function(source[..], sy[..], ins[..], bl[..], sl[..], lw[..], ls[..], ek[..], es[..],
+                                         nm[..], mut cb[..], mut g[..], mut fx[..], g[0].text_va + off);
+                    }
+                    x_align16(mut cb[..], mut g[..]);
+                    if rc == 3 { return nopt_limit(); }
+                    if g[0].over && pass == 2 {
+                        let mut n3: i64 = nx_round(g[0].pos + g[0].nrel * 16 + 256, 16);
+                        if n3 <= len(cb) { n3 = 2 * len(cb); }
+                        drop cb;
+                        let mut cb3: own []u8 = alloc [0; n3] else e15 { return 2; }
+                        cb = cb3;
+                        continue;
+                    }
+                    if g[0].fix_over {
+                        let n4: i64 = 2 * len(fx);
+                        drop fx;
+                        let mut fx3: own []i64 = alloc [0; n4] else e16 { return 2; }
+                        fx = fx3;
+                        continue;
+                    }
+                    if rc == 1 {  // never silently another backend: the gate stays blocked
+                        write_stderr("bag native: unsupported IR operation\n");
+                        return 5;
+                    }
+                    if rc != 0 { return nx_internal(4); }
+                    if backend && pass == 1 {
+                        let mut bsm: i64 = 2;
+                        while bsm < 7 { bstat[bsm] = bstat[bsm] + bstat_tmp[bsm]; bsm = bsm + 1; }
+                    }
+                    break;
+                }
+                if g[0].obj_err { return nx_internal(6); }
+                if pass == 2 {
+                    if obj_mode {
+                        nx_copy_bytes(mut text_buf[..], off, cb[0..g[0].pos]);
+                        while 4 * (rcount[0] + g[0].nrel) > len(rels) {
+                            let nr_cap2: i64 = 2 * len(rels);
+                            let mut rels3: own []i64 = alloc [0; nr_cap2] else e22 { return 2; }
+                            let mut ri2: i64 = 0;
+                            while ri2 < 4 * rcount[0] { rels3[ri2] = rels[ri2]; ri2 = ri2 + 1; }
+                            drop rels;
+                            rels = rels3;
+                        }
+                        nx_extract_rels(cb[..], g[..], off, mut rels[..], mut rcount[..]);
+                    } else {
+                        write_stdout(cb[0..g[0].pos]);
+                    }
+                    if len(cb) > 65536 {
+                        drop cb;
+                        let mut cb_small: own []u8 = alloc [0; 65536] else e17 { return 2; }
+                        cb = cb_small;
+                    }
+                }
+                off = off + g[0].pos;
+            }
+            f = nd[f].next;
+        }
+        if pass == 0 {
+            let orc: i64 = nopt_reach(source[..], nd[..], sy[..], wk[..], cs[..], root, g[0].nfn, library_mode,
+                                      eg[..], ne[0], mut rk[..], mut ost[..]);
+            if orc != 0 { return orc; }
+            if report { nopt_report(source[..], nd[..], sy[..], wk[..], cs[..], root, library_mode, rk[..], ost[..]); }
+            drop eg;
+            let mut eg_done: own []i64 = alloc [0; 1] else e43 { return nopt_limit(); }
+            eg = eg_done;
+            pass = 1;
+            continue;
+        }
+        if library_mode {  // the lifecycle functions and the export adapters (67-nembed.bag)
+            loop {
+                g[0].va = g[0].text_va + off;
+                let urc: i64 = nx_embed_unit(mut cb[..], mut g[..], mut fx[..], nm[..], mut xt[..], nexp, mut uo[..]);
+                if g[0].over && pass == 2 {
+                    let mut n5: i64 = nx_round(g[0].pos + g[0].nrel * 16 + 256, 16);
+                    if n5 <= len(cb) { n5 = 2 * len(cb); }
+                    drop cb;
+                    let mut cb5: own []u8 = alloc [0; n5] else e30 { return 2; }
+                    cb = cb5;
+                    continue;
+                }
+                if g[0].fix_over {
+                    let n6: i64 = 2 * len(fx);
+                    drop fx;
+                    let mut fx6: own []i64 = alloc [0; n6] else e31 { return 2; }
+                    fx = fx6;
+                    continue;
+                }
+                if urc == 1 {
+                    write_stderr("bag native: unsupported C export signature\n");
+                    return 5;
+                }
+                if urc != 0 { return nx_internal(7); }
+                break;
+            }
+            if g[0].obj_err { return nx_internal(6); }
+            if pass == 1 {
+                unit_at = off;
+                unit_size = g[0].pos;
+            } else if unit_at != off || unit_size != g[0].pos {
+                return nx_internal(3);
+            }
+            if pass == 2 {
+                nx_copy_bytes(mut text_buf[..], off, cb[0..g[0].pos]);
+                while 4 * (rcount[0] + g[0].nrel) > len(rels) {
+                    let nr_cap4: i64 = 2 * len(rels);
+                    let mut rels4: own []i64 = alloc [0; nr_cap4] else e32 { return 2; }
+                    let mut ri4: i64 = 0;
+                    while ri4 < 4 * rcount[0] { rels4[ri4] = rels[ri4]; ri4 = ri4 + 1; }
+                    drop rels;
+                    rels = rels4;
+                }
+                nx_extract_rels(cb[..], g[..], off, mut rels[..], mut rcount[..]);
+            }
+            off = off + g[0].pos;
+        }
+        if pass == 1 {
+            if report && scalar { nopt_scalar_report(opt, sstat[..]); }
+            if report && backend { nopt_backend_report(opt, bstat[..]); }
+            let main_sym: i64 = sym_find(source[..], sy[..], wk[..], cs[..], "main");
+            if main_sym >= 0 { g[0].main_off = nm[sy[main_sym].index]; }
+            let rd: i64 = nx_rdata_size(source[..], ek[..], es[..], mut nm[..], g[..]);
+            if general && off + rd > 2147483647 { return nx_host_limit("the program does not fit this implementation's rel32 code encoding"); }
+            if obj_mode {
+                let bss_sz: i64 = nx_obj_bss(g[..]);
+                // Keep address ranges disjoint until the encoder resolves each reference
+                // into a section plus addend. The linker places the actual sections.
+                if off > 2147483647 || rd >= 536870912 || bss_sz >= 536870912 {
+                    return nx_host_limit("a section does not fit this implementation's object encoding");
+                }
+                g[0].text_va = 0;
+                g[0].rdata_size = rd;
+                if rd > 0 { g[0].rdata_va = 536870912; } else { g[0].rdata_va = 0; }
+                g[0].bss_va = 1073741824;
+                g[0].bss_end = 1073741824 + bss_sz;
+                if g[0].target == 1 { g[0].idata_va = 1610612736; } else { g[0].idata_va = 0; }
+                im = NImage { text_size: off, rdata_size: rd, file_size: off, idata_rva: 0, bss_rva: 0, image_size: 0, sys: nx_import_sys(g[..]) };
+                drop text_buf;
+                let mut tb2: own []u8 = alloc [0; off] else e23 { return 2; }
+                text_buf = tb2;
+            } else {
+                im = nx_place_image(mut g[..], off, rd);
+            }
+        } else {
+            if obj_mode {
+                if off != im.text_size { return nx_internal(3); }
+                let nunits: i64 = nx_count_unwind(rels[..], rcount[0]);
+                let mut units: own []i64 = alloc [0; 4 * nunits + 1] else e20 { return 2; }
+                let nrels: i64 = nx_split_unwind(mut rels[..], rcount[0], mut units[..]);
+                let mut segs: own []i64 = alloc [0; sg_w() * (3 * nunits + 1)] else e33 { return 2; }
+                let nseg: i64 = nx_unwind_segments(units[..], nunits, mut segs[..]);
+                let mut rd_alloc: i64 = im.rdata_size;
+                if rd_alloc == 0 { rd_alloc = 1; }
+                let mut rdata_buf: own []u8 = alloc [0; rd_alloc] else e24 { return 2; }
+                if im.rdata_size > 0 { nx_fill_rdata(source[..], ek[..], es[..], g[..], mut rdata_buf[..]); }
+                // Build external C import symbol name table (indexed by fn_idx 0..nfn-1).
+                let mut ext_total: i64 = 1;
+                let mut fe: i64 = root;
+                while fe >= 0 {
+                    if nd[fe].kind == NodeKind.IFn && has_flag(nd[fe], f_extern_import()) {
+                        ext_total = ext_total + nx_fn_cname_len(source[..], nd[..], fe);
+                    }
+                    fe = nd[fe].next;
+                }
+                let mut ext_buf: own []u8 = alloc [0; ext_total] else e25 { return 2; }
+                let mut ext_meta: own []i64 = alloc [0; 2 * (g[0].nfn + 1)] else e26 { return 2; }
+                let mut ext_at: i64 = 0;
+                let mut fe2: i64 = root;
+                while fe2 >= 0 {
+                    if nd[fe2].kind == NodeKind.IFn && has_flag(nd[fe2], f_extern_import()) {
+                        let fidx: i64 = sy[sym_at(source[..], sy[..], wk[..], cs[..], nd[fe2].pos)].index;
+                        let flen: i64 = nx_fn_cname_copy(source[..], nd[..], fe2, mut ext_buf[..], ext_at);
+                        if !c_in_allowlist(ffi_allow[..], ext_buf[ext_at..ext_at + flen]) {
+                            return nx_internal(6);
+                        }
+                        ext_meta[2 * fidx] = ext_at;
+                        ext_meta[2 * fidx + 1] = flen;
+                        ext_at = ext_at + flen;
+                    }
+                    fe2 = nd[fe2].next;
+                }
+                // Build exported symbol table: `<prefix>_start` when `main` is present (not library mode).
+                let mut exp_buf: own []u8 = alloc [0; 5 * len(prefix) + 128 + nx_export_name_bytes(source[..], nd[..], root)] else e27 { return 2; }
+                let mut exp_meta: own []i64 = alloc [0; 4 * (6 + nexp)] else e28 { return 2; }
+                let mut nsym: i64 = 0;
+                let main_sym2: i64 = sym_find(source[..], sy[..], wk[..], cs[..], "main");
+                if main_sym2 >= 0 && !library_mode {
+                    let p1: i64 = nx_copy_bytes(mut exp_buf[..], 0, prefix[..]);
+                    let p2: i64 = nx_copy_bytes(mut exp_buf[..], p1, "_start");
+                    exp_meta[0] = 0;
+                    exp_meta[1] = p1 + p2;
+                    exp_meta[2] = 0;
+                    exp_meta[3] = entry_size;
+                    nsym = 1;
+                }
+                if library_mode {
+                    nsym = nx_library_symbols(source[..], nd[..], root, prefix[..], mut exp_buf[..], mut exp_meta[..], xt[..], nexp,
+                                              uo[..], unit_at, unit_size, faults);
+                }
+                let bss_sz2: i64 = nx_obj_bss(g[..]);
+                let mut wrc: i64 = 0;
+                if g[0].target == 1 {
+                    wrc = nx_write_coff_obj(text_buf[0..im.text_size], rdata_buf[0..im.rdata_size], bss_sz2,
+                                            rels[..], nrels, segs[..], nseg,
+                                            exp_buf[..], exp_meta[..], nsym, ext_buf[..], ext_meta[..], g[0].nfn);
+                } else {
+                    wrc = nx_write_elf_obj(text_buf[0..im.text_size], rdata_buf[0..im.rdata_size], bss_sz2,
+                                           rels[..], nrels, segs[..], nseg,
+                                           exp_buf[..], exp_meta[..], nsym, ext_buf[..], ext_meta[..], g[0].nfn);
+                }
+                if wrc != 0 { return wrc; }
+            } else {
+                nx_rdata(source[..], ek[..], es[..], g[..]);
+                if g[0].target == 1 {
+                    nx_fill_bytes(im.file_size - im.text_size - im.rdata_size, 0);
+                    nx_pe_idata(im);
+                }
+            }
+        }
+        pass = pass + 1;
+    }
+    return 0;
+}
+
+// ---- A2.6b library symbols ----
+
+fn nx_count_exports(nd: []Node, root: i64) -> i64 {
+    let mut n: i64 = 0;
+    let mut f: i64 = root;
+    while f >= 0 {
+        if nd[f].kind == NodeKind.IFn && has_flag(nd[f], f_extern_export()) { n = n + 1; }
+        f = nd[f].next;
+    }
+    return n;
+}
+
+fn nx_export_name_bytes(source: []u8, nd: []Node, root: i64) -> i64 {
+    let mut n: i64 = 0;
+    let mut f: i64 = root;
+    while f >= 0 {
+        if nd[f].kind == NodeKind.IFn && has_flag(nd[f], f_extern_export()) { n = n + nx_fn_cname_len(source[..], nd[..], f); }
+        f = nd[f].next;
+    }
+    return n;
+}
+
+fn nx_lifecycle_copy(k: i64, dst: []mut u8, at: i64) -> i64 {
+    if k == 0 { return nx_copy_bytes(mut dst[..], at, "_init"); }
+    if k == 1 { return nx_copy_bytes(mut dst[..], at, "_shutdown"); }
+    if k == 2 { return nx_copy_bytes(mut dst[..], at, "_abi_version"); }
+    if k == 3 { return nx_copy_bytes(mut dst[..], at, "_debug_state"); }
+    return nx_copy_bytes(mut dst[..], at, "_debug_inject_fault");
+}
+
+// B5 §6: an import or export named like `<prefix>_init` (or another lifecycle function) is rejected.
+fn nx_lifecycle_collision(source: []u8, nd: []Node, f: i64, prefix: []u8) -> bool {
+    if !has_flag(nd[f], f_extern_export()) && !has_flag(nd[f], f_extern_import()) { return false; }
+    let mut name: [600]u8 = [0; 600];
+    let n: i64 = nx_fn_cname_len(source[..], nd[..], f);
+    if n > 512 { return false; }
+    nx_fn_cname_copy(source[..], nd[..], f, mut name[..], 0);
+    let mut k: i64 = 0;
+    while k < 5 {
+        let mut want: [600]u8 = [0; 600];
+        let w: i64 = nx_copy_bytes(mut want[..], 0, prefix[..]);
+        let w2: i64 = w + nx_lifecycle_copy(k, mut want[..], w);
+        if n == w2 && bytes_equal(name[0..n], want[0..w2]) { return true; }
+        k = k + 1;
+    }
+    return false;
+}
+
+// The public symbols of a library: the lifecycle functions, then each export's adapter, in text
+// order. exp_meta per symbol: name offset, name length, text offset, size. Returns the count.
+fn nx_library_symbols(source: []u8, nd: []Node, root: i64, prefix: []u8, buf: []mut u8, meta: []mut i64, xt: []i64,
+                      nexp: i64, uo: []i64, unit_at: i64, unit_size: i64, faults: bool) -> i64 {
+    let mut nl: i64 = 3;
+    if faults { nl = 5; }
+    let total: i64 = nl + nexp;
+    let mut at: i64 = 0;
+    let mut k: i64 = 0;
+    while k < total {
+        let start: i64 = at;
+        let mut off: i64 = 0;
+        if k < nl {
+            at = at + nx_copy_bytes(mut buf[..], at, prefix[..]);
+            at = at + nx_lifecycle_copy(k, mut buf[..], at);
+            off = uo[k];
+        } else {
+            let e: i64 = k - nl;
+            at = at + nx_fn_cname_copy(source[..], nd[..], xt[e * xt_w() + xt_node()], mut buf[..], at);
+            off = xt[e * xt_w() + xt_off()];
+        }
+        let mut next: i64 = unit_size;
+        if k + 1 < nl { next = uo[k + 1]; } else if k + 1 < total { next = xt[(k + 1 - nl) * xt_w() + xt_off()]; }
+        meta[4 * k] = start;
+        meta[4 * k + 1] = at - start;
+        meta[4 * k + 2] = unit_at + off;
+        meta[4 * k + 3] = next - off;
+        k = k + 1;
+    }
+    return total;
+}
+
+fn nx_obj_bss(g: []NG) -> i64 {
+    if g[0].embed { return g[0].ds_base + ds_size(); }
+    return bss_size_of(g[0].sys, g[0].target);
+}
+
+// ADR-0026 (proposed): not a diagnostic. tools/b9/bagc_native.py reports it as exit 4.
+fn nx_host_limit(what: []u8) -> i64 {
+    write_stderr("bag native: host resource exhausted: ");
+    write_stderr(what[..]);
+    write_stderr("\n");
+    return 4;
+}
+
+fn nx_parse_state(source: []u8, general: bool) -> ParseState {
+    if general { return make_general_parse_state(source[..]); }
+    return make_parse_state(source[..]);
+}
+
+fn run_native(source: []u8, target: i64, general: bool, budget: i64, calls: i64, allowed: i64,
+              obj_mode: bool, library_mode: bool, prefix: []u8, ffi_allow: []u8, faults: bool, header: bool, stack_budget: i64,
+              opt: i64, report: bool) -> i64 {
+    if general {
+        if !lex_ok_general(source[..]) { return 1; }
+    } else if !lex_ok(source[..]) {
+        return 1;
+    }
+    let counts: SourceCounts = count_source(source[..]);
+    let mut tn: own []TName = alloc [empty_tname(); counts.tnames] else e { return 2; }
+    let declared: i64 = collect_type_names(source[..], mut tn[..]);
+    let mut nd: own []Node = alloc [empty_node(); first_node_cap(counts.nodes)] else e2 { return 2; }
+    let mut st: [1]ParseState = [nx_parse_state(source[..], general)];
+    st[0].tnames = declared;
+    let mut root: i64 = parse_program(source[..], mut st[..], mut nd[..], mut tn[..]);
+    if st[0].err == capacity_code() {
+        drop nd;
+        let mut all: own []Node = alloc [empty_node(); counts.tokens] else e5 { return 2; }
+        nd = all;
+        st[0] = nx_parse_state(source[..], general);
+        st[0].tnames = declared;
+        root = parse_program(source[..], mut st[..], mut nd[..], mut tn[..]);
+    }
+    if st[0].err != 0 {
+        return report_at(source[..], st[0].err, st[0].err_pos);
+    }
+    if general && st[0].tnames >= 1048576 {  // the 20-bit name field of a type code (20-ast.bag)
+        return nx_host_limit("the program's type names exceed this compiler's type encoding");
+    }
+    let z: CheckSizes = check_sizes(nd[..], st[0].count);
+    let mut sym_cap: i64 = 1024;
+    loop {
+        let mut cs: [1]CheckState = [make_check_state(sym_cap, z, st[0].tnames)];
+        cs[0].allowed = allowed;
+        cs[0].general = general;
+        cs[0].library = library_mode;
+        let mut sy: own []Sym = alloc [empty_sym(); sym_cap] else e3 { return 2; }
+        let total: i64 = work_size(cs[..]);
+        let mut wk: own []i64 = alloc [0 - 1; total] else e4 { return 2; }
+        if check_all_ffi_lib(source[..], mut nd[..], mut tn[..], mut sy[..], mut wk[..], mut cs[..], z, root, ffi_allow[..], prefix[..]) != 0 {
+            return 2;
+        }
+        if cs[0].err == capacity_code() {
+            drop sy;
+            drop wk;
+            sym_cap = sym_cap * 2;
+            continue;
+        }
+        if cs[0].err == host_limit_code() {
+            return nx_host_limit("a value or local array does not fit this implementation's representation");
+        }
+        if cs[0].err != 0 {
+            return report_at(source[..], cs[0].err, cs[0].err_pos);
+        }
+        let mut f: i64 = root;
+        while f >= 0 {
+            if nd[f].kind == NodeKind.IFn && has_flag(nd[f], f_extern_export()) && !library_mode {
+                write_stderr("bag native: C exports require library output\n");
+                return 5;
+            }
+            if library_mode && nd[f].kind == NodeKind.IFn && nx_lifecycle_collision(source[..], nd[..], f, prefix[..]) {
+                write_stderr("bag native: a C symbol collides with the library's lifecycle functions\n");
+                return 5;
+            }
+            if obj_mode && nd[f].kind == NodeKind.IFn && has_flag(nd[f], f_extern_import()) {
+                let mut cname: [70]u8 = [0; 70];
+                let n: i64 = nx_fn_cname_len(source[..], nd[..], f);
+                if n == len(prefix) + 6 {
+                    nx_fn_cname_copy(source[..], nd[..], f, mut cname[..], 0);
+                    if bytes_equal(cname[0..len(prefix)], prefix[..]) && bytes_equal(cname[len(prefix)..n], "_start") {
+                        write_stderr("bag native: foreign import collides with the object entry symbol\n");
+                        return 5;
+                    }
+                }
+            }
+            f = nd[f].next;
+        }
+        return run_native_image(source[..], mut nd[..], mut tn[..], mut sy[..], wk[..], cs[..], z, root, st[0].count,
+                                target, general, budget, calls, allowed, obj_mode, library_mode, prefix[..], ffi_allow[..], faults,
+                                header, stack_budget, opt, report);
+    }
+}
+
+// The header line: 0 x86_64-linux, 1 x86_64-windows, or -1. Its length is in at[0].
+fn nx_target(input: []u8, at: []mut i64) -> i64 {
+    let mut k: i64 = 0;
+    while k < len(input) && input[k] != '\n' {
+        k = k + 1;
+    }
+    at[0] = k + 1;
+    if k == len(input) { return 0 - 1; }
+    if bytes_equal(input[0..k], "target x86_64-linux") { return 0; }
+    if bytes_equal(input[0..k], "target x86_64-windows") { return 1; }
+    return 0 - 1;
+}
+
+// Optional compiler protocol headers following target. General storage remains
+// explicit; `budget N` injects deterministic Alloc.EXHAUSTED for conformance.
+// A header line `WORD N`, whose prefix is `word` with its space, at at[0]: N, -1 if the line is
+// not that, -2 if malformed. N's line is consumed from at[0].
+fn nx_number_line(input: []u8, at: []mut i64, word: []u8) -> i64 {
+    let start: i64 = at[0];
+    let mut end: i64 = start;
+    while end < len(input) && input[end] != '\n' { end = end + 1; }
+    if end - start < len(word) || !bytes_equal(input[start..start + len(word)], word[..]) { return 0 - 1; }
+    if end == len(input) || end == start + len(word) { return 0 - 2; }
+    let mut value: i64 = 0;
+    let mut k: i64 = start + len(word);
+    while k < end {
+        let digit: i64 = input[k] as i64 - '0' as i64;
+        if digit < 0 || digit > 9 { return 0 - 2; }
+        if value > 922337203685477580 || (value == 922337203685477580 && digit > 7) { return 0 - 2; }
+        value = value * 10 + digit;
+        k = k + 1;
+    }
+    at[0] = end + 1;
+    return value;
+}
+
+fn nx_options(input: []u8, at: []mut i64, general: []mut bool, budget: []mut i64) -> i64 {
+    let start: i64 = at[0];
+    let mut end: i64 = start;
+    while end < len(input) && input[end] != '\n' { end = end + 1; }
+    if end < len(input) && bytes_equal(input[start..end], "profile general") {
+        general[0] = true;
+        at[0] = end + 1;
+        let value: i64 = nx_number_line(input[..], mut at[..], "budget ");
+        if value == 0 - 2 { return 0 - 1; }
+        if value >= 0 { budget[0] = value; }
+    }
+    return 0;
+}
+
+// The injected budget of active calls, a line after the options: -1 if absent, -2 if malformed
+// or past the 32-bit immediate of the comparison (61-ncode.bag nx_prologue).
+fn nx_calls(input: []u8, at: []mut i64) -> i64 {
+    let value: i64 = nx_number_line(input[..], mut at[..], "calls ");
+    if value > 2147483647 { return 0 - 2; }
+    return value;
+}
+
+// Whether the header of input, as far as it was read, selects the general profile.
+fn nx_header_general(input: []u8) -> bool {
+    let mut k: i64 = 0;
+    while k < len(input) && input[k] != '\n' { k = k + 1; }
+    let start: i64 = k + 1;
+    return start + 16 <= len(input) && bytes_equal(input[start..start + 16], "profile general\n");
+}
+
+// B-03: after the target line, `allow` and service names separated by single spaces:
+// their bits (1 files, 2 clock, 4 console, 8 window), 0 when the line is absent, -1 if malformed.
+// The line's length is added to at[0].
+fn nx_allow(input: []u8, at: []mut i64) -> i64 {
+    let start: i64 = at[0];
+    if len(input) - start < 6 || !bytes_equal(input[start..start + 6], "allow ") { return 0; }
+    let mut k: i64 = start + 6;
+    let mut bits: i64 = 0;
+    loop {
+        let mut e: i64 = k;
+        while e < len(input) && input[e] != ' ' && input[e] != '\n' {
+            e = e + 1;
+        }
+        if e == len(input) { return 0 - 1; }
+        let mut b: i64 = 0;
+        if bytes_equal(input[k..e], "files") { b = 1; }
+        if bytes_equal(input[k..e], "clock") { b = 2; }
+        if bytes_equal(input[k..e], "console") { b = 4; }
+        if bytes_equal(input[k..e], "window") { b = 8; }
+        if bytes_equal(input[k..e], "foreign") { b = 16; }
+        if b == 0 { return 0 - 1; }
+        if (bits / b) % 2 == 0 { bits = bits + b; }
+        if input[e] == '\n' {
+            at[0] = e + 1;
+            return bits;
+        }
+        k = e + 1;
+    }
+}
+
+// Standard input, read whole, up to the source limit plus the header lines.
+fn nx_header_limit() -> i64 { return 65536; }
+
+fn nx_read_all() -> own []u8 ! Alloc {
+    let mut limit: i64 = source_limit() + nx_header_limit() + 1;
+    let mut input: own []u8 = try alloc [0; 4096];
+    let mut used: i64 = 0;
+    let mut capacity: i64 = 4096;
+    loop {
+        if used == capacity {
+            if capacity == limit {
+                if !nx_header_general(input[0..used]) { break; }
+                limit = 9223372036854775807;  // ADR-0026: the general profile has no source limit
+            }
+            let mut new_capacity: i64 = capacity * 2;
+            if new_capacity > limit {
+                new_capacity = limit;
+            }
+            let mut larger: own []u8 = try alloc [0; new_capacity];
+            let mut k: i64 = 0;
+            while k < used {
+                larger[k] = input[k];
+                k = k + 1;
+            }
+            drop input;
+            input = larger;
+            capacity = new_capacity;
+        }
+        let count: i64 = read_stdin(mut input[used..capacity]);
+        if count == 0 {
+            break;
+        }
+        used = used + count;
+    }
+    let mut exact: own []u8 = try alloc [0; used];
+    let mut k2: i64 = 0;
+    while k2 < used {
+        exact[k2] = input[k2];
+        k2 = k2 + 1;
+    }
+    drop input;
+    return exact;
+}
+
+// A2.3 optional header lines after `allow`: `output object`, `library`, `libprefix NAME`.
+fn nx_match_line(input: []u8, at: []mut i64, line: []u8) -> bool {
+    let s: i64 = at[0];
+    let n: i64 = len(line);
+    if len(input) - s < n + 1 { return false; }
+    if bytes_equal(input[s..s + n], line[..]) && input[s + n] == '\n' {
+        at[0] = s + n + 1;
+        return true;
+    }
+    return false;
+}
+
+fn nx_ident_char(c: u8, first: bool) -> bool {
+    if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' { return true; }
+    if !first && c >= '0' && c <= '9' { return true; }
+    return false;
+}
+
+// Reads optional `libprefix NAME\n` into pbuf; returns prefix length (>0), or -1 if malformed.
+fn nx_libprefix(input: []u8, at: []mut i64, pbuf: []mut u8) -> i64 {
+    let s: i64 = at[0];
+    if len(input) - s < 10 || !bytes_equal(input[s..s + 10], "libprefix ") {
+        return nx_copy_bytes(mut pbuf[..], 0, "bag");
+    }
+    let mut e: i64 = s + 10;
+    while e < len(input) && input[e] != '\n' { e = e + 1; }
+    if e == len(input) || e == s + 10 || e - (s + 10) > 64 { return 0 - 1; }
+    let mut k: i64 = s + 10;
+    while k < e {
+        if !nx_ident_char(input[k], k == s + 10) { return 0 - 1; }
+        pbuf[k - (s + 10)] = input[k];
+        k = k + 1;
+    }
+    at[0] = e + 1;
+    return e - (s + 10);
+}
+
+fn main() -> i64 {
+    let input: own []u8 = nx_read_all() else e { return nx_host_limit("memory"); }
+    let mut at: [1]i64 = [0];
+    let target: i64 = nx_target(input[..], mut at[..]);
+    if target < 0 {
+        write_stderr("bag native: the first line must be `target x86_64-linux` or `target x86_64-windows`\n");
+        return 3;
+    }
+    let mut general: [1]bool = [false];
+    let mut budget: [1]i64 = [0 - 1];
+    if nx_options(input[..], mut at[..], mut general[..], mut budget[..]) != 0 {
+        write_stderr("bag native: malformed profile or budget header\n");
+        return 3;
+    }
+    let calls: i64 = nx_calls(input[..], mut at[..]);
+    if calls == 0 - 2 || (calls >= 0 && !general[0]) {
+        write_stderr("bag native: malformed calls header\n");
+        return 3;
+    }
+    let allowed: i64 = nx_allow(input[..], mut at[..]);
+    if allowed < 0 {
+        write_stderr("bag native: the allow header must name only files, clock, console, window or foreign\n");
+        return 3;
+    }
+    let obj_mode: bool = nx_match_line(input[..], mut at[..], "output object");
+    let mut header: bool = false;
+    if !obj_mode { header = nx_match_line(input[..], mut at[..], "output header"); }
+    let library_mode: bool = nx_match_line(input[..], mut at[..], "library");
+    let mut pbuf: [64]u8 = [0; 64];
+    let plen: i64 = nx_libprefix(input[..], mut at[..], mut pbuf[..]);
+    if plen < 0 {
+        write_stderr("bag native: malformed libprefix header\n");
+        return 3;
+    }
+    let mut fa_start: i64 = 0;
+    let mut fa_end: i64 = 0;
+    if len(input) - at[0] >= 10 && bytes_equal(input[at[0]..at[0] + 10], "ffi-allow ") {
+        fa_start = at[0] + 10;
+        let mut fe: i64 = fa_start;
+        while fe < len(input) && input[fe] != '\n' { fe = fe + 1; }
+        if fe == len(input) {
+            write_stderr("bag native: malformed ffi-allow header\n");
+            return 3;
+        }
+        fa_end = fe;
+        at[0] = fe + 1;
+    }
+    // A2.6b test builds only: deterministic fault-injection hooks (never in a production library).
+    let faults: bool = nx_match_line(input[..], mut at[..], "faultinject");
+    // R3-F02 / D-A: optional host-stack byte budget for embedded libraries (0 = default 320 KiB).
+    let stack_budget_raw: i64 = nx_number_line(input[..], mut at[..], "stackbudget ");
+    if stack_budget_raw == 0 - 2 || (stack_budget_raw >= 0 && (!library_mode || stack_budget_raw < 4096 || stack_budget_raw > 2147483647)) {
+        write_stderr("bag native: malformed stackbudget header\n");
+        return 3;
+    }
+    let mut stack_budget: i64 = 0;
+    if stack_budget_raw > 0 { stack_budget = stack_budget_raw; }
+    // A8 (69-nopt.bag, 70-nopt-scalar.bag): `optimize none|reach|scalar|<pass>...`,
+    // then optionally `optreport` (the pass decisions on standard error). Nothing is implied.
+    let mut opt: i64 = 0;
+    let mut opt_given: bool = false;
+    let parsed_opt: i64 = nopt_parse_header(input[..], mut at[..]);
+    if parsed_opt == 0 - 2 {
+        write_stderr("bag native: unknown optimization; the optimize header names none, reach, scalar, or valid passes\n");
+        return 3;
+    }
+    if parsed_opt >= 0 {
+        opt_given = true;
+        opt = parsed_opt;
+    }
+    let report: bool = nx_match_line(input[..], mut at[..], "optreport");
+    if (report && (!opt_given || opt == 0)) || (opt != 0 && header) {
+        write_stderr("bag native: optreport requires an active optimization pass; optimization does not apply to header output\n");
+        return 3;
+    }
+    if at[0] > nx_header_limit() {
+        write_stderr("bag native: option headers exceed 65536 bytes\n");
+        return 3;
+    }
+    if (library_mode && !obj_mode && !header) || (faults && !library_mode) || (header && !library_mode) {
+        write_stderr("bag native: library output requires object or header output; faultinject and header output require library output\n");
+        return 3;
+    }
+    let status: i64 = run_native(input[at[0]..len(input)], target, general[0], budget[0], calls, allowed,
+                                 obj_mode, library_mode, pbuf[0..plen], input[fa_start..fa_end], faults, header, stack_budget,
+                                 opt, report);
+    if general[0] && status == 2 { return nx_host_limit("memory"); }  // a failed allocation above
+    return status;
+}

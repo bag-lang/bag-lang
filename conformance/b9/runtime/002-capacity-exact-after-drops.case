@@ -1,0 +1,18 @@
+// case: b9-runtime-002
+// expect: return 111
+// spec: B3-02 §6.1, §6.2: the heap holds exactly H = 16 777 216 bytes; one byte more is Alloc.EXHAUSTED, and
+//       a drop makes the room available again, here for a buffer of another element size (2 097 152 u64).
+// ---
+fn main() -> i64 {
+    let mut a: own []u8 = alloc [1; 16777216] else e1 { return 0 - 1; }
+    let mut b: own []u8 = alloc [2; 1] else e2 {
+        drop a;
+        let mut c: own []u64 = alloc [3; 2097152] else e3 { return 0 - 3; }
+        let v: i64 = (c[2097151] as i64) + 108;
+        drop c;
+        return v;
+    }
+    drop b;
+    drop a;
+    return 0 - 2;
+}

@@ -1,0 +1,12 @@
+// case: b10-c02-size-multiplication-overflow
+// expect: return 42
+// spec: proposed ADR-0026 §6; B3-02-OWNERSHIP §6.2
+// why: an extent whose byte multiplication is not addressable must report Alloc.EXHAUSTED before touching storage.
+// ---
+fn main() -> i64 {
+    let impossible: own []u64 = alloc [0; 4611686018427387904] else e {
+        match e { Alloc.EXHAUSTED => { return 42; } }
+    }
+    drop impossible;
+    return 0;
+}

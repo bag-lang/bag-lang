@@ -1,0 +1,43 @@
+// Whole-file operations with --allow files. A failure is a Sys error value; no file
+// stays open between calls. The program writes a file, reads it back and reports the
+// error categories it meets. The language has no way to delete a file.
+fn describe(e: Sys) -> i64 {
+    match e {
+        Sys.NOT_FOUND => { write_stdout("not found\n"); }
+        Sys.EXISTS => { write_stdout("exists\n"); }
+        Sys.INVALID => { write_stdout("invalid\n"); }
+        else => { write_stdout("other\n"); }
+    }
+    return 0;
+}
+
+fn wrote_and_read(w: i64) -> i64 {
+    let size: i64 = file_size("dev-example.tmp") else e3 { return 3; }
+    let mut back: [16]u8 = [0; 16];
+    let n: i64 = file_read("dev-example.tmp", 0, mut back[..]) else e4 { return 4; }
+    if n != 5 || size != 5 || w != 5 || back[4] != 'o' { return 5; }
+    let tail: i64 = file_read("dev-example.tmp", 3, mut back[..]) else e5 { return 6; }
+    if tail != 2 || back[0] != 'l' { return 7; }
+    let gone: i64 = file_size("no-such-file.tmp") else e6 {
+        describe(e6);                   // not found
+        let dir: i64 = file_size("") else e7 {
+            describe(e7);               // invalid: an empty path
+            return 0;
+        }
+        return 8 + dir;
+    }
+    return 9 + gone;
+}
+
+fn main() -> i64 {
+    let text: [5]u8 = ['h', 'e', 'l', 'l', 'o'];
+    let w: i64 = file_write("dev-example.tmp", text[..], WriteMode.REPLACE) else e1 {
+        describe(e1);
+        return 1;
+    }
+    let again: i64 = file_write("dev-example.tmp", text[..], WriteMode.CREATE_NEW) else e2 {
+        describe(e2);                   // exists
+        return wrote_and_read(w);
+    }
+    return 2 + again;
+}

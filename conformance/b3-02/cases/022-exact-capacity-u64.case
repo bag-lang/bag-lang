@@ -1,0 +1,15 @@
+// case: b302-022
+// expect: return 16778216
+// spec: B3-02 §6.1
+// why: 2 097 152 x 8 = H exactly succeeds; 0 bytes still fits; 1 more byte fails: 16777216 + 0 + 1000
+// ---
+fn body() -> i64 ! Alloc {
+    let a: own []u64 = try alloc [1; 2097152];
+    let z: own []u8 = try alloc [1; 0];
+    let c: own []u8 = alloc [1; 1] else e { return len(a) * 8 + len(z) + 1000; }
+    return 0;
+}
+fn main() -> i64 {
+    let r = body() else e { return 0 - (e as i64); }
+    return r;
+}

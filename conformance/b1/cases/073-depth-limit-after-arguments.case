@@ -1,0 +1,20 @@
+// case: b1-073
+// expect: trap DIV_ZERO
+// spec: §7.10 §7.2 §6.9
+// ---
+// down(k) runs at depth 1002 - k. down(2) is at depth 1000; its call
+// down(1, 1 / d) would run at depth 1001, but its arguments are evaluated
+// first (§7.2), and 1 / 0 traps DIV_ZERO before the depth limit applies (§7.10).
+fn down(n: i64, d: i64) -> i64 {
+    if n == 0 {
+        return 0;
+    }
+    if n == 2 {
+        return down(n - 1, 1 / d);
+    }
+    return down(n - 1, d) + 1;
+}
+
+fn main() -> i64 {
+    return down(1000, 0);
+}

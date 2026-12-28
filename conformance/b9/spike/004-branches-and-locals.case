@@ -1,0 +1,23 @@
+// case: b9-spike-004
+// expect: return 123
+// spec: B1-CORE §7.2, §7.8: locals, mutation, nested conditional branches, && and ||
+// ---
+fn pick(x: i64) -> i64 {
+    let mut r: i64 = 0;
+    if x > 10 && x < 20 {
+        r = 100;
+    } else if x == 3 || x == 4 {
+        r = 20;
+    } else {
+        r = 3;
+    }
+    return r;
+}
+
+fn main() -> i64 {
+    let t: bool = !(pick(0) == 4);
+    if t {
+        return pick(15) + pick(4) + pick(0);
+    }
+    return 0;
+}

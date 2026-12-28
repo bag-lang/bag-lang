@@ -1,0 +1,9 @@
+// SPEC-12: First-class module import and qualified call
+use mod_helper as mh;
+
+fn main() -> i64 {
+    if mh::triple(14) == 42 {
+        return 0;
+    }
+    return 1;
+}

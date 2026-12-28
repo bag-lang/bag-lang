@@ -1,0 +1,6 @@
+// case: b8-059
+// expect: return 0
+// stdout: "hi\n\t\"\\\x7e"
+// spec: B8-CORE §2.2, §4.6, §7.5
+// ---
+fn main() -> i64 { write_stdout("hi\n\t\"\\\x7e"); return 0; }

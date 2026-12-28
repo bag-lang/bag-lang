@@ -1,0 +1,22 @@
+use lib;
+fn take(p: lib::P) -> i64 { return p.x + p.y; }
+fn fails(n: i64) -> i64 ! lib::E {
+    if n > 0 { fail lib::E.WORSE; }
+    return n;
+}
+fn kind(k: lib::K) -> i64 {
+    match k {
+        lib::K.A => { return 10; }
+        lib::K.B => { return 20; }
+    }
+}
+fn main() -> i64 {
+    let p: lib::P = lib::P { x: 1, y: 2 };
+    let a: [2]lib::K = [lib::K.A, lib::K.B];
+    let mut total: i64 = take(p) + kind(a[1]);
+    let v: i64 = fails(1) else e {
+        if e == lib::E.WORSE { total = total + 100; }
+        return total;
+    }
+    return total + v;
+}

@@ -1,0 +1,22 @@
+// case: b302-019
+// expect: return 10
+// spec: B3-02 §6.2
+// why: empty buffer: view sums to 0, move, len 0, drop
+// ---
+fn sum8(s: []u8) -> i64 {
+    let mut t = 0;
+    for i in 0..len(s) { t = t + (s[i] as i64); }
+    return t;
+}
+fn body() -> i64 ! Alloc {
+    let z: own []u8 = try alloc [5; 0];
+    let s = sum8(z[..]);
+    let w = z;
+    let n = len(w);
+    drop w;
+    return 10 + s + n;
+}
+fn main() -> i64 {
+    let r = body() else e { return 0 - (e as i64); }
+    return r;
+}

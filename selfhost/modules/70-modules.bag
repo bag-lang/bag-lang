@@ -1,0 +1,1283 @@
+// Source-level modules in Bag-Lang (docs/spec/MODULES.md, ADR-0023): the elaboration of a
+// module program into the flat text. compiler/src/modules.cpp and the elaborator in
+// evaluator/bageval.py implement the same chapter; tools/modules/conformance.py requires all
+// three to print the same flat text, position map and first diagnostic.
+//
+// This is a program of its own, built with --allow files. It is the only self-hosted part of
+// the toolchain that reads files: the compiler drivers still read one text on standard input.
+
+struct MItem { start: i64, end: i64, is_pub: bool }
+struct MUse {
+    target_start: i64, target_end: i64,   // in names
+    alias_start: i64, alias_end: i64,     // in names
+    line: i64, col: i64,
+    target_mod: i64
+}
+struct MMod {
+    name_start: i64, name_end: i64,       // in names
+    path_start: i64, path_end: i64,       // in names
+    text_start: i64, text_end: i64,       // in the source arena
+    tok0: i64, tok1: i64,                 // tokens, Eof included
+    body: i64,                            // the first token after the `use` declarations
+    use0: i64, use1: i64,
+    item0: i64, item1: i64,
+    is_root: bool,
+    next_use: i64                         // the depth-first cursor
+}
+struct MCounts { toks: i64, items: i64, uses: i64 }
+struct MFail { letter: u8, number: i64, line: i64, col: i64 }
+
+// The flat text and the map under construction. A first pass only counts (`counting`), and
+// reports any diagnostic; the second writes into buffers of exactly the counted size.
+struct MOut {
+    counting: bool,
+    flat: i64, map: i64,                  // bytes written
+    flat_line: i64, flat_col: i64,
+    cursor: i64, src_line: i64, src_col: i64,
+    file: i64
+}
+
+fn m_no_fail() -> MFail { return MFail { letter: 'M', number: 0, line: 0, col: 0 }; }
+fn m_fail(letter: u8, number: i64, line: i64, col: i64) -> MFail {
+    return MFail { letter: letter, number: number, line: line, col: col };
+}
+fn m_empty_item() -> MItem { return MItem { start: 0, end: 0, is_pub: false }; }
+fn m_empty_use() -> MUse {
+    return MUse { target_start: 0, target_end: 0, alias_start: 0, alias_end: 0, line: 0, col: 0, target_mod: 0 };
+}
+fn m_empty_mod() -> MMod {
+    return MMod { name_start: 0, name_end: 0, path_start: 0, path_end: 0, text_start: 0, text_end: 0, tok0: 0, tok1: 0,
+                  body: 0, use0: 0, use1: 0, item0: 0, item1: 0, is_root: false, next_use: 0 };
+}
+
+// §7.3: `CODE line:col`, then the module's name outside the root.
+fn m_report(f: MFail, name: []u8) -> i64 {
+    let mut code: [1]u8 = [f.letter];
+    write_stdout(code[..]);
+    if f.number < 100 { write_stdout("0"); }
+    if f.number < 10 { write_stdout("0"); }
+    write_decimal(f.number);
+    write_stdout(" ");
+    write_decimal(f.line);
+    write_stdout(":");
+    write_decimal(f.col);
+    if !bytes_equal(name[..], "main") {
+        write_stdout(" ");
+        write_stdout(name[..]);
+    }
+    write_stdout("\n");
+    return 1;
+}
+
+// The lexer over one file. A lexical error is reported as a diagnostic (§7.2); the count of
+// tokens bounds every table this file needs.
+fn m_count(source: []u8, f: []mut MFail, general: bool) -> MCounts {
+    let mut c: MCounts = MCounts { toks: 1, items: 0, uses: 0 };
+    if !general && len(source) > source_limit() {
+        f[0] = m_fail('L', 9, 1, 1);
+        return c;
+    }
+    let mut cursor: i64 = 0;
+    let mut line: i64 = 1;
+    let mut column: i64 = 1;
+    loop {
+        let t: Token = next_token(source[..], cursor, line, column);
+        if t.kind == TokenKind.Error {
+            f[0] = m_fail('L', t.error_code, t.error_line, t.error_column);
+            return c;
+        }
+        if t.kind == TokenKind.Eof { return c; }
+        c.toks = c.toks + 1;
+        let tag: MTag = m_tag_of(source[..], t);
+        if tag == MTag.Fn || tag == MTag.Struct || tag == MTag.Enum || tag == MTag.Error { c.items = c.items + 1; }
+        if tag == MTag.Use { c.uses = c.uses + 1; }
+        cursor = t.next;
+        line = t.next_line;
+        column = t.next_column;
+    }
+}
+
+fn m_has_double_underscore(word: []u8) -> bool {
+    let mut k: i64 = 0;
+    while k + 1 < len(word) {
+        if word[k] == '_' && word[k + 1] == '_' { return true; }
+        k = k + 1;
+    }
+    return false;
+}
+
+// §3.1.
+fn m_valid_segment(word: []u8) -> bool {
+    if word[0] < 'a' || word[0] > 'z' || word[len(word) - 1] == '_' || m_has_double_underscore(word[..]) { return false; }
+    let mut k: i64 = 0;
+    while k < len(word) {
+        let b: u8 = word[k];
+        if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_') { return false; }
+        k = k + 1;
+    }
+    return true;
+}
+
+fn m_is_reserved(tag: MTag) -> bool {
+    return tag == MTag.Reserved || tag == MTag.Use || tag == MTag.Pub || tag == MTag.Struct || tag == MTag.Enum || tag == MTag.Extern;
+}
+
+fn m_at(t: MTok, letter: u8, number: i64) -> MFail { return m_fail(letter, number, t.line, t.col); }
+
+fn m_append(names: []mut u8, used: i64, word: []u8) -> i64 {
+    let mut k: i64 = 0;
+    while k < len(word) {
+        names[used + k] = word[k];
+        k = k + 1;
+    }
+    return used + len(word);
+}
+
+// §7.2: the `use` declarations and items of one file, in token order. Updates the module's
+// tables and `used`, the bytes used in names.
+fn m_scan(source: []u8, toks: []MTok, mods: []mut MMod, me: i64, us: []mut MUse, items: []mut MItem, names: []mut u8,
+          used_names: []mut i64, f: []mut MFail) -> i64 {
+    let first: i64 = mods[me].tok0;
+    let last: i64 = mods[me].tok1 - 1;
+    let name_len: i64 = mods[me].name_end - mods[me].name_start;
+    let mut i: i64 = first;
+    let mut nu: i64 = mods[me].use0;
+    let mut ni: i64 = mods[me].item0;
+    while toks[i].tag == MTag.Use {
+        i = i + 1;
+        let path_tok: MTok = toks[i];
+        let target_start: i64 = used_names[0];
+        let mut segment_start: i64 = 0;
+        let mut segment_end: i64 = 0;
+        loop {
+            let t: MTok = toks[i];
+            if m_is_reserved(t.tag) { f[0] = m_at(t, 'P', 3); return 0; }
+            if t.tag != MTag.Ident { f[0] = m_at(t, 'P', 1); return 0; }
+            if !m_valid_segment(source[t.start..t.end]) ||
+               (used_names[0] == target_start && bytes_equal(source[t.start..t.end], "main")) {
+                f[0] = m_at(t, 'M', 6);
+                return 0;
+            }
+            if used_names[0] != target_start { used_names[0] = m_append(mut names[..], used_names[0], "::"); }
+            segment_start = used_names[0];
+            used_names[0] = m_append(mut names[..], used_names[0], source[t.start..t.end]);
+            segment_end = used_names[0];
+            i = i + 1;
+            if !m_colons(toks[..], i, last) { break; }
+            i = i + 2;
+        }
+        let target_end: i64 = used_names[0];
+        let mut alias_start: i64 = segment_start;
+        let mut alias_end: i64 = segment_end;
+        if toks[i].tag == MTag.As {
+            i = i + 1;
+            let t: MTok = toks[i];
+            if m_is_reserved(t.tag) { f[0] = m_at(t, 'P', 3); return 0; }
+            if t.tag != MTag.Ident { f[0] = m_at(t, 'P', 1); return 0; }
+            if m_has_double_underscore(source[t.start..t.end]) { f[0] = m_at(t, 'M', 6); return 0; }
+            alias_start = used_names[0];
+            used_names[0] = m_append(mut names[..], used_names[0], source[t.start..t.end]);
+            alias_end = used_names[0];
+            i = i + 1;
+        }
+        if toks[i].tag != MTag.Semi { f[0] = m_at(toks[i], 'P', 1); return 0; }
+        let self_use: bool = !mods[me].is_root && target_end - target_start == name_len &&
+                             m_names_equal(names[..], target_start, target_end, mods[me].name_start, mods[me].name_end);
+        if self_use { f[0] = m_at(path_tok, 'M', 8); return 0; }
+        let mut k: i64 = mods[me].use0;
+        while k < nu {
+            if m_names_equal(names[..], us[k].target_start, us[k].target_end, target_start, target_end) ||
+               m_names_equal(names[..], us[k].alias_start, us[k].alias_end, alias_start, alias_end) {
+                f[0] = m_at(path_tok, 'M', 2);
+                return 0;
+            }
+            k = k + 1;
+        }
+        us[nu] = MUse { target_start: target_start, target_end: target_end, alias_start: alias_start, alias_end: alias_end,
+                        line: path_tok.line, col: path_tok.col, target_mod: 0 - 1 };
+        nu = nu + 1;
+        i = i + 1;
+    }
+    mods[me].use1 = nu;
+    mods[me].next_use = mods[me].use0;
+    mods[me].body = i;
+    let mut depth: i64 = 0;
+    while toks[i].tag != MTag.Eof {
+        let t: MTok = toks[i];
+        if t.tag == MTag.Ident && m_has_double_underscore(source[t.start..t.end]) { f[0] = m_at(t, 'M', 6); return 0; }
+        if t.tag == MTag.LBrace { depth = depth + 1; }
+        else if t.tag == MTag.RBrace { depth = depth - 1; }
+        else if t.tag == MTag.Use && m_item_start(toks[..], first, i, depth) { f[0] = m_at(t, 'P', 1); return 0; }
+        else if t.tag == MTag.Pub && m_item_start(toks[..], first, i, depth) && !m_item_keyword(toks[i + 1].tag) && toks[i + 1].tag != MTag.Extern {
+            f[0] = m_at(toks[i + 1], 'P', 1);
+            return 0;
+        }
+        if depth == 0 && m_item_keyword(t.tag) && toks[i + 1].tag == MTag.Ident {
+            let n: MTok = toks[i + 1];
+            if !mods[me].is_root && bytes_equal(source[n.start..n.end], "main") { f[0] = m_at(n, 'M', 7); return 0; }
+            if bytes_equal(source[n.start..n.end], "Alloc") || bytes_equal(source[n.start..n.end], "read_stdin") ||
+               bytes_equal(source[n.start..n.end], "write_stdout") || bytes_equal(source[n.start..n.end], "write_stderr") {
+                f[0] = m_at(n, 'T', 2);
+                return 0;
+            }
+            // The first declaration decides visibility; a repeat is the flat program's T002.
+            if m_find_item(source[..], items[..], mods[me].item0, ni, source[n.start..n.end]) < 0 {
+                let pub_direct: bool = i > first && toks[i - 1].tag == MTag.Pub;
+                let pub_extern: bool = i - 3 >= first && toks[i - 3].tag == MTag.Pub && toks[i - 2].tag == MTag.Extern && toks[i - 1].tag == MTag.Str;
+                items[ni] = MItem { start: n.start, end: n.end, is_pub: pub_direct || pub_extern };
+                ni = ni + 1;
+            }
+        }
+        i = i + 1;
+    }
+    mods[me].item1 = ni;
+    return 0;
+}
+
+fn m_item_keyword(tag: MTag) -> bool {
+    return tag == MTag.Fn || tag == MTag.Struct || tag == MTag.Enum || tag == MTag.Error;
+}
+
+fn m_names_equal(names: []u8, a0: i64, a1: i64, b0: i64, b1: i64) -> bool {
+    return bytes_equal(names[a0..a1], names[b0..b1]);
+}
+
+fn m_find_item(source: []u8, items: []MItem, first: i64, last: i64, word: []u8) -> i64 {
+    let mut k: i64 = first;
+    while k < last {
+        if bytes_equal(source[items[k].start..items[k].end], word[..]) { return k; }
+        k = k + 1;
+    }
+    return 0 - 1;
+}
+
+// ---- the flat text and its map
+
+fn m_put(fl: []mut u8, o: []mut MOut, b: u8) -> i64 {
+    if !o[0].counting { fl[o[0].flat] = b; }
+    o[0].flat = o[0].flat + 1;
+    if b == '\n' {
+        o[0].flat_line = o[0].flat_line + 1;
+        o[0].flat_col = 1;
+    } else {
+        o[0].flat_col = o[0].flat_col + 1;
+    }
+    return 0;
+}
+
+fn m_puts(fl: []mut u8, o: []mut MOut, word: []u8) -> i64 {
+    let mut k: i64 = 0;
+    while k < len(word) {
+        m_put(mut fl[..], mut o[..], word[k]);
+        k = k + 1;
+    }
+    return 0;
+}
+
+fn m_map_byte(mp: []mut u8, o: []mut MOut, b: u8) -> i64 {
+    if !o[0].counting { mp[o[0].map] = b; }
+    o[0].map = o[0].map + 1;
+    return 0;
+}
+
+fn m_map_word(mp: []mut u8, o: []mut MOut, word: []u8) -> i64 {
+    let mut k: i64 = 0;
+    while k < len(word) {
+        m_map_byte(mut mp[..], mut o[..], word[k]);
+        k = k + 1;
+    }
+    return 0;
+}
+
+fn m_map_number(mp: []mut u8, o: []mut MOut, value: i64) -> i64 {
+    let mut digits: [20]u8 = [0; 20];
+    let mut current: i64 = value;
+    let mut position: i64 = 20;
+    if current == 0 {
+        position = 19;
+        digits[19] = '0';
+    }
+    while current > 0 {
+        position = position - 1;
+        digits[position] = ((current % 10) as u8) + '0';
+        current = current / 10;
+    }
+    return m_map_word(mut mp[..], mut o[..], digits[position..20]);
+}
+
+fn m_note(mp: []mut u8, o: []mut MOut) -> i64 {
+    m_map_number(mut mp[..], mut o[..], o[0].flat_line);
+    m_map_byte(mut mp[..], mut o[..], ':');
+    m_map_number(mut mp[..], mut o[..], o[0].flat_col);
+    m_map_byte(mut mp[..], mut o[..], ' ');
+    m_map_number(mut mp[..], mut o[..], o[0].file);
+    m_map_byte(mut mp[..], mut o[..], ' ');
+    m_map_number(mut mp[..], mut o[..], o[0].src_line);
+    m_map_byte(mut mp[..], mut o[..], ':');
+    m_map_number(mut mp[..], mut o[..], o[0].src_col);
+    m_map_byte(mut mp[..], mut o[..], '\n');
+    return 0;
+}
+
+fn m_copy_to(source: []u8, fl: []mut u8, o: []mut MOut, end: i64) -> i64 {
+    while o[0].cursor < end {
+        let b: u8 = source[o[0].cursor];
+        m_put(mut fl[..], mut o[..], b);
+        if b == '\n' {
+            o[0].src_line = o[0].src_line + 1;
+            o[0].src_col = 1;
+        } else {
+            o[0].src_col = o[0].src_col + 1;
+        }
+        o[0].cursor = o[0].cursor + 1;
+    }
+    return 0;
+}
+
+fn m_skip_to(source: []u8, o: []mut MOut, end: i64) -> i64 {
+    while o[0].cursor < end {
+        if source[o[0].cursor] == '\n' {
+            o[0].src_line = o[0].src_line + 1;
+            o[0].src_col = 1;
+        } else {
+            o[0].src_col = o[0].src_col + 1;
+        }
+        o[0].cursor = o[0].cursor + 1;
+    }
+    return 0;
+}
+
+// The mangled name of an item of module `owner` (§5.1).
+fn m_put_mangled(fl: []mut u8, o: []mut MOut, names: []u8, owner: MMod, word: []u8) -> i64 {
+    if owner.is_root {
+        if !bytes_equal(word[..], "main") { m_puts(mut fl[..], mut o[..], "main__"); }
+        return m_puts(mut fl[..], mut o[..], word[..]);
+    }
+    let mut k: i64 = owner.name_start;
+    while k < owner.name_end {
+        if names[k] == ':' {
+            m_put(mut fl[..], mut o[..], '_');
+        } else {
+            m_put(mut fl[..], mut o[..], names[k]);
+        }
+        k = k + 1;
+    }
+    m_puts(mut fl[..], mut o[..], "__");
+    return m_puts(mut fl[..], mut o[..], word[..]);
+}
+
+fn m_push_seg(segs: []mut i64, nsegs: []mut i64, counting: bool, c0: i64, c1: i64, fid: i64, o0: i64, o1: i64, kind: i64) -> i64 {
+    if counting || c1 <= c0 || len(segs) < 6 { return 0; }
+    let idx: i64 = nsegs[0];
+    if idx < 0 { return 0; }
+    if idx * 6 + 6 > len(segs) {
+        nsegs[0] = 0 - 1;  // H2: explicit segment-buffer overflow sentinel
+        return 0;
+    }
+    segs[idx * 6] = c0;
+    segs[idx * 6 + 1] = c1;
+    segs[idx * 6 + 2] = fid;
+    segs[idx * 6 + 3] = o0;
+    segs[idx * 6 + 4] = o1;
+    segs[idx * 6 + 5] = kind;
+    nsegs[0] = idx + 1;
+    return 0;
+}
+
+fn m_copy_to_seg(source: []u8, fl: []mut u8, o: []mut MOut, end: i64, segs: []mut i64, nsegs: []mut i64) -> i64 {
+    let c0: i64 = o[0].flat;
+    let o0: i64 = o[0].cursor;
+    m_copy_to(source[..], mut fl[..], mut o[..], end);
+    return m_push_seg(mut segs[..], mut nsegs[..], o[0].counting, c0, o[0].flat, o[0].file, o0, o[0].cursor, 0);
+}
+
+// §5.2, §5.3: one module into the flat text. `source` is this file's text.
+fn m_rewrite_ex(source: []u8, all: []u8, toks: []MTok, mods: []MMod, me: i64, us: []MUse, items: []MItem, names: []u8,
+                fl: []mut u8, mp: []mut u8, o: []mut MOut, f: []mut MFail, segs: []mut i64, nsegs: []mut i64) -> i64 {
+    let m: MMod = mods[me];
+    let last: i64 = m.tok1 - 1;
+    let hdr_c0: i64 = o[0].flat;
+    m_puts(mut fl[..], mut o[..], "// module ");
+    m_puts(mut fl[..], mut o[..], names[m.name_start..m.name_end]);
+    m_put(mut fl[..], mut o[..], '\n');
+    m_push_seg(mut segs[..], mut nsegs[..], o[0].counting, hdr_c0, o[0].flat, o[0].file, 0, 0, 2);
+    o[0].cursor = 0;
+    o[0].src_line = 1;
+    o[0].src_col = 1;
+    m_note(mut mp[..], mut o[..]);
+
+    let mut i: i64 = m.tok0;
+    while i < m.body {
+        if toks[i].tag == MTag.Use {
+            let mut semi: i64 = i;
+            while toks[semi].tag != MTag.Semi { semi = semi + 1; }
+            m_copy_to_seg(source[..], mut fl[..], mut o[..], toks[i].start, mut segs[..], mut nsegs[..]);
+            m_note(mut mp[..], mut o[..]);
+            m_skip_to(source[..], mut o[..], toks[semi].end);
+            m_note(mut mp[..], mut o[..]);
+            i = semi;
+        }
+        i = i + 1;
+    }
+
+    // 0 item level, 1 a signature, 2 a declaration's head, 3 a function body, 4 fields, 5 variants
+    let mut region: i64 = 0;
+    let mut body_region: i64 = 3;
+    let mut depth: i64 = 0;
+    let mut implicit_c_name: i64 = 0 - 1;
+    i = m.body;
+    while toks[i].tag != MTag.Eof {
+        let t: MTok = toks[i];
+        if m_colons(toks[..], i, last) { f[0] = m_at(t, 'P', 1); return 0; }
+        if region == 0 {
+            if t.tag == MTag.Pub && m_item_start(toks[..], m.tok0, i, depth) {
+                m_copy_to_seg(source[..], mut fl[..], mut o[..], t.start, mut segs[..], mut nsegs[..]);
+                m_note(mut mp[..], mut o[..]);
+                m_skip_to(source[..], mut o[..], t.end);
+                m_note(mut mp[..], mut o[..]);
+                i = i + 1;
+                continue;
+            }
+            if t.tag == MTag.Fn {
+                region = 1;
+                if i >= m.body + 2 && toks[i - 2].tag == MTag.Extern && toks[i + 1].tag == MTag.Ident {
+                    implicit_c_name = i + 1;
+                }
+            } else if t.tag == MTag.Struct {
+                region = 2;
+                body_region = 4;
+            } else if t.tag == MTag.Enum || t.tag == MTag.Error {
+                region = 2;
+                body_region = 5;
+            }
+        }
+        if depth == 0 && region == 1 {
+            if t.tag == MTag.As { implicit_c_name = 0 - 1; }
+            if implicit_c_name >= 0 && (t.tag == MTag.Semi || t.tag == MTag.LBrace) {
+                let name: MTok = toks[implicit_c_name];
+                m_copy_to_seg(source[..], mut fl[..], mut o[..], t.start, mut segs[..], mut nsegs[..]);
+                m_note(mut mp[..], mut o[..]);
+                let sc0: i64 = o[0].flat;
+                m_puts(mut fl[..], mut o[..], " as \"");
+                m_puts(mut fl[..], mut o[..], source[name.start..name.end]);
+                m_put(mut fl[..], mut o[..], '"');
+                m_push_seg(mut segs[..], mut nsegs[..], o[0].counting, sc0, o[0].flat, o[0].file, t.start, t.start, 2);
+                m_note(mut mp[..], mut o[..]);
+                implicit_c_name = 0 - 1;
+            }
+        }
+        if t.tag == MTag.Semi && depth == 0 && region == 1 {
+            region = 0;
+            i = i + 1;
+            continue;
+        }
+        if t.tag == MTag.LBrace {
+            if depth == 0 {
+                if region == 1 { region = 3; }
+                else if region == 2 { region = body_region; }
+            }
+            depth = depth + 1;
+        } else if t.tag == MTag.RBrace {
+            depth = depth - 1;
+            if depth == 0 { region = 0; }
+        } else if t.tag == MTag.Ident {
+            let after_dot: bool = i > m.tok0 && toks[i - 1].tag == MTag.Dot;
+            if m_colons(toks[..], i + 1, last) {
+                // Grammar first (§2), then names (§4.2): a misplaced `::` is P001 whatever it names.
+                if region == 5 || after_dot || (i > m.tok0 && m_item_keyword(toks[i - 1].tag)) ||
+                   m_not_reference(toks[..], m.tok0, i, last, false) {
+                    f[0] = m_at(toks[i + 1], 'P', 1);
+                    return 0;
+                }
+                let member: MTok = toks[i + 3];
+                if member.tag != MTag.Ident { f[0] = m_at(member, 'P', 1); return 0; }
+                if toks[i + 4].tag == MTag.Colon { f[0] = m_at(toks[i + 4], 'P', 1); return 0; }
+                if m_not_reference(toks[..], m.tok0, i, last, region == 3) { f[0] = m_at(toks[i + 1], 'P', 1); return 0; }
+                let mut u: i64 = m.use0;
+                while u < m.use1 && !bytes_equal(names[us[u].alias_start..us[u].alias_end], source[t.start..t.end]) {
+                    u = u + 1;
+                }
+                if u == m.use1 { f[0] = m_at(t, 'M', 3); return 0; }
+                let owner: MMod = mods[us[u].target_mod];
+                let found: i64 = m_find_item(all[owner.text_start..owner.text_end], items[..], owner.item0, owner.item1,
+                                             source[member.start..member.end]);
+                if found < 0 { f[0] = m_at(member, 'M', 4); return 0; }
+                if !items[found].is_pub { f[0] = m_at(member, 'M', 5); return 0; }
+                m_copy_to_seg(source[..], mut fl[..], mut o[..], t.start, mut segs[..], mut nsegs[..]);
+                m_note(mut mp[..], mut o[..]);
+                let rc0: i64 = o[0].flat;
+                m_put_mangled(mut fl[..], mut o[..], names[..], owner, source[member.start..member.end]);
+                m_push_seg(mut segs[..], mut nsegs[..], o[0].counting, rc0, o[0].flat, o[0].file, t.start, member.end, 1);
+                m_skip_to(source[..], mut o[..], member.end);
+                m_note(mut mp[..], mut o[..]);
+                i = i + 4;
+                continue;
+            }
+            if !after_dot && region != 5 && m_find_item(source[..], items[..], m.item0, m.item1, source[t.start..t.end]) >= 0 {
+                let before_colon: bool = toks[i + 1].tag == MTag.Colon;
+                let field_name: bool = (region == 4 && before_colon) ||
+                    (region == 3 && before_colon && !(toks[i - 1].tag == MTag.Let || toks[i - 1].tag == MTag.Mut));
+                if !field_name {
+                    m_copy_to_seg(source[..], mut fl[..], mut o[..], t.start, mut segs[..], mut nsegs[..]);
+                    m_note(mut mp[..], mut o[..]);
+                    let rc0: i64 = o[0].flat;
+                    m_put_mangled(mut fl[..], mut o[..], names[..], m, source[t.start..t.end]);
+                    m_push_seg(mut segs[..], mut nsegs[..], o[0].counting, rc0, o[0].flat, o[0].file, t.start, t.end, 1);
+                    m_skip_to(source[..], mut o[..], t.end);
+                    m_note(mut mp[..], mut o[..]);
+                }
+            }
+        }
+        i = i + 1;
+    }
+    m_copy_to_seg(source[..], mut fl[..], mut o[..], len(source), mut segs[..], mut nsegs[..]);
+    if len(source) > 0 && source[len(source) - 1] != '\n' {
+        let tc0: i64 = o[0].flat;
+        m_put(mut fl[..], mut o[..], '\n');
+        m_push_seg(mut segs[..], mut nsegs[..], o[0].counting, tc0, o[0].flat, o[0].file, len(source), len(source), 2);
+    }
+    return 0;
+}
+
+fn m_rewrite(source: []u8, all: []u8, toks: []MTok, mods: []MMod, me: i64, us: []MUse, items: []MItem, names: []u8,
+             fl: []mut u8, mp: []mut u8, o: []mut MOut, f: []mut MFail) -> i64 {
+    let mut no_segs: [1]i64 = [0];
+    let mut no_ns: [1]i64 = [0];
+    return m_rewrite_ex(source[..], all[..], toks[..], mods[..], me, us[..], items[..], names[..],
+                        mut fl[..], mut mp[..], mut o[..], mut f[..], mut no_segs[..], mut no_ns[..]);
+}
+
+fn m_start_out(counting: bool) -> MOut {
+    return MOut { counting: counting, flat: 0, map: 0, flat_line: 1, flat_col: 1, cursor: 0, src_line: 1, src_col: 1, file: 0 };
+}
+
+// The `file` lines of the map, then every module in flat order. Stops at a diagnostic.
+fn m_emit_ex(all: []u8, toks: []MTok, mods: []MMod, order: []i64, count: i64, us: []MUse, items: []MItem, names: []u8,
+             fl: []mut u8, mp: []mut u8, o: []mut MOut, f: []mut MFail, failed_mod: []mut i64,
+             segs: []mut i64, nsegs: []mut i64) -> i64 {
+    let mut k: i64 = 0;
+    while k < count {
+        let m: MMod = mods[order[k]];
+        m_map_word(mut mp[..], mut o[..], "file ");
+        m_map_number(mut mp[..], mut o[..], k);
+        m_map_byte(mut mp[..], mut o[..], ' ');
+        m_map_word(mut mp[..], mut o[..], names[m.name_start..m.name_end]);
+        m_map_byte(mut mp[..], mut o[..], ' ');
+        m_map_word(mut mp[..], mut o[..], names[m.path_start..m.path_end]);
+        m_map_byte(mut mp[..], mut o[..], '\n');
+        k = k + 1;
+    }
+    k = 0;
+    while k < count {
+        let m: MMod = mods[order[k]];
+        o[0].file = k;
+        m_rewrite_ex(all[m.text_start..m.text_end], all[..], toks[..], mods[..], order[k], us[..], items[..], names[..],
+                     mut fl[..], mut mp[..], mut o[..], mut f[..], mut segs[..], mut nsegs[..]);
+        if f[0].number != 0 {
+            failed_mod[0] = order[k];
+            return 1;
+        }
+        k = k + 1;
+    }
+    return 0;
+}
+
+fn m_emit(all: []u8, toks: []MTok, mods: []MMod, order: []i64, count: i64, us: []MUse, items: []MItem, names: []u8,
+          fl: []mut u8, mp: []mut u8, o: []mut MOut, f: []mut MFail, failed_mod: []mut i64) -> i64 {
+    let mut no_segs: [1]i64 = [0];
+    let mut no_ns: [1]i64 = [0];
+    return m_emit_ex(all[..], toks[..], mods[..], order[..], count, us[..], items[..], names[..],
+                     mut fl[..], mut mp[..], mut o[..], mut f[..], mut failed_mod[..], mut no_segs[..], mut no_ns[..]);
+}
+
+// Reads a whole file into buf, whose length is its size. False on any failure.
+fn m_read_whole(path: []u8, buf: []mut u8) -> bool {
+    let mut at: i64 = 0;
+    while at < len(buf) {
+        let n: i64 = file_read(path[..], at, mut buf[at..len(buf)]) else e { return false; }
+        if n == 0 { return false; }
+        at = at + n;
+    }
+    return true;
+}
+
+// True when the file can be opened and read (its first byte, if any). Probing before a buffer grows keeps a
+// large or empty unreadable candidate from being chosen or exhausting memory (CI-R3 R3-A-10). A file whose
+// readability changes between this probe and the read is still skipped by the read (documented TOCTOU limit).
+fn m_readable(path: []u8) -> bool {
+    let mut one: [1]u8 = [0];
+    let n: i64 = file_read(path[..], 0, mut one[..]) else e { return false; }
+    return n >= 0;
+}
+
+// One slice of the options, as offsets.
+struct MDir { start: i64, end: i64 }
+
+fn m_copy_bytes(from: []u8, to: []mut u8) -> i64 {
+    let mut k: i64 = 0;
+    while k < len(from) {
+        to[k] = from[k];
+        k = k + 1;
+    }
+    return 0;
+}
+
+fn m_copy_toks(from: []MTok, to: []mut MTok) -> i64 {
+    let mut k: i64 = 0;
+    while k < len(from) {
+        to[k] = from[k];
+        k = k + 1;
+    }
+    return 0;
+}
+
+fn m_copy_items(from: []MItem, to: []mut MItem) -> i64 {
+    let mut k: i64 = 0;
+    while k < len(from) {
+        to[k] = from[k];
+        k = k + 1;
+    }
+    return 0;
+}
+
+fn m_copy_uses(from: []MUse, to: []mut MUse) -> i64 {
+    let mut k: i64 = 0;
+    while k < len(from) {
+        to[k] = from[k];
+        k = k + 1;
+    }
+    return 0;
+}
+
+// The next capacity: at least `need`, and at least double.
+fn m_grown(capacity: i64, need: i64) -> i64 {
+    if need <= capacity { return capacity; }
+    if capacity * 2 > need { return capacity * 2; }
+    return need;
+}
+
+fn m_max_modules() -> i64 { return 4096; }
+
+// Composes dir + rel in pathbuf; returns its length, or -1 if too long for a host path.
+fn m_compose(pathbuf: []mut u8, dir: []u8, target: []u8) -> i64 {
+    let mut n: i64 = 0;
+    if len(dir) + len(target) + 8 > len(pathbuf) { return 0 - 1; }
+    n = m_append(mut pathbuf[..], n, dir[..]);
+    if len(dir) > 0 && dir[len(dir) - 1] != '/' && dir[len(dir) - 1] != '\\' {
+        n = m_append(mut pathbuf[..], n, "/");
+    }
+    let mut k: i64 = 0;
+    while k < len(target) {
+        if target[k] == ':' {
+            pathbuf[n] = '/';
+            n = n + 1;
+            k = k + 2;
+        } else {
+            pathbuf[n] = target[k];
+            n = n + 1;
+            k = k + 1;
+        }
+    }
+    return m_append(mut pathbuf[..], n, ".bag");
+}
+
+// The next line of the options from `at`, without its LF.
+fn m_line_end(input: []u8, at: i64) -> i64 {
+    let mut k: i64 = at;
+    while k < len(input) && input[k] != '\n' { k = k + 1; }
+    return k;
+}
+
+fn m_starts_with(input: []u8, at: i64, end: i64, word: []u8) -> bool {
+    if end - at < len(word) { return false; }
+    return bytes_equal(input[at..at + len(word)], word[..]);
+}
+
+// Input, one directive per line: `flat` or `map`; optional `profile general`; `root DIR`;
+// zero or more `path DIR`; `entry FILE`. The profile selects the per-file source limit.
+// Output: the flat text or the map on standard output, status 0; or one diagnostic line, status 1.
+// A file not in module mode is its own flat text, with an empty map. Status 2: bad input or an
+// unreadable entry file.
+fn run_modules(input: []u8) -> i64 {
+    let mut want_map: bool = false;
+    let mut general: bool = false;
+    let mut root_dir: MDir = MDir { start: 0, end: 0 };
+    let mut entry: MDir = MDir { start: 0, end: 0 };
+    let mut dirs: [64]MDir = [MDir { start: 0, end: 0 }; 64];
+    let mut ndirs: i64 = 1;
+    let mut at: i64 = 0;
+    while at < len(input) {
+        let end: i64 = m_line_end(input[..], at);
+        if bytes_equal(input[at..end], "map") {
+            want_map = true;
+        } else if bytes_equal(input[at..end], "profile general") {
+            general = true;
+        } else if m_starts_with(input[..], at, end, "root ") {
+            root_dir = MDir { start: at + 5, end: end };
+        } else if m_starts_with(input[..], at, end, "path ") {
+            if ndirs == 64 { return 2; }
+            dirs[ndirs] = MDir { start: at + 5, end: end };
+            ndirs = ndirs + 1;
+        } else if m_starts_with(input[..], at, end, "entry ") {
+            entry = MDir { start: at + 6, end: end };
+        } else if !bytes_equal(input[at..end], "flat") && end > at {
+            return 2;
+        }
+        at = end + 1;
+    }
+    if entry.end <= entry.start { return 2; }
+    dirs[0] = root_dir;
+
+    let size0: i64 = file_size(input[entry.start..entry.end]) else e0 { return 2; }
+    let mut src: own []u8 = alloc [0; size0 + 1] else a0 { return 2; }
+    if !m_read_whole(input[entry.start..entry.end], mut src[0..size0]) { return 2; }
+    let mut fails: [1]MFail = [m_no_fail()];
+    let mut scratch: [1]MFail = [m_no_fail()];
+    let counted0: MCounts = m_count(src[0..size0], mut scratch[..], general);
+    if scratch[0].number != 0 {  // the compiler reports it from the file as it is
+        if !want_map { write_stdout(src[0..size0]); }
+        return 0;
+    }
+    let mut toks: own []MTok = alloc [m_empty_tok(); counted0.toks] else a1 { return 2; }
+    m_fill(src[0..size0], mut toks[..], 0);
+    if !m_module_mode(toks[..], 0, counted0.toks - 1) {
+        if !want_map { write_stdout(src[0..size0]); }
+        return 0;
+    }
+
+    let mut src_used: i64 = size0;
+    let mut toks_used: i64 = counted0.toks;
+    let mut mods: own []MMod = alloc [m_empty_mod(); m_max_modules() + 1] else a2 { return 2; }
+    let mut us: own []MUse = alloc [m_empty_use(); counted0.uses + 16] else a3 { return 2; }
+    let mut items: own []MItem = alloc [m_empty_item(); counted0.items + 16] else a4 { return 2; }
+    let mut names: own []u8 = alloc [0; 2 * size0 + 8192] else a5 { return 2; }
+    let mut order: own []i64 = alloc [0; m_max_modules() + 1] else a6 { return 2; }
+    let mut stack: own []i64 = alloc [0; m_max_modules() + 1] else a7 { return 2; }
+    let mut pathbuf: own []u8 = alloc [0; 8192] else a8 { return 2; }
+    let mut used_names: [1]i64 = [0];
+    let mut nmods: i64 = 1;
+    let mut norder: i64 = 0;
+
+    used_names[0] = m_append(mut names[..], 0, "main");
+    let entry_len: i64 = entry.end - entry.start;
+    mods[0].name_start = 0;
+    mods[0].name_end = 4;
+    mods[0].path_start = 4;
+    mods[0].path_end = 4 + entry_len;
+    used_names[0] = m_append(mut names[..], 4, input[entry.start..entry.end]);
+    mods[0].text_start = 0;
+    mods[0].text_end = size0;
+    mods[0].tok0 = 0;
+    mods[0].tok1 = counted0.toks;
+    mods[0].is_root = true;
+    let mut uses_used: i64 = 0;
+    let mut items_used: i64 = 0;
+    mods[0].use0 = 0;
+    mods[0].item0 = 0;
+    m_scan(src[0..size0], toks[..], mut mods[..], 0, mut us[..], mut items[..], mut names[..], mut used_names[..], mut fails[..]);
+    if fails[0].number != 0 { return m_report(fails[0], names[0..4]); }
+    uses_used = mods[0].use1;
+    items_used = mods[0].item1;
+
+    let mut sp: i64 = 1;
+    stack[0] = 0;
+    while sp > 0 {
+        let top: i64 = stack[sp - 1];
+        if mods[top].next_use == mods[top].use1 {
+            order[norder] = top;
+            norder = norder + 1;
+            sp = sp - 1;
+            continue;
+        }
+        let u: i64 = mods[top].next_use;
+        mods[top].next_use = u + 1;
+        let target_start: i64 = us[u].target_start;
+        let target_end: i64 = us[u].target_end;
+        let mut known: i64 = 0;
+        while known < nmods && !m_names_equal(names[..], mods[known].name_start, mods[known].name_end, target_start, target_end) {
+            known = known + 1;
+        }
+        if known < nmods {
+            us[u].target_mod = known;
+            continue;
+        }
+        let top_name: MDir = MDir { start: mods[top].name_start, end: mods[top].name_end };
+        if nmods >= m_max_modules() {
+            return m_report(m_fail('M', 9, us[u].line, us[u].col), names[top_name.start..top_name.end]);
+        }
+        // §3.2: the first readable file in the search list. A candidate that exists but cannot be read is
+        // skipped and the search goes on, as in bagc0 and bageval (CI-R3 F-SPEC12-01).
+        let mut size: i64 = 0 - 1;
+        let mut pathlen: i64 = 0;
+        let mut d: i64 = 0;
+        while d < ndirs && size < 0 {
+            pathlen = m_compose(mut pathbuf[..], input[dirs[d].start..dirs[d].end], names[target_start..target_end]);
+            d = d + 1;
+            if pathlen < 0 { continue; }
+            let probe: i64 = file_size(pathbuf[0..pathlen]) else e1 { continue; }
+            if !m_readable(pathbuf[0..pathlen]) { continue; }
+            if src_used + probe + 1 > len(src) {
+                let mut larger: own []u8 = alloc [0; m_grown(len(src), src_used + probe + 1)] else a9 { return 2; }
+                m_copy_bytes(src[0..src_used], mut larger[0..src_used]);
+                drop src;
+                src = larger;
+            }
+            if m_read_whole(pathbuf[0..pathlen], mut src[src_used..src_used + probe]) { size = probe; }
+        }
+        if size < 0 {
+            return m_report(m_fail('M', 1, us[u].line, us[u].col), names[top_name.start..top_name.end]);
+        }
+        let me: i64 = nmods;
+        nmods = nmods + 1;
+        let counted: MCounts = m_count(src[src_used..src_used + size], mut fails[..], general);
+        if fails[0].number != 0 { return m_report(fails[0], names[target_start..target_end]); }
+        if toks_used + counted.toks > len(toks) {
+            let mut larger: own []MTok = alloc [m_empty_tok(); m_grown(len(toks), toks_used + counted.toks)] else a10 { return 2; }
+            m_copy_toks(toks[0..toks_used], mut larger[0..toks_used]);
+            drop toks;
+            toks = larger;
+        }
+        if uses_used + counted.uses > len(us) {
+            let mut larger: own []MUse = alloc [m_empty_use(); m_grown(len(us), uses_used + counted.uses)] else a11 { return 2; }
+            m_copy_uses(us[0..uses_used], mut larger[0..uses_used]);
+            drop us;
+            us = larger;
+        }
+        if items_used + counted.items > len(items) {
+            let mut larger: own []MItem = alloc [m_empty_item(); m_grown(len(items), items_used + counted.items)] else a12 { return 2; }
+            m_copy_items(items[0..items_used], mut larger[0..items_used]);
+            drop items;
+            items = larger;
+        }
+        let names_need: i64 = used_names[0] + 2 * size + pathlen + 8192;
+        if names_need > len(names) {
+            let mut larger: own []u8 = alloc [0; m_grown(len(names), names_need)] else a13 { return 2; }
+            m_copy_bytes(names[0..used_names[0]], mut larger[0..used_names[0]]);
+            drop names;
+            names = larger;
+        }
+        mods[me].name_start = target_start;
+        mods[me].name_end = target_end;
+        mods[me].path_start = used_names[0];
+        used_names[0] = m_append(mut names[..], used_names[0], pathbuf[0..pathlen]);
+        mods[me].path_end = used_names[0];
+        mods[me].text_start = src_used;
+        mods[me].text_end = src_used + size;
+        mods[me].tok0 = toks_used;
+        let filled: i64 = m_fill(src[src_used..src_used + size], mut toks[..], toks_used);
+        mods[me].tok1 = toks_used + filled;
+        mods[me].is_root = false;
+        mods[me].use0 = uses_used;
+        mods[me].item0 = items_used;
+        us[u].target_mod = me;
+        m_scan(src[src_used..src_used + size], toks[..], mut mods[..], me, mut us[..], mut items[..], mut names[..],
+               mut used_names[..], mut fails[..]);
+        if fails[0].number != 0 { return m_report(fails[0], names[target_start..target_end]); }
+        uses_used = mods[me].use1;
+        items_used = mods[me].item1;
+        src_used = src_used + size;
+        toks_used = toks_used + filled;
+        stack[sp] = me;
+        sp = sp + 1;
+    }
+
+    // Count, and report the first diagnostic; then write.
+    let mut none_fl: [1]u8 = [0];
+    let mut none_mp: [1]u8 = [0];
+    let mut o: [1]MOut = [m_start_out(true)];
+    let mut failed_mod: [1]i64 = [0];
+    if m_emit(src[..], toks[..], mods[..], order[..], norder, us[..], items[..], names[..], mut none_fl[..], mut none_mp[..],
+              mut o[..], mut fails[..], mut failed_mod[..]) != 0 {
+        let fm: MMod = mods[failed_mod[0]];
+        return m_report(fails[0], names[fm.name_start..fm.name_end]);
+    }
+    let mut fl: own []u8 = alloc [0; o[0].flat + 1] else a14 { return 2; }
+    let mut mp: own []u8 = alloc [0; o[0].map + 1] else a15 { return 2; }
+    o[0] = m_start_out(false);
+    m_emit(src[..], toks[..], mods[..], order[..], norder, us[..], items[..], names[..], mut fl[..], mut mp[..],
+           mut o[..], mut fails[..], mut failed_mod[..]);
+    if want_map {
+        write_stdout(mp[0..o[0].map]);
+    } else {
+        write_stdout(fl[0..o[0].flat]);
+    }
+    return 0;
+}
+
+// ---- A6.6: Overlay-aware structured elaboration for the native language server.
+// Reuses m_count, m_fill, m_module_mode, m_scan, m_compose, m_emit_ex, m_rewrite_ex.
+
+fn m_lower_ascii(c: u8) -> u8 {
+    if c >= 'A' && c <= 'Z' { return ((c as i64) + 32) as u8; }
+    return c;
+}
+
+fn m_path_has_drive(p: []u8) -> bool {
+    return len(p) >= 2 && ((p[0] >= 'A' && p[0] <= 'Z') || (p[0] >= 'a' && p[0] <= 'z')) && p[1] == ':';
+}
+
+// Slash-normalized path comparison (case-insensitive on Windows drive paths).
+fn m_path_eq(a: []u8, b: []u8) -> bool {
+    let la: i64 = len(a);
+    let lb: i64 = len(b);
+    if la != lb || la == 0 { return false; }
+    let ci: bool = m_path_has_drive(a[..]) || m_path_has_drive(b[..]);
+    let mut k: i64 = 0;
+    while k < la {
+        let mut ca: u8 = a[k];
+        let mut cb: u8 = b[k];
+        if ca == '\\' { ca = '/'; }
+        if cb == '\\' { cb = '/'; }
+        if ci {
+            ca = m_lower_ascii(ca);
+            cb = m_lower_ascii(cb);
+        }
+        if ca != cb { return false; }
+        k = k + 1;
+    }
+    return true;
+}
+
+fn m_ov_find(path: []u8, ov_paths: []u8, ov_poff: []i64, ov_plen: []i64, nov: i64) -> i64 {
+    let mut k: i64 = 0;
+    while k < nov {
+        let p0: i64 = ov_poff[k];
+        let pl: i64 = ov_plen[k];
+        if pl > 0 && m_path_eq(path[..], ov_paths[p0..p0 + pl]) { return k; }
+        k = k + 1;
+    }
+    return 0 - 1;
+}
+
+// Probes size of `path` from overlays first, then disk if `allow_disk`. Returns >=0 or -1.
+fn m_probe_src(path: []u8, ov_paths: []u8, ov_poff: []i64, ov_plen: []i64, ov_tlen: []i64, nov: i64, allow_disk: bool) -> i64 {
+    let ov: i64 = m_ov_find(path[..], ov_paths[..], ov_poff[..], ov_plen[..], nov);
+    if ov >= 0 { return ov_tlen[ov]; }
+    if !allow_disk { return 0 - 1; }
+    let sz: i64 = file_size(path[..]) else e { return 0 - 1; }
+    if !m_readable(path[..]) { return 0 - 1; }
+    return sz;
+}
+
+// Loads `path` into `dst` (len(dst) == probed size) from overlays first, then disk.
+fn m_load_src(path: []u8, dst: []mut u8, ov_paths: []u8, ov_poff: []i64, ov_plen: []i64,
+              ov_buf: []u8, ov_toff: []i64, ov_tlen: []i64, nov: i64, allow_disk: bool) -> bool {
+    let ov: i64 = m_ov_find(path[..], ov_paths[..], ov_poff[..], ov_plen[..], nov);
+    if ov >= 0 {
+        if ov_tlen[ov] != len(dst) { return false; }
+        m_copy_bytes(ov_buf[ov_toff[ov]..ov_toff[ov] + ov_tlen[ov]], mut dst[..]);
+        return true;
+    }
+    if !allow_disk { return false; }
+    return m_read_whole(path[..], mut dst[..]);
+}
+
+fn m_copy_path_out(dst: []mut u8, dst_len: []mut i64, src: []u8) -> i64 {
+    let mut n: i64 = len(src);
+    if n > len(dst) { n = len(dst); }
+    m_copy_bytes(src[0..n], mut dst[0..n]);
+    dst_len[0] = n;
+    return n;
+}
+
+// Structured in-memory module elaboration for native LSP.
+// Returns:
+//   0 = success (out_is_mod_mode[0] indicates whether module mode was active)
+//   1 = module/lex/parse diagnostic in out_fail[0] + out_fail_path[0..out_fail_path_len[0]]
+//   2 = I/O, capability, or buffer/heap limit error (out_fail[0].number: -1=missing/io, -2=overflow/alloc)
+fn m_elaborate_mem(entry_path: []u8, dirs_buf: []u8, dir_offs: []i64, dir_lens: []i64, ndirs: i64,
+                   general: bool, allow_disk: bool,
+                   ov_paths: []u8, ov_poff: []i64, ov_plen: []i64,
+                   ov_buf: []u8, ov_toff: []i64, ov_tlen: []i64, nov: i64,
+                   out_flat: []mut u8, out_flat_len: []mut i64,
+                   out_segs: []mut i64, out_nsegs: []mut i64,
+                   out_fp: []mut u8, out_fp_off: []mut i64, out_fp_len: []mut i64,
+                   out_fs: []mut u8, out_fs_off: []mut i64, out_fs_len: []mut i64,
+                   out_nfiles: []mut i64, out_root_idx: []mut i64, out_is_mod_mode: []mut bool,
+                   out_fail: []mut MFail, out_fail_path: []mut u8, out_fail_path_len: []mut i64) -> i64 {
+    out_flat_len[0] = 0;
+    out_nsegs[0] = 0;
+    out_nfiles[0] = 0;
+    out_root_idx[0] = 0;
+    out_is_mod_mode[0] = false;
+    out_fail[0] = m_no_fail();
+    out_fail_path_len[0] = 0;
+
+    let size0: i64 = m_probe_src(entry_path[..], ov_paths[..], ov_poff[..], ov_plen[..], ov_tlen[..], nov, allow_disk);
+    if size0 < 0 {
+        out_fail[0] = m_fail('I', 0 - 1, 1, 1);
+        m_copy_path_out(mut out_fail_path[..], mut out_fail_path_len[..], entry_path[..]);
+        return 2;
+    }
+    let mut src: own []u8 = alloc [0; size0 + 1] else a0 {
+        out_fail[0] = m_fail('R', 0 - 2, 1, 1);
+        return 2;
+    }
+    if !m_load_src(entry_path[..], mut src[0..size0], ov_paths[..], ov_poff[..], ov_plen[..],
+                   ov_buf[..], ov_toff[..], ov_tlen[..], nov, allow_disk) {
+        out_fail[0] = m_fail('I', 0 - 1, 1, 1);
+        m_copy_path_out(mut out_fail_path[..], mut out_fail_path_len[..], entry_path[..]);
+        return 2;
+    }
+    let mut fails: [1]MFail = [m_no_fail()];
+    let mut scratch: [1]MFail = [m_no_fail()];
+    let counted0: MCounts = m_count(src[0..size0], mut scratch[..], general);
+    if scratch[0].number != 0 {
+        // Lex error in entry: not module-elaborated; let compiler report it directly on entry text.
+        if size0 > len(out_flat) || size0 > len(out_fs) || len(entry_path) > len(out_fp) {
+            out_fail[0] = m_fail('R', 0 - 2, 1, 1);
+            return 2;
+        }
+        m_copy_bytes(src[0..size0], mut out_flat[0..size0]);
+        out_flat_len[0] = size0;
+        m_copy_bytes(entry_path[..], mut out_fp[0..len(entry_path)]);
+        out_fp_off[0] = 0;
+        out_fp_len[0] = len(entry_path);
+        m_copy_bytes(src[0..size0], mut out_fs[0..size0]);
+        out_fs_off[0] = 0;
+        out_fs_len[0] = size0;
+        out_nfiles[0] = 1;
+        out_root_idx[0] = 0;
+        m_push_seg(mut out_segs[..], mut out_nsegs[..], false, 0, size0, 0, 0, size0, 0);
+        return 0;
+    }
+    let mut toks: own []MTok = alloc [m_empty_tok(); counted0.toks] else a1 {
+        out_fail[0] = m_fail('R', 0 - 2, 1, 1);
+        return 2;
+    }
+    m_fill(src[0..size0], mut toks[..], 0);
+    if !m_module_mode(toks[..], 0, counted0.toks - 1) {
+        if size0 > len(out_flat) || size0 > len(out_fs) || len(entry_path) > len(out_fp) {
+            out_fail[0] = m_fail('R', 0 - 2, 1, 1);
+            return 2;
+        }
+        m_copy_bytes(src[0..size0], mut out_flat[0..size0]);
+        out_flat_len[0] = size0;
+        m_copy_bytes(entry_path[..], mut out_fp[0..len(entry_path)]);
+        out_fp_off[0] = 0;
+        out_fp_len[0] = len(entry_path);
+        m_copy_bytes(src[0..size0], mut out_fs[0..size0]);
+        out_fs_off[0] = 0;
+        out_fs_len[0] = size0;
+        out_nfiles[0] = 1;
+        out_root_idx[0] = 0;
+        m_push_seg(mut out_segs[..], mut out_nsegs[..], false, 0, size0, 0, 0, size0, 0);
+        return 0;
+    }
+    out_is_mod_mode[0] = true;
+
+    let mut max_m: i64 = 512;
+    if general { max_m = m_max_modules(); }
+    let mut src_used: i64 = size0;
+    let mut toks_used: i64 = counted0.toks;
+    let mut mods: own []MMod = alloc [m_empty_mod(); max_m + 1] else a2 { out_fail[0] = m_fail('R', 0 - 2, 1, 1); return 2; }
+    let mut us: own []MUse = alloc [m_empty_use(); counted0.uses + 16] else a3 { out_fail[0] = m_fail('R', 0 - 2, 1, 1); return 2; }
+    let mut items: own []MItem = alloc [m_empty_item(); counted0.items + 16] else a4 { out_fail[0] = m_fail('R', 0 - 2, 1, 1); return 2; }
+    let mut names: own []u8 = alloc [0; 2 * size0 + len(entry_path) + 8192] else a5 { out_fail[0] = m_fail('R', 0 - 2, 1, 1); return 2; }
+    let mut order: own []i64 = alloc [0; max_m + 1] else a6 { out_fail[0] = m_fail('R', 0 - 2, 1, 1); return 2; }
+    let mut stack: own []i64 = alloc [0; max_m + 1] else a7 { out_fail[0] = m_fail('R', 0 - 2, 1, 1); return 2; }
+    let mut pathbuf: own []u8 = alloc [0; 4096] else a8 { out_fail[0] = m_fail('R', 0 - 2, 1, 1); return 2; }
+    let mut used_names: [1]i64 = [0];
+    let mut nmods: i64 = 1;
+    let mut norder: i64 = 0;
+
+    used_names[0] = m_append(mut names[..], 0, "main");
+    let entry_len: i64 = len(entry_path);
+    mods[0].name_start = 0;
+    mods[0].name_end = 4;
+    mods[0].path_start = 4;
+    mods[0].path_end = 4 + entry_len;
+    used_names[0] = m_append(mut names[..], 4, entry_path[..]);
+    mods[0].text_start = 0;
+    mods[0].text_end = size0;
+    mods[0].tok0 = 0;
+    mods[0].tok1 = counted0.toks;
+    mods[0].is_root = true;
+    let mut uses_used: i64 = 0;
+    let mut items_used: i64 = 0;
+    mods[0].use0 = 0;
+    mods[0].item0 = 0;
+    m_scan(src[0..size0], toks[..], mut mods[..], 0, mut us[..], mut items[..], mut names[..], mut used_names[..], mut fails[..]);
+    if fails[0].number != 0 {
+        out_fail[0] = fails[0];
+        m_copy_path_out(mut out_fail_path[..], mut out_fail_path_len[..], entry_path[..]);
+        return 1;
+    }
+    uses_used = mods[0].use1;
+    items_used = mods[0].item1;
+
+    let mut sp: i64 = 1;
+    stack[0] = 0;
+    while sp > 0 {
+        let top: i64 = stack[sp - 1];
+        if mods[top].next_use == mods[top].use1 {
+            order[norder] = top;
+            norder = norder + 1;
+            sp = sp - 1;
+            continue;
+        }
+        let u: i64 = mods[top].next_use;
+        mods[top].next_use = u + 1;
+        let target_start: i64 = us[u].target_start;
+        let target_end: i64 = us[u].target_end;
+        let mut known: i64 = 0;
+        while known < nmods && !m_names_equal(names[..], mods[known].name_start, mods[known].name_end, target_start, target_end) {
+            known = known + 1;
+        }
+        if known < nmods {
+            us[u].target_mod = known;
+            continue;
+        }
+        if nmods >= max_m {
+            out_fail[0] = m_fail('M', 9, us[u].line, us[u].col);
+            m_copy_path_out(mut out_fail_path[..], mut out_fail_path_len[..], names[mods[top].path_start..mods[top].path_end]);
+            return 1;
+        }
+        // §3.2: the first readable candidate (open overlay, then disk). One that exists but cannot be read is
+        // skipped and the search goes on, as in bagc0 and bageval (CI-R3 F-SPEC12-01).
+        let mut size: i64 = 0 - 1;
+        let mut pathlen: i64 = 0;
+        let mut d: i64 = 0;
+        while d < ndirs && size < 0 {
+            let d0: i64 = dir_offs[d];
+            let dl: i64 = dir_lens[d];
+            pathlen = m_compose(mut pathbuf[..], dirs_buf[d0..d0 + dl], names[target_start..target_end]);
+            d = d + 1;
+            if pathlen < 0 { continue; }
+            let probe: i64 = m_probe_src(pathbuf[0..pathlen], ov_paths[..], ov_poff[..], ov_plen[..], ov_tlen[..], nov, allow_disk);
+            if probe < 0 { continue; }
+            if src_used + probe + 1 > len(src) {
+                let mut larger: own []u8 = alloc [0; m_grown(len(src), src_used + probe + 1)] else a9 { out_fail[0] = m_fail('R', 0 - 2, 1, 1); return 2; }
+                m_copy_bytes(src[0..src_used], mut larger[0..src_used]);
+                drop src;
+                src = larger;
+            }
+            if m_load_src(pathbuf[0..pathlen], mut src[src_used..src_used + probe], ov_paths[..], ov_poff[..], ov_plen[..],
+                          ov_buf[..], ov_toff[..], ov_tlen[..], nov, allow_disk) {
+                size = probe;
+            }
+        }
+        if size < 0 {
+            out_fail[0] = m_fail('M', 1, us[u].line, us[u].col);
+            m_copy_path_out(mut out_fail_path[..], mut out_fail_path_len[..], names[mods[top].path_start..mods[top].path_end]);
+            return 1;
+        }
+        let me: i64 = nmods;
+        nmods = nmods + 1;
+        let counted: MCounts = m_count(src[src_used..src_used + size], mut fails[..], general);
+        if fails[0].number != 0 {
+            out_fail[0] = fails[0];
+            m_copy_path_out(mut out_fail_path[..], mut out_fail_path_len[..], pathbuf[0..pathlen]);
+            return 1;
+        }
+        if toks_used + counted.toks > len(toks) {
+            let mut larger: own []MTok = alloc [m_empty_tok(); m_grown(len(toks), toks_used + counted.toks)] else a10 { out_fail[0] = m_fail('R', 0 - 2, 1, 1); return 2; }
+            m_copy_toks(toks[0..toks_used], mut larger[0..toks_used]);
+            drop toks;
+            toks = larger;
+        }
+        if uses_used + counted.uses > len(us) {
+            let mut larger: own []MUse = alloc [m_empty_use(); m_grown(len(us), uses_used + counted.uses)] else a11 { out_fail[0] = m_fail('R', 0 - 2, 1, 1); return 2; }
+            m_copy_uses(us[0..uses_used], mut larger[0..uses_used]);
+            drop us;
+            us = larger;
+        }
+        if items_used + counted.items > len(items) {
+            let mut larger: own []MItem = alloc [m_empty_item(); m_grown(len(items), items_used + counted.items)] else a12 { out_fail[0] = m_fail('R', 0 - 2, 1, 1); return 2; }
+            m_copy_items(items[0..items_used], mut larger[0..items_used]);
+            drop items;
+            items = larger;
+        }
+        let names_need: i64 = used_names[0] + 2 * size + pathlen + 8192;
+        if names_need > len(names) {
+            let mut larger: own []u8 = alloc [0; m_grown(len(names), names_need)] else a13 { out_fail[0] = m_fail('R', 0 - 2, 1, 1); return 2; }
+            m_copy_bytes(names[0..used_names[0]], mut larger[0..used_names[0]]);
+            drop names;
+            names = larger;
+        }
+        mods[me].name_start = target_start;
+        mods[me].name_end = target_end;
+        mods[me].path_start = used_names[0];
+        used_names[0] = m_append(mut names[..], used_names[0], pathbuf[0..pathlen]);
+        mods[me].path_end = used_names[0];
+        mods[me].text_start = src_used;
+        mods[me].text_end = src_used + size;
+        mods[me].tok0 = toks_used;
+        let filled: i64 = m_fill(src[src_used..src_used + size], mut toks[..], toks_used);
+        mods[me].tok1 = toks_used + filled;
+        mods[me].is_root = false;
+        mods[me].use0 = uses_used;
+        mods[me].item0 = items_used;
+        us[u].target_mod = me;
+        m_scan(src[src_used..src_used + size], toks[..], mut mods[..], me, mut us[..], mut items[..], mut names[..],
+               mut used_names[..], mut fails[..]);
+        if fails[0].number != 0 {
+            out_fail[0] = fails[0];
+            m_copy_path_out(mut out_fail_path[..], mut out_fail_path_len[..], pathbuf[0..pathlen]);
+            return 1;
+        }
+        uses_used = mods[me].use1;
+        items_used = mods[me].item1;
+        src_used = src_used + size;
+        toks_used = toks_used + filled;
+        stack[sp] = me;
+        sp = sp + 1;
+    }
+
+    // Pass 1: count & validate all references/visibility (M003/M004/M005/P001)
+    let mut none_fl: [1]u8 = [0];
+    let mut none_mp: [1]u8 = [0];
+    let mut no_segs: [1]i64 = [0];
+    let mut no_ns: [1]i64 = [0];
+    let mut o: [1]MOut = [m_start_out(true)];
+    let mut failed_mod: [1]i64 = [0];
+    if m_emit_ex(src[..], toks[..], mods[..], order[..], norder, us[..], items[..], names[..], mut none_fl[..], mut none_mp[..],
+                 mut o[..], mut fails[..], mut failed_mod[..], mut no_segs[..], mut no_ns[..]) != 0 {
+        let fm: MMod = mods[failed_mod[0]];
+        out_fail[0] = fails[0];
+        m_copy_path_out(mut out_fail_path[..], mut out_fail_path_len[..], names[fm.path_start..fm.path_end]);
+        return 1;
+    }
+    if o[0].flat > len(out_flat) || norder > len(out_fp_off) {
+        out_fail[0] = m_fail('R', 0 - 2, 1, 1);
+        return 2;
+    }
+
+    // Pass 2: emit flat text + exact SrcMapSeg tuples
+    let mut mp_dummy: own []u8 = alloc [0; o[0].map + 1] else a14 { out_fail[0] = m_fail('R', 0 - 2, 1, 1); return 2; }
+    o[0] = m_start_out(false);
+    m_emit_ex(src[..], toks[..], mods[..], order[..], norder, us[..], items[..], names[..], mut out_flat[..], mut mp_dummy[..],
+              mut o[..], mut fails[..], mut failed_mod[..], mut out_segs[..], mut out_nsegs[..]);
+    drop mp_dummy;
+    if out_nsegs[0] < 0 {
+        out_fail[0] = m_fail('R', 0 - 2, 1, 1);
+        return 2;
+    }
+    out_flat_len[0] = o[0].flat;
+
+    // Copy file paths and original file sources in flat order (k = 0..norder-1)
+    let mut fp_u: i64 = 0;
+    let mut fs_u: i64 = 0;
+    let mut k: i64 = 0;
+    while k < norder {
+        let m: MMod = mods[order[k]];
+        if m.is_root { out_root_idx[0] = k; }
+        let pl: i64 = m.path_end - m.path_start;
+        let sl: i64 = m.text_end - m.text_start;
+        if fp_u + pl > len(out_fp) || fs_u + sl > len(out_fs) {
+            out_fail[0] = m_fail('R', 0 - 2, 1, 1);
+            return 2;
+        }
+        m_copy_bytes(names[m.path_start..m.path_end], mut out_fp[fp_u..fp_u + pl]);
+        out_fp_off[k] = fp_u;
+        out_fp_len[k] = pl;
+        fp_u = fp_u + pl;
+        m_copy_bytes(src[m.text_start..m.text_end], mut out_fs[fs_u..fs_u + sl]);
+        out_fs_off[k] = fs_u;
+        out_fs_len[k] = sl;
+        fs_u = fs_u + sl;
+        k = k + 1;
+    }
+    out_nfiles[0] = norder;
+    return 0;
+}

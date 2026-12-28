@@ -1,0 +1,6 @@
+IDENT a
+PUNCT /
+IDENT b
+PUNCT /
+IDENT c
+EOF

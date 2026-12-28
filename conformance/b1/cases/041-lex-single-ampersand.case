@@ -1,0 +1,10 @@
+// case: b1-041
+// expect: reject T003
+// spec: §2.6; B3-CORE §4.3, §11 (was reject L001 under B1: '&' was not a character)
+// ---
+fn main() -> i64 {
+    if true & false {
+        return 1;
+    }
+    return 0;
+}

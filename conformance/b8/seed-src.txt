@@ -1,0 +1,746 @@
+=== 001-while-count
+// expect: return 10
+// spec: B8-CORE §7.1
+// why: the body runs while i < 10
+// ---
+fn main() -> i64 { let mut i: i64 = 0; while i < 10 { i = i + 1; } return i; }
+=== 002-while-false
+// expect: return 0
+// spec: B8-CORE §7.1
+// why: a false condition runs the body zero times
+// ---
+fn main() -> i64 { let mut i: i64 = 0; while false { i = 1; } return i; }
+=== 003-loop-break
+// expect: return 5
+// spec: B8-CORE §7.1
+// why: break ends the loop when i reaches 5
+// ---
+fn main() -> i64 { let mut i: i64 = 0; loop { if i == 5 { break; } i = i + 1; } return i; }
+=== 004-continue-while
+// expect: return 25
+// spec: B8-CORE §7.1
+// why: continue skips even i; 1+3+5+7+9 = 25
+// ---
+fn main() -> i64 {
+    let mut i: i64 = 0;
+    let mut s: i64 = 0;
+    while i < 10 {
+        i = i + 1;
+        if i % 2 == 0 { continue; }
+        s = s + i;
+    }
+    return s;
+}
+=== 005-continue-for
+// expect: return 40
+// spec: B8-CORE §7.1
+// why: continue in a for moves to the next i; 0..10 without 5: 45 - 5 = 40
+// ---
+fn main() -> i64 { let mut s: i64 = 0; for i in 0..10 { if i == 5 { continue; } s = s + i; } return s; }
+=== 006-break-for
+// expect: return 6
+// spec: B8-CORE §7.1
+// why: break at i = 4 leaves 0+1+2+3
+// ---
+fn main() -> i64 { let mut s: i64 = 0; for i in 0..100 { if i == 4 { break; } s = s + i; } return s; }
+=== 007-nested-break-inner
+// expect: return 30
+// spec: B8-CORE §6.1, §7.1
+// why: break leaves only the inner loop; each of 10 outer runs adds 3 (j = 0, 1, 2)
+// ---
+fn main() -> i64 {
+    let mut s: i64 = 0;
+    for i in 0..10 {
+        let mut j: i64 = 0;
+        loop { if j == 3 { break; } s = s + 1; j = j + 1; }
+    }
+    return s;
+}
+=== 008-loop-return-only
+// expect: return 7
+// spec: B8-CORE §6.2
+// why: a loop with no break cannot complete normally, so f satisfies T006
+// ---
+fn f(n: i64) -> i64 { let mut i: i64 = 0; loop { if i == n { return i; } i = i + 1; } }
+fn main() -> i64 { return f(7); }
+=== 009-while-true-t006
+// expect: reject T006
+// spec: B8-CORE §6.2
+// why: a while can always complete normally, even with a true condition
+// ---
+fn f() -> i64 { while true { return 1; } }
+fn main() -> i64 { return f(); }
+=== 010-break-outside-t023
+// expect: reject T023
+// spec: B8-CORE §6.1
+// ---
+fn main() -> i64 { break; }
+=== 011-continue-in-function-not-loop-t023
+// expect: reject T023
+// spec: B8-CORE §6.1
+// why: break and continue belong to loops of the same function; f has none
+// ---
+fn f() -> i64 { if true { continue; } return 0; }
+fn main() -> i64 { for i in 0..1 { } return f(); }
+=== 012-after-break-t007
+// expect: reject T007
+// spec: B8-CORE §6.2
+// ---
+fn main() -> i64 { let mut x: i64 = 0; loop { break; x = 1; } return x; }
+=== 013-after-loop-t007
+// expect: reject T007
+// spec: B8-CORE §6.2
+// why: a loop without break cannot complete normally, so the return is unreachable
+// ---
+fn main() -> i64 { loop { } return 0; }
+=== 014-while-cond-t010
+// expect: reject T010
+// spec: B8-CORE §6.1
+// ---
+fn main() -> i64 { while 1 { } return 0; }
+=== 015-break-in-let-else
+// expect: return 3
+// spec: B8-CORE §6.1, §6.2
+// why: a let-else block may end with break; f fails on the 4th call (k = 3)
+// ---
+error E { A = 1 }
+fn f(k: i64) -> i64 ! E { if k == 3 { fail E.A; } return k; }
+fn main() -> i64 {
+    let mut k: i64 = 0;
+    loop { let v = f(k) else e { break; } k = v + 1; }
+    return k;
+}
+=== 016-struct-basic
+// expect: return 42
+// spec: B8-CORE §4.4, §7.2
+// ---
+struct P { x: i64, y: i64 }
+fn main() -> i64 { let p = P { x: 40, y: 2 }; return p.x + p.y; }
+=== 017-struct-any-order
+// expect: return 12
+// spec: B8-CORE §4.4
+// why: fields in any order; x = 10, y = 2
+// ---
+struct P { x: i64, y: u8 }
+fn main() -> i64 { let p = P { y: 2, x: 10 }; return p.x + p.y as i64; }
+=== 018-struct-literal-eval-order
+// expect: return 21
+// spec: B8-CORE §7.2
+// why: initialisers run in written order: y's call stores 2 first, then x's stores 1; t = 2*10 + 1
+// ---
+struct P { x: i64, y: i64 }
+fn put(a: []mut i64, v: i64) -> i64 { a[a[0] + 1] = v; a[0] = a[0] + 1; return v; }
+fn main() -> i64 {
+    let mut log = [0; 3];
+    let p = P { y: put(mut log[..], 2), x: put(mut log[..], 1) };
+    return log[1] * 10 + log[2] + p.x - p.x;
+}
+=== 019-struct-copy
+// expect: return 1
+// spec: B8-CORE §4.4
+// why: let copies the struct; changing q leaves p alone
+// ---
+struct P { x: i64 }
+fn main() -> i64 { let p = P { x: 1 }; let mut q = p; q.x = 5; return p.x; }
+=== 020-struct-param-copy
+// expect: return 3
+// spec: B8-CORE §4.4
+// why: arguments are copies; the callee's local change is not seen
+// ---
+struct P { x: i64 }
+fn bump(p: P) -> i64 { let mut c = p; c.x = c.x + 1; return c.x; }
+fn main() -> i64 { let p = P { x: 1 }; return bump(p) + p.x; }
+=== 021-struct-return
+// expect: return 34
+// spec: B8-CORE §4.2
+// ---
+struct P { a: i64, b: i64 }
+fn mk(n: i64) -> P { return P { a: n, b: n * 2 }; }
+fn main() -> i64 { let p = mk(3); return p.a * 10 + p.b - 2 + mk(1).a + mk(1).b - 3; }
+=== 022-nested-struct-field-assign
+// expect: return 95
+// spec: B8-CORE §3.2, §7.2
+// ---
+struct In { v: i64 }
+struct Out { a: In, b: In }
+fn main() -> i64 {
+    let mut o = Out { a: In { v: 1 }, b: In { v: 2 } };
+    o.a.v = 9;
+    o.b = In { v: 5 };
+    return o.a.v * 10 + o.b.v;
+}
+=== 023-array-of-structs
+// expect: return 107
+// spec: B8-CORE §4.4
+// why: [v; N] copies; only element 1 changes
+// ---
+struct P { x: i64, y: i64 }
+fn main() -> i64 {
+    let mut a: [3]P = [P { x: 1, y: 0 }; 3];
+    a[1].x = 100;
+    a[1].y = 4;
+    return a[0].x + a[1].x + a[1].y + a[2].x + a[2].y + 1;
+}
+=== 024-field-assign-order-index-value-bounds
+// expect: trap DIV_ZERO
+// spec: B8-CORE §7.2
+// why: assignment evaluates i, then v (which traps), then checks bounds
+// ---
+struct P { x: i64 }
+fn main() -> i64 { let mut a: [1]P = [P { x: 0 }]; let z: i64 = 0; a[2].x = 1 / z; return 0; }
+=== 025-field-read-bounds
+// expect: trap BOUNDS
+// spec: B8-CORE §7.2
+// ---
+struct P { x: i64 }
+fn main() -> i64 { let a: [1]P = [P { x: 0 }]; let i: i64 = 1; return a[i].x; }
+=== 026-slice-of-structs-mut
+// expect: return 6
+// spec: B8-CORE §4.4
+// ---
+struct P { x: i64 }
+fn fill(s: []mut P) -> i64 { for i in 0..len(s) { s[i].x = i + 1; } return 0; }
+fn main() -> i64 {
+    let mut a: [3]P = [P { x: 0 }; 3];
+    fill(mut a[..]);
+    return a[0].x + a[1].x + a[2].x;
+}
+=== 027-struct-literal-missing-t024
+// expect: reject T024
+// spec: B8-CORE §4.4
+// ---
+struct P { x: i64, y: i64 }
+fn main() -> i64 { let p = P { x: 1 }; return p.x; }
+=== 028-struct-literal-dup-t024
+// expect: reject T024
+// spec: B8-CORE §4.4
+// ---
+struct P { x: i64 }
+fn main() -> i64 { let p = P { x: 1, x: 2 }; return p.x; }
+=== 029-struct-literal-unknown-field-t001
+// expect: reject T001
+// spec: B8-CORE §4.4
+// ---
+struct P { x: i64 }
+fn main() -> i64 { let p = P { x: 1, z: 2 }; return p.x; }
+=== 030-field-unknown-t001
+// expect: reject T001
+// spec: B8-CORE §4.4
+// ---
+struct P { x: i64 }
+fn main() -> i64 { let p = P { x: 1 }; return p.y; }
+=== 031-field-of-scalar-t003
+// expect: reject T003
+// spec: B8-CORE §4.4
+// ---
+fn main() -> i64 { let x: i64 = 1; return x.y; }
+=== 032-struct-param-immutable-t004
+// expect: reject T004
+// spec: B8-CORE §4.4
+// ---
+struct P { x: i64 }
+fn f(p: P) -> i64 { p.x = 2; return p.x; }
+fn main() -> i64 { return f(P { x: 1 }); }
+=== 033-struct-eq-t003
+// expect: reject T003
+// spec: B8-CORE §4.4
+// ---
+struct P { x: i64 }
+fn main() -> i64 { let p = P { x: 1 }; if p == p { return 1; } return 0; }
+=== 034-recursive-struct-t025
+// expect: reject T025
+// spec: B8-CORE §4.3
+// ---
+struct A { b: B }
+struct B { a: A }
+fn main() -> i64 { return 0; }
+=== 035-struct-too-large-t025
+// expect: reject T025
+// spec: B8-CORE §4.3
+// why: S0 is 64 bytes, S1 512, S2 4 096, S3 32 768, so S4 is 98 304 > 65 536
+// ---
+struct S0 { a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64, h: i64 }
+struct S1 { a: S0, b: S0, c: S0, d: S0, e: S0, f: S0, g: S0, h: S0 }
+struct S2 { a: S1, b: S1, c: S1, d: S1, e: S1, f: S1, g: S1, h: S1 }
+struct S3 { a: S2, b: S2, c: S2, d: S2, e: S2, f: S2, g: S2, h: S2 }
+struct S4 { a: S3, b: S3, c: S3 }
+fn main() -> i64 { return 0; }
+=== 036-array-field-p001
+// expect: reject P001
+// spec: B8-CORE §3, §4.2
+// why: a field type is a value_type; '[' is not one
+// ---
+struct P { a: [4]u8 }
+fn main() -> i64 { return 0; }
+=== 037-struct-array-too-large-t018
+// expect: reject T018
+// spec: B8-CORE §4.4
+// why: 65 536 elements of a 16-byte struct exceed 524 288 bytes
+// ---
+struct P { a: i64, b: i64 }
+fn main() -> i64 { let a: [65536]P = [P { a: 0, b: 0 }; 65536]; return 0; }
+=== 038-enum-eq-and-ordinal
+// expect: return 21
+// spec: B8-CORE §4.5
+// why: ordinals 0, 1, 2; Blue as u8 = 2, plus 19 for the equality test
+// ---
+enum Color { Red, Green, Blue }
+fn main() -> i64 {
+    let c = Color.Blue;
+    let mut r: i64 = c as u8 as i64;
+    if c == Color.Blue { r = r + 19; }
+    if c != Color.Red { return r; }
+    return 0;
+}
+=== 039-enum-cast-overflow
+// expect: trap OVERFLOW
+// spec: B8-CORE §4.5, B3-CORE §7.5
+// why: V300's ordinal is 300, which u8 cannot represent (the enum is generated)
+// ---
+@ENUM300@
+fn main() -> i64 { let k = K.V300; return k as u8 as i64; }
+=== 040-int-to-enum-t003
+// expect: reject T003
+// spec: B8-CORE §4.5
+// ---
+enum K { A, B }
+fn main() -> i64 { let k: K = 1; return 0; }
+=== 041-enum-order-t003
+// expect: reject T003
+// spec: B8-CORE §4.5
+// ---
+enum K { A, B }
+fn main() -> i64 { if K.A < K.B { return 1; } return 0; }
+=== 042-enum-dup-variant-t002
+// expect: reject T002
+// spec: B8-CORE §4.5
+// ---
+enum K { A, A }
+fn main() -> i64 { return 0; }
+=== 043-enum-unknown-variant-t001
+// expect: reject T001
+// spec: B8-CORE §4.5
+// ---
+enum K { A }
+fn main() -> i64 { let k = K.B; return 0; }
+=== 044-match-enum
+// expect: return 2
+// spec: B8-CORE §6.3, §7.3
+// ---
+enum K { A, B, C }
+fn f(k: K) -> i64 { match k { K.A => { return 1; } K.B | K.C => { return 2; } } }
+fn main() -> i64 { return f(K.C); }
+=== 045-match-nonexhaustive-t026
+// expect: reject T026
+// spec: B8-CORE §6.3
+// ---
+enum K { A, B, C }
+fn f(k: K) -> i64 { match k { K.A => { return 1; } K.B => { return 2; } } return 0; }
+fn main() -> i64 { return f(K.A); }
+=== 046-match-dup-t027
+// expect: reject T027
+// spec: B8-CORE §6.3
+// ---
+enum K { A, B }
+fn main() -> i64 { match K.A { K.A => { } K.A | K.B => { } } return 0; }
+=== 047-match-int-else
+// expect: return 202
+// spec: B8-CORE §6.3, §7.3
+// why: 1 + 100 + 100 (0x37 is '7') + 1 + 0
+// ---
+fn cls(c: u8) -> i64 {
+    match c {
+        '+' | '-' => { return 1; }
+        '0' | '1' | '2' | '3' | '4' | '5' | '6' | '7' | '8' | '9' => { return 100; }
+        else => { return 0; }
+    }
+}
+fn main() -> i64 { return cls('+') + cls('7') + cls(0x37) + cls('-') + cls('x'); }
+=== 048-match-int-no-else-t026
+// expect: reject T026
+// spec: B8-CORE §6.3
+// ---
+fn main() -> i64 { let x: i64 = 0; match x { 0 => { return 0; } } return 1; }
+=== 049-match-u8-all-256
+// expect: return 255
+// spec: B8-CORE §6.3
+// why: all 256 u8 values listed, so no else is needed; generated
+// ---
+@MATCH256@
+=== 050-match-dup-char-and-int-t027
+// expect: reject T027
+// spec: B8-CORE §6.3
+// why: 'A' and 65 are the same u8 value
+// ---
+fn main() -> i64 { let c: u8 = 1; match c { 'A' => { } 65 => { } else => { } } return 0; }
+=== 051-match-pattern-range-t008
+// expect: reject T008
+// spec: B8-CORE §6.3
+// ---
+fn main() -> i64 { let c: u8 = 1; match c { 256 => { } else => { } } return 0; }
+=== 052-match-negative-pattern
+// expect: return 7
+// spec: B8-CORE §6.3
+// ---
+fn main() -> i64 { let x: i64 = 0 - 3; match x { -3 => { return 7; } 3 => { return 1; } else => { return 0; } } }
+=== 053-match-negative-on-u8-t003
+// expect: reject T003
+// spec: B8-CORE §6.3
+// ---
+fn main() -> i64 { let c: u8 = 1; match c { -1 => { } else => { } } return 0; }
+=== 054-match-bool-t003
+// expect: reject T003
+// spec: B8-CORE §6.3
+// ---
+fn main() -> i64 { match true { else => { } } return 0; }
+=== 055-match-error-type
+// expect: return 22
+// spec: B8-CORE §6.3
+// ---
+error E { A = 1, B = 2 }
+fn f(k: i64) -> i64 ! E { if k == 0 { fail E.A; } fail E.B; }
+fn g(k: i64) -> i64 { let v = f(k) else e { match e { E.A => { return 11; } E.B => { return 22; } } } return v; }
+fn main() -> i64 { return g(1); }
+=== 056-match-unknown-type-pattern-t001
+// expect: reject T001
+// spec: B8-CORE §3.4
+// why: a pattern IDENT.IDENT is always variant-shaped; Missing is unknown
+// ---
+enum K { A }
+fn main() -> i64 { match K.A { Missing.A => { return 0; } else => { return 1; } } }
+=== 057-match-else-not-last-p001
+// expect: reject P001
+// spec: B8-CORE §3.4
+// ---
+enum K { A, B }
+fn main() -> i64 { match K.A { else => { } K.A => { } } return 0; }
+=== 058-match-ownership-join-t020
+// expect: reject T020
+// spec: B8-CORE §6.4a
+// ---
+enum K { A, B }
+fn main() -> i64 {
+    let x = alloc [0; 1] else e { return 1; }
+    match K.A { K.A => { drop x; } K.B => { } }
+    drop x;
+    return 0;
+}
+=== 059-string-arg
+// expect: return 0
+// stdout: "hi\n\t\"\\\x7e"
+// spec: B8-CORE §2.2, §4.6, §7.5
+// ---
+fn main() -> i64 { write_stdout("hi\n\t\"\\\x7e"); return 0; }
+=== 060-string-in-let-t011
+// expect: reject T011
+// spec: B8-CORE §4.6
+// ---
+fn main() -> i64 { let s = "ab"; return 0; }
+=== 061-string-len-t011
+// expect: reject T011
+// spec: B8-CORE §4.6
+// ---
+fn main() -> i64 { return len("ab"); }
+=== 062-string-mut-param-t011
+// expect: reject T011
+// spec: B8-CORE §4.6
+// ---
+fn f(b: []mut u8) -> i64 { return len(b); }
+fn main() -> i64 { return f("ab"); }
+=== 063-string-u16-param-t003
+// expect: reject T003
+// spec: B8-CORE §4.6
+// ---
+fn f(b: []u16) -> i64 { return len(b); }
+fn main() -> i64 { return f("ab"); }
+=== 064-string-len-via-param
+// expect: return 3
+// spec: B8-CORE §4.6, §7.4
+// why: escapes decode to one byte each: \x00, \n, 'a'
+// ---
+fn n(b: []u8) -> i64 { return len(b); }
+fn main() -> i64 { return n("\0\na"); }
+=== 065-char-literal-typed
+// expect: return 97
+// spec: B8-CORE §2.3, §4.8
+// ---
+fn main() -> i64 { let c: u8 = 'a'; return c as i64; }
+=== 066-char-literal-default-i64
+// expect: return 39
+// spec: B8-CORE §4.8
+// why: an unannotated character literal is a flexible literal and defaults to i64; '\'' is 39
+// ---
+fn main() -> i64 { let c = '\''; return c; }
+=== 067-lex-unterminated-string-l005
+// expect: reject L005
+// spec: B8-CORE §2.2
+// ---
+fn main() -> i64 { write_stdout("abc); return 0; }
+=== 068-lex-bad-escape-l006
+// expect: reject L006
+// spec: B8-CORE §2.2
+// ---
+fn main() -> i64 { write_stdout("a\qb"); return 0; }
+=== 069-lex-empty-char-l007
+// expect: reject L007
+// spec: B8-CORE §2.3
+// ---
+fn main() -> i64 { let c: u8 = ''; return 0; }
+=== 070-lex-two-char-l007
+// expect: reject L007
+// spec: B8-CORE §2.3
+// ---
+fn main() -> i64 { let c: u8 = 'ab'; return 0; }
+=== 071-lex-hex-escape-cut-l005
+// expect: reject L005
+// spec: B8-CORE §2.2
+// why: an escape cut short by LF is L005
+// ---
+fn main() -> i64 { write_stdout("\x4
+"); return 0; }
+=== 072-read-stdin-echo
+// expect: return 0
+// stdin: "abc\x00\xffxyz"
+// stdout: "abc\x00\xffxyz"
+// spec: B8-CORE §7.5
+// why: reads in 3-byte chunks; a short last read, then 0 at end of input
+// ---
+fn main() -> i64 {
+    let mut b = [0 as u8; 3];
+    loop {
+        let n = read_stdin(mut b[..]);
+        if n == 0 { break; }
+        write_stdout(b[0..n]);
+    }
+    return 0;
+}
+=== 073-read-stdin-empty-buffer
+// expect: return 0
+// stdin: "zz"
+// stdout: "zz"
+// spec: B8-CORE §7.5
+// why: a zero-length read returns 0 and consumes nothing
+// ---
+fn main() -> i64 {
+    let mut b = [0 as u8; 2];
+    let z = read_stdin(mut b[0..0]);
+    let n = read_stdin(mut b[..]);
+    write_stdout(b[0..n]);
+    return z;
+}
+=== 074-io-nonzero-return
+// expect: return 3
+// stdout: "x"
+// spec: B8-CORE §9.2
+// why: exit status 1; the outcome is on stderr
+// ---
+fn main() -> i64 { write_stdout("x"); write_stderr("note"); return 3; }
+=== 075-io-trap
+// expect: trap BOUNDS
+// stdout: "before"
+// spec: B8-CORE §9.2
+// why: bytes written before the trap stay written
+// ---
+fn main() -> i64 { write_stdout("before"); let a = [1, 2]; let i: i64 = 5; return a[i]; }
+=== 076-io-names-reserved-t002
+// expect: reject T002
+// spec: B8-CORE §4.7
+// ---
+fn write_stdout(b: []u8) -> i64 { return 0; }
+fn main() -> i64 { return 0; }
+=== 077-io-local-shadow-t002
+// expect: reject T002
+// spec: B8-CORE §4.7, §5.1
+// ---
+fn main() -> i64 { let read_stdin: i64 = 1; return 0; }
+=== 078-owned-struct-buffer
+// expect: return 45
+// spec: B8-CORE §4.4, B3-02 §6.2
+// ---
+struct N { v: i64, next: i64 }
+fn main() -> i64 {
+    let mut b = alloc [N { v: 0, next: -1 }; 10] else e { return 1; }
+    for i in 0..10 { b[i].v = i; b[i].next = i - 1; }
+    let mut s: i64 = 0;
+    let mut k: i64 = 9;
+    while k >= 0 { s = s + b[k].v; k = b[k].next; }
+    return s;
+}
+=== 079-struct-heap-accounting
+// expect: return 1
+// spec: B8-CORE §4.3, B3-02 §6.2
+// why: N is 9 bytes (i64 + u8); 16 777 216 / 9 = 1 864 135 elements fit, one more does not
+// ---
+struct N { a: i64, b: u8 }
+fn main() -> i64 {
+    let big = alloc [N { a: 0, b: 0 }; 1864136] else e { return 1; }
+    return 0;
+}
+=== 080-loop-move-restore
+// expect: return 0
+// spec: B8-CORE §6.4
+// why: the body moves the outer owner and assigns it again before continue and at the end
+// ---
+fn pass(b: own []u8) -> own []u8 { return b; }
+fn main() -> i64 {
+    let mut b = alloc [0 as u8; 1] else e { return 1; }
+    let mut i: i64 = 0;
+    while i < 3 {
+        let t = pass(b);
+        b = t;
+        i = i + 1;
+        if i == 1 { continue; }
+    }
+    return 0;
+}
+=== 081-continue-dead-owner-t021
+// expect: reject T021
+// spec: B8-CORE §6.4
+// ---
+fn main() -> i64 {
+    let b = alloc [0 as u8; 1] else e { return 1; }
+    loop { drop b; continue; }
+}
+=== 082-break-joins-owner-t020
+// expect: reject T020
+// spec: B8-CORE §6.4
+// why: after the loop b is the join of live (entry) and dead (break): maybe
+// ---
+fn main() -> i64 {
+    let b = alloc [0 as u8; 1] else e { return 1; }
+    for i in 0..3 { if i == 1 { drop b; break; } }
+    drop b;
+    return 0;
+}
+=== 083-break-dead-ok
+// expect: return 0
+// spec: B8-CORE §6.4
+// why: the only exit from loop is the break, after which b is dead; the reassignment is fine
+// ---
+fn main() -> i64 {
+    let mut b = alloc [0 as u8; 1] else e { return 1; }
+    loop { drop b; break; }
+    let c = alloc [0 as u8; 2] else e { return 2; }
+    b = c;
+    return len(b) - 2;
+}
+=== 084-while-cond-moves-t021
+// expect: reject T021
+// spec: B8-CORE §6.4
+// ---
+fn take(b: own []u8) -> bool { return false; }
+fn main() -> i64 {
+    let b = alloc [0 as u8; 1] else e { return 1; }
+    while take(b) { }
+    return 0;
+}
+=== 085-drop-on-break-heap
+// expect: return 0
+// spec: B8-CORE §7.1
+// why: each iteration allocates 9 MB inside the body; break and continue drop it, so the next fits
+// ---
+fn main() -> i64 {
+    let mut i: i64 = 0;
+    loop {
+        let big = alloc [0 as u8; 9000000] else e { return 1; }
+        i = i + 1;
+        if i < 3 { continue; }
+        break;
+    }
+    let again = alloc [0 as u8; 9000000] else e { return 2; }
+    return 0;
+}
+=== 086-pre-scan-struct-literal-in-condition
+// expect: return 1
+// spec: B8-CORE §3.1
+// why: b is not a type name, so `b {` is the if's block, not a struct literal
+// ---
+fn main() -> i64 { let a: i64 = 1; let b: i64 = 1; if a == b { return 1; } return 0; }
+=== 087-pre-scan-field-vs-variant
+// expect: return 5
+// spec: B8-CORE §3.1
+// why: q is a local, not a type name, so q.x is a field access
+// ---
+struct Q { x: i64 }
+fn main() -> i64 { let q = Q { x: 5 }; return q.x; }
+=== 088-type-name-local-t002
+// expect: reject T002
+// spec: B8-CORE §5.1
+// ---
+struct P { x: i64 }
+fn main() -> i64 { let P: i64 = 1; return 0; }
+=== 089-statement-start-keyword-p001
+// expect: reject P001
+// spec: B8-CORE §2.1
+// ---
+fn main() -> i64 { while; return 0; }
+=== 090-reserved-as-name-p003
+// expect: reject P003
+// spec: B8-CORE §2.1
+// ---
+fn main() -> i64 { let match: i64 = 1; return 0; }
+=== 091-loop-1e6-iterations
+// expect: return 100000
+// spec: B8-CORE §7.1
+// why: no language limit on iterations
+// ---
+fn main() -> i64 { let mut i: i64 = 0; while i < 100000 { i = i + 1; } return i; }
+=== 092-error-field
+// expect: return 2
+// spec: B8-CORE §4.2
+// why: error types are allowed as struct fields
+// ---
+error E { A = 1, B = 2 }
+struct R { e: E, v: i64 }
+fn main() -> i64 { let r = R { e: E.B, v: 0 }; return r.e as i64 + r.v; }
+=== 093-error-return-t003
+// expect: reject T003
+// spec: B8-CORE §4.2
+// ---
+error E { A = 1 }
+fn f() -> E { return E.A; }
+fn main() -> i64 { return 0; }
+=== 094-error-element-t003
+// expect: reject T003
+// spec: B8-CORE §4.1
+// ---
+error E { A = 1 }
+fn f(s: []E) -> i64 { return 0; }
+fn main() -> i64 { return 0; }
+=== 095-enum-in-struct-in-buffer-match
+// expect: return 111
+// spec: B8-CORE §4.4, §6.3
+// ---
+enum T { Num, Op }
+struct Tok { t: T, v: i64 }
+fn main() -> i64 {
+    let mut b = alloc [Tok { t: T.Op, v: 0 }; 3] else e { return 1; }
+    b[0] = Tok { t: T.Num, v: 100 };
+    b[2].t = T.Num;
+    b[2].v = 11;
+    let mut s: i64 = 0;
+    for i in 0..3 { match b[i].t { T.Num => { s = s + b[i].v; } T.Op => { } } }
+    return s;
+}
+=== 096-struct-heap-abstract-accounting
+// expect: return 0
+// spec: B8-CORE §4.3, B3-02 §6.1
+// why: N's abstract size is 9; 9 000 000 + 7 200 000 bytes fit in 16 777 216 (C padding to 16 bytes would not)
+// ---
+struct N { a: i64, b: u8 }
+fn main() -> i64 {
+    let x = alloc [N { a: 0, b: 0 }; 1000000] else e { return 1; }
+    let y = alloc [N { a: 0, b: 0 }; 800000] else e { return 2; }
+    return 0;
+}
+=== 097-while-cond-moves-body-returns-t021
+// expect: reject T021
+// spec: B8-CORE §6.4
+// why: the condition rule applies even when the body cannot complete normally
+// ---
+fn take(b: own []u8) -> bool { return false; }
+fn main() -> i64 {
+    let b = alloc [0 as u8; 1] else e { return 1; }
+    while take(b) { return 1; }
+    return 0;
+}

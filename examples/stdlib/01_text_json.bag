@@ -1,0 +1,39 @@
+// Executable example 1: JSON parsing, SHA-256 hashing, and bounded JSON serialization.
+// Build: bagc build examples/stdlib/01_text_json.bag -o 01_text_json --module-path lib
+
+use std::bytes;
+use std::hash;
+use std::json;
+use std::num;
+
+fn run_demo(src: []u8) -> i64 {
+    let mut toks: [32]json::Token = [json::Token { kind: json::TokKind.NULL, start: 0, end: 0, parent: -1, count: 0, next_sibling: 0 }; 32];
+    let nt: i64 = json::parse(src[..], mut toks[..], 8) else e { return 1; }
+    let name_i: i64 = json::object_find(src[..], toks[..], nt, 0, "name") else e { return 2; }
+    let port_i: i64 = json::object_find(src[..], toks[..], nt, 0, "port") else e { return 3; }
+
+    let mut name_buf: [64]u8 = [0; 64];
+    let nlen: i64 = json::unescape_string(src[..], toks[name_i], mut name_buf[..]) else e { return 4; }
+    let port: i64 = num::parse_i64_dec(src[toks[port_i].start..toks[port_i].end]) else e { return 5; }
+
+    let mut digest: [64]u8 = [0; 64];
+    let _dh: i64 = hash::sha256_hex(name_buf[0..nlen], mut digest[..]) else e { return 6; }
+
+    let mut out: [256]u8 = [0; 256];
+    let w0: json::WriterState = json::writer_init(256) else e { return 7; }
+    let w1: json::WriterState = json::write_obj_start(w0, mut out[..]) else e { return 8; }
+    let w2: json::WriterState = json::write_key(w1, mut out[..], "service") else e { return 9; }
+    let w3: json::WriterState = json::write_string(w2, mut out[..], name_buf[0..nlen]) else e { return 10; }
+    let w4: json::WriterState = json::write_key(w3, mut out[..], "port") else e { return 11; }
+    let w5: json::WriterState = json::write_i64(w4, mut out[..], port) else e { return 12; }
+    let w6: json::WriterState = json::write_key(w5, mut out[..], "sha256_prefix") else e { return 13; }
+    let w7: json::WriterState = json::write_string(w6, mut out[..], digest[0..16]) else e { return 14; }
+    let w8: json::WriterState = json::write_obj_end(w7, mut out[..]) else e { return 15; }
+    write_stdout(out[0..w8.used]);
+    write_stdout("\n");
+    return 0;
+}
+
+fn main() -> i64 {
+    return run_demo("{\"name\": \"bag-lang\", \"port\": 8080}");
+}

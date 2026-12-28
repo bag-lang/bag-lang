@@ -1,0 +1,7 @@
+// case: b8-024
+// expect: trap DIV_ZERO
+// spec: B8-CORE §7.2
+// why: assignment evaluates i, then v (which traps), then checks bounds
+// ---
+struct P { x: i64 }
+fn main() -> i64 { let mut a: [1]P = [P { x: 0 }]; let z: i64 = 0; a[2].x = 1 / z; return 0; }

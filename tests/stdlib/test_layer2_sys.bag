@@ -1,0 +1,44 @@
+use std::bytes;
+use std::io;
+use std::fs;
+use std::time;
+
+fn main() -> i64 {
+    // std::time duration & monotonic clock
+    let ms5: i64 = time::ms_to_ns(5) else e { return 1; }
+    if ms5 != 5000000 { return 2; }
+    let t0: i64 = time::now_ns();
+    let t1: i64 = time::now_ns();
+    let _el: i64 = time::elapsed_ns(t0, t1) else e { return 3; }
+    // Regression: elapsed_ns rejects end < start
+    let _el_bad: i64 = time::elapsed_ns(100, 50) else e_t {
+        if e_t != time::TimeErr.INVALID { return 14; }
+        // Regression: read_all_stdin(0) on empty stdin succeeds with len 0
+        let zbuf: own []u8 = io::read_all_stdin(0) else e_io { return 15; }
+        if len(zbuf) != 0 { return 16; }
+        drop zbuf;
+        let _w: i64 = fs::write_file_all("a7_fs_probe.tmp", "hello-stdlib", WriteMode.REPLACE) else e { return 4; }
+    let mut buf: [32]u8 = [0; 32];
+    let n: i64 = fs::read_file_into("a7_fs_probe.tmp", mut buf[..]) else e { return 5; }
+    if n != 12 || !bytes::equal(buf[0..n], "hello-stdlib") { return 6; }
+
+    let ob: own []u8 = fs::read_file_alloc("a7_fs_probe.tmp", 64) else e { return 7; }
+    if len(ob) != 12 || !bytes::equal(ob[..], "hello-stdlib") { return 8; }
+
+    // CAPACITY failure must not overwrite small buffer
+    let mut tiny: [4]u8 = ['X', 'X', 'X', 'X'];
+    let _c: i64 = fs::read_file_into("a7_fs_probe.tmp", mut tiny[..]) else e {
+        if e != fs::FsErr.CAPACITY { return 9; }
+        if tiny[0] != 'X' { return 10; }
+        // NOT_FOUND propagation
+        let _nf: i64 = fs::read_file_into("definitely_missing_a7_file_xyz.tmp", mut buf[..]) else e2 {
+            if e2 != fs::FsErr.NOT_FOUND { return 11; }
+            let _p: i64 = io::write_line_stdout("LAYER2_SYS PASS");
+            return 0;
+        }
+        return 12;
+    }
+    return 13;
+    }
+    return 17;
+}

@@ -1,0 +1,12 @@
+// case: b302-071
+// expect: reject T020
+// spec: B3-02 §5.2
+// why: p is dead after drop
+// ---
+fn f(p: own []u8) -> i64 {
+    drop p;
+    return len(p);
+}
+fn main() -> i64 {
+    return 0;
+}

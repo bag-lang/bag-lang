@@ -1,0 +1,7 @@
+// case: b8-064
+// expect: return 3
+// spec: B8-CORE §4.6, §7.4
+// why: escapes decode to one byte each: \x00, \n, 'a'
+// ---
+fn n(b: []u8) -> i64 { return len(b); }
+fn main() -> i64 { return n("\0\na"); }

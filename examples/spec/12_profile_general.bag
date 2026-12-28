@@ -1,0 +1,10 @@
+// SPEC-04-004 / SPEC-11-004: General profile size type and extent()
+fn main() -> i64 {
+    let buf: own []u8 = alloc [1 as u8; 1024] else _e { return 2; }
+    let n: size = extent(buf);
+    drop buf;
+    if n == (1024 as size) {
+        return 0;
+    }
+    return 1;
+}

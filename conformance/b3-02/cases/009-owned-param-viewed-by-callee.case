@@ -1,0 +1,21 @@
+// case: b302-009
+// expect: return 15
+// spec: B3-02 §4.6
+// why: 5 elements of 3; the parameter is dropped when total returns
+// ---
+fn sumw(s: []u16) -> i64 {
+    let mut t = 0;
+    for i in 0..len(s) { t = t + (s[i] as i64); }
+    return t;
+}
+fn total(p: own []u16) -> i64 {
+    return sumw(p[..]);
+}
+fn body() -> i64 ! Alloc {
+    let b: own []u16 = try alloc [3; 5];
+    return total(b);
+}
+fn main() -> i64 {
+    let r = body() else e { return 0 - (e as i64); }
+    return r;
+}

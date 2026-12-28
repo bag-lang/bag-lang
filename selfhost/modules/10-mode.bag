@@ -1,0 +1,114 @@
+// Module mode (docs/spec/MODULES.md §1), shared by the module elaborator (selfhost/modules) and
+// the native language server (selfhost/drivers/lsp.bag), so that both decide by one definition.
+// It needs only the lexer (selfhost/src/10-lex.bag): no files, no resolution.
+
+enum MTag {
+    Other, Ident, Eof, Use, Pub, As, Fn, Struct, Enum, Error, Let, Mut, Reserved, LBrace, RBrace, Semi, Colon, Dot,
+    For, Else, Assign, LBracket, RBracket, Extern, Str
+}
+
+struct MTok { tag: MTag, start: i64, end: i64, line: i64, col: i64 }
+fn m_empty_tok() -> MTok { return MTok { tag: MTag.Other, start: 0, end: 0, line: 0, col: 0 }; }
+fn m_word_tag(word: []u8) -> MTag {
+    if bytes_equal(word[..], "use") { return MTag.Use; }
+    if bytes_equal(word[..], "pub") { return MTag.Pub; }
+    if bytes_equal(word[..], "as") { return MTag.As; }
+    if bytes_equal(word[..], "fn") { return MTag.Fn; }
+    if bytes_equal(word[..], "struct") { return MTag.Struct; }
+    if bytes_equal(word[..], "enum") { return MTag.Enum; }
+    if bytes_equal(word[..], "error") { return MTag.Error; }
+    if bytes_equal(word[..], "let") { return MTag.Let; }
+    if bytes_equal(word[..], "mut") { return MTag.Mut; }
+    if bytes_equal(word[..], "for") { return MTag.For; }
+    if bytes_equal(word[..], "else") { return MTag.Else; }
+    if bytes_equal(word[..], "extern") { return MTag.Extern; }
+    if bytes_equal(word[..], "while") || bytes_equal(word[..], "loop") || bytes_equal(word[..], "break") ||
+       bytes_equal(word[..], "continue") || bytes_equal(word[..], "match") || bytes_equal(word[..], "type") ||
+       bytes_equal(word[..], "effects") || bytes_equal(word[..], "unsafe") || bytes_equal(word[..], "module") ||
+       bytes_equal(word[..], "const") || bytes_equal(word[..], "static") {
+        return MTag.Reserved;
+    }
+    return MTag.Other;
+}
+
+fn m_tag_of(source: []u8, t: Token) -> MTag {
+    match t.kind {
+        TokenKind.Eof => { return MTag.Eof; }
+        TokenKind.Ident => { return MTag.Ident; }
+        TokenKind.Str => { return MTag.Str; }
+        TokenKind.Kw => { return m_word_tag(source[t.start..t.end]); }
+        TokenKind.Punct => {
+            if t.end - t.start != 1 { return MTag.Other; }
+            match source[t.start] {
+                '{' => { return MTag.LBrace; }
+                '}' => { return MTag.RBrace; }
+                ';' => { return MTag.Semi; }
+                ':' => { return MTag.Colon; }
+                '.' => { return MTag.Dot; }
+                '=' => { return MTag.Assign; }
+                '[' => { return MTag.LBracket; }
+                ']' => { return MTag.RBracket; }
+                else => { return MTag.Other; }
+            }
+        }
+        else => { return MTag.Other; }
+    }
+}
+
+// Fills toks from `first`, with offsets relative to the file; returns the count.
+fn m_fill(source: []u8, toks: []mut MTok, first: i64) -> i64 {
+    let mut at: i64 = first;
+    let mut cursor: i64 = 0;
+    let mut line: i64 = 1;
+    let mut column: i64 = 1;
+    loop {
+        let t: Token = next_token(source[..], cursor, line, column);
+        toks[at] = MTok { tag: m_tag_of(source[..], t), start: t.start, end: t.end, line: t.line, col: t.column };
+        at = at + 1;
+        if t.kind == TokenKind.Eof { return at - first; }
+        cursor = t.next;
+        line = t.next_line;
+        column = t.next_column;
+    }
+}
+
+fn m_colons(toks: []MTok, i: i64, last: i64) -> bool {
+    if i + 1 > last { return false; }
+    return toks[i].tag == MTag.Colon && toks[i + 1].tag == MTag.Colon && toks[i].end == toks[i + 1].start;
+}
+
+// MODULES §2: `alias::name` stands only where an item is referred to. At toks[i] (the alias, an
+// item name after it at i + 3), whether it is instead a binding's name (after `let`, `for`, `else`,
+// or a `mut` that is not `[]mut`) or, at a statement start in a function body, an assignment's
+// place (followed by `=`, `[`, or `.` IDENT `=`). Either is P001 (W4, D-24).
+fn m_not_reference(toks: []MTok, first: i64, i: i64, last: i64, in_body: bool) -> bool {
+    if i == first { return false; }
+    let prev: MTag = toks[i - 1].tag;
+    if prev == MTag.Let || prev == MTag.For || prev == MTag.Else { return true; }
+    if prev == MTag.Mut && !(i - 2 >= first && toks[i - 2].tag == MTag.RBracket) { return true; }
+    if !in_body || !(prev == MTag.Semi || prev == MTag.LBrace || prev == MTag.RBrace) || i + 4 > last { return false; }
+    let next: MTag = toks[i + 4].tag;
+    if next == MTag.Assign || next == MTag.LBracket { return true; }
+    return next == MTag.Dot && i + 6 <= last && toks[i + 5].tag == MTag.Ident && toks[i + 6].tag == MTag.Assign;
+}
+
+fn m_item_start(toks: []MTok, first: i64, i: i64, depth: i64) -> bool {
+    if depth != 0 { return false; }
+    if i == first { return true; }
+    return toks[i - 1].tag == MTag.Semi || toks[i - 1].tag == MTag.RBrace;
+}
+
+// §1.
+fn m_module_mode(toks: []MTok, first: i64, last: i64) -> bool {
+    let mut depth: i64 = 0;
+    let mut i: i64 = first;
+    while i <= last {
+        let tag: MTag = toks[i].tag;
+        if tag == MTag.LBrace { depth = depth + 1; }
+        else if tag == MTag.RBrace { depth = depth - 1; }
+        else if (tag == MTag.Use || tag == MTag.Pub) && m_item_start(toks[..], first, i, depth) { return true; }
+        else if m_colons(toks[..], i, last) { return true; }
+        i = i + 1;
+    }
+    return false;
+}

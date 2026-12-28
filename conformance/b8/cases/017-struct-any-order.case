@@ -1,0 +1,7 @@
+// case: b8-017
+// expect: return 12
+// spec: B8-CORE §4.4
+// why: fields in any order; x = 10, y = 2
+// ---
+struct P { x: i64, y: u8 }
+fn main() -> i64 { let p = P { y: 2, x: 10 }; return p.x + p.y as i64; }

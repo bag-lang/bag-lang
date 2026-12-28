@@ -1,0 +1,26 @@
+// Allocation-exhaustion failure-atomicity test (run with --allocation-budget in evaluator or bounded heap).
+use std::bytes;
+use std::collections;
+
+fn main() -> i64 {
+    // Allocate initial owned buffer of 16 bytes with known contents "ABCDEFGHIJKLMNOP"
+    let mut b: own []u8 = alloc [0; 16] else ae { return 1; }
+    let _c: i64 = bytes::copy_exact(mut b[..], "ABCDEFGHIJKLMNOP") else be { return 2; }
+
+    // Request an impossibly large growth (32 MiB > 16 MiB bounded heap) -> MUST fail Alloc.EXHAUSTED
+    let _big: own []u8 = bytes::alloc_copy(b[..], 33554432) else ae {
+        // Verify original owned buffer `b` is 100% intact and still usable!
+        if len(b) != 16 || !bytes::equal(b[..], "ABCDEFGHIJKLMNOP") { return 3; }
+
+        // Same test for collections::vec_i64_grow
+        let mut v: own []i64 = alloc [0; 4] else ae2 { return 4; }
+        v[0] = 11; v[1] = 22; v[2] = 33; v[3] = 44;
+        let _bigv: own []i64 = collections::vec_i64_grow(v[..], 4, 4194304) else ae2 {
+            if len(v) != 4 || v[0] != 11 || v[1] != 22 || v[2] != 33 || v[3] != 44 { return 5; }
+            write_stdout("ALLOC_FAIL_ATOMIC PASS\n");
+            return 0;
+        }
+        return 6;
+    }
+    return 7;
+}

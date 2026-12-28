@@ -1,0 +1,14 @@
+// case: b302-021
+// expect: return -7
+// spec: B3-02 §6.1, §6.2
+// why: 10 MB + 10 MB > H: the second alloc fails; e as i64 = 1
+// ---
+fn body() -> i64 ! Alloc {
+    let a: own []u8 = try alloc [0; 10000000];
+    let b: own []u8 = alloc [0; 10000000] else e { return 0 - (e as i64) * 7; }
+    return len(a) + len(b);
+}
+fn main() -> i64 {
+    let r = body() else e { return 0 - (e as i64); }
+    return r;
+}

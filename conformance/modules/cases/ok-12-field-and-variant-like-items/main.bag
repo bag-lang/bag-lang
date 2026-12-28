@@ -1,0 +1,20 @@
+use lib;
+struct next { next: i64, oops: i64 }
+enum tail { next, tail }
+error oops { next = 1, oops = 2 }
+fn next_of(v: next) -> i64 { return v.next + v.oops; }
+fn fails(n: i64) -> i64 ! oops {
+    if n > 0 { fail oops.oops; }
+    return n + lib::one();
+}
+fn main() -> i64 {
+    let v: next = next { next: 7, oops: 1 };
+    let t: tail = tail.tail;
+    if t == tail.next { return 0; }
+    let f: i64 = fails(0) else e { return 99; }
+    let g: i64 = fails(1) else e2 {
+        if e2 == oops.next { return 98; }
+        return next_of(v) + f;
+    }
+    return g;
+}

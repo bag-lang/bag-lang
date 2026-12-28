@@ -1,0 +1,7 @@
+// case: b3-137
+// expect: return 1
+// spec: B3-CORE §7.2: lo, then hi
+// ---
+fn h(b: bool) -> i64 { if b { return 2; } return 0; }
+fn f(s: []i64) -> i64 { return len(s); }
+fn main() -> i64 { let a = [1, 2, 3]; let t = true; return f(a[1..h(t && t)]); }

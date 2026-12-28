@@ -1,0 +1,69 @@
+// Standard input, read whole (B8-CORE §7.5). The source arrives on stdin; the
+// result is an owned buffer of exactly the bytes read. One byte more than the
+// 1 MiB source limit is returned as soon as the input is known to exceed it,
+// so that the caller reports L009 (B1-CORE §1.4, lexer.cpp kMaxSourceBytes).
+fn source_limit() -> i64 { return 1048576; }
+
+fn read_input() -> own []u8 ! Alloc {
+    let mut input: own []u8 = try alloc [0; 4096];
+    let mut used: i64 = 0;
+    let mut capacity: i64 = 4096;
+    loop {
+        if used == capacity {
+            if capacity == source_limit() + 1 {
+                break;
+            }
+            let mut new_capacity: i64 = capacity * 2;
+            if new_capacity > source_limit() + 1 {
+                new_capacity = source_limit() + 1;
+            }
+            let mut larger: own []u8 = try alloc [0; new_capacity];
+            let mut k: i64 = 0;
+            while k < used {
+                larger[k] = input[k];
+                k = k + 1;
+            }
+            drop input;
+            input = larger;
+            capacity = new_capacity;
+        }
+        let count: i64 = read_stdin(mut input[used..capacity]);
+        if count == 0 {
+            break;
+        }
+        used = used + count;
+    }
+    let mut exact: own []u8 = try alloc [0; used];
+    let mut k: i64 = 0;
+    while k < used {
+        exact[k] = input[k];
+        k = k + 1;
+    }
+    drop input;
+    return exact;
+}
+
+// The general profile (ADR-0026) has neither byte limit.
+fn lex_ok_general(source: []u8) -> bool {
+    let t: Token = validate_source_limit(source[..], 9223372036854775807);
+    if t.kind == TokenKind.Error {
+        write_error(t.error_code, t.error_line, t.error_column);
+        return false;
+    }
+    return true;
+}
+
+// Lexes the whole source first (bagc lexes before parsing): reports the first
+// lexical diagnostic, or L009, and returns false; true if the source lexes.
+fn lex_ok(source: []u8) -> bool {
+    if len(source) > source_limit() {
+        write_error(9, 1, 1);
+        return false;
+    }
+    let t: Token = validate_source(source[..]);
+    if t.kind == TokenKind.Error {
+        write_error(t.error_code, t.error_line, t.error_column);
+        return false;
+    }
+    return true;
+}

@@ -1,0 +1,218 @@
+// std::text — Layer 1 pure ASCII text utilities and bounded text builders.
+// Stability: Preview (Campaign A7.2). Capabilities: none.
+// Note: Operations in this module operate on bytes / ASCII code points.
+// For UTF-8 scalar validation and UTF-16 position conversion, use std::utf8.
+
+use std::bytes;
+use std::num;
+
+pub error TextErr {
+    CAPACITY = 1,
+    OUT_OF_BOUNDS = 2,
+    INVALID = 3
+}
+
+// --- ASCII classification and case conversion ---
+
+pub fn is_ascii(c: u8) -> bool {
+    return c < 128;
+}
+
+pub fn is_digit(c: u8) -> bool {
+    return c >= '0' && c <= '9';
+}
+
+pub fn is_hex_digit(c: u8) -> bool {
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+}
+
+pub fn hex_val(c: u8) -> i64 {
+    if c >= '0' && c <= '9' { return (c as i64) - 48; }
+    if c >= 'a' && c <= 'f' { return (c as i64) - 87; }
+    if c >= 'A' && c <= 'F' { return (c as i64) - 55; }
+    return -1;
+}
+
+pub fn is_upper(c: u8) -> bool {
+    return c >= 'A' && c <= 'Z';
+}
+
+pub fn is_lower(c: u8) -> bool {
+    return c >= 'a' && c <= 'z';
+}
+
+pub fn is_alpha(c: u8) -> bool {
+    return is_upper(c) || is_lower(c);
+}
+
+pub fn is_alnum(c: u8) -> bool {
+    return is_alpha(c) || is_digit(c);
+}
+
+pub fn is_space(c: u8) -> bool {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r';
+}
+
+pub fn to_lower_ascii(c: u8) -> u8 {
+    if c >= 'A' && c <= 'Z' { return ((c as i64) + 32) as u8; }
+    return c;
+}
+
+pub fn to_upper_ascii(c: u8) -> u8 {
+    if c >= 'a' && c <= 'z' { return ((c as i64) - 32) as u8; }
+    return c;
+}
+
+pub fn equal_ignore_ascii_case(a: []u8, b: []u8) -> bool {
+    if len(a) != len(b) { return false; }
+    for i in 0..len(a) {
+        if to_lower_ascii(a[i]) != to_lower_ascii(b[i]) { return false; }
+    }
+    return true;
+}
+
+// --- Trimming (returns bytes::Span; never allocates) ---
+
+pub fn trim_start_ascii(s: []u8) -> bytes::Span {
+    let n: i64 = len(s);
+    let mut i: i64 = 0;
+    while i < n && is_space(s[i]) {
+        i = i + 1;
+    }
+    return bytes::Span { start: i, end: n };
+}
+
+pub fn trim_end_ascii(s: []u8) -> bytes::Span {
+    let mut e: i64 = len(s);
+    while e > 0 && is_space(s[e - 1]) {
+        e = e - 1;
+    }
+    return bytes::Span { start: 0, end: e };
+}
+
+pub fn trim_ascii(s: []u8) -> bytes::Span {
+    let n: i64 = len(s);
+    let mut i: i64 = 0;
+    while i < n && is_space(s[i]) {
+        i = i + 1;
+    }
+    let mut e: i64 = n;
+    while e > i && is_space(s[e - 1]) {
+        e = e - 1;
+    }
+    return bytes::Span { start: i, end: e };
+}
+
+// --- Splitting into caller-provided spans (failure-atomic on CAPACITY) ---
+
+// Splits s by delim byte into out[0..count]. Fails with CAPACITY without truncating if count > len(out).
+pub fn split_byte(s: []u8, delim: u8, out: []mut bytes::Span) -> i64 ! TextErr {
+    let n: i64 = len(s);
+    let parts: i64 = bytes::count_byte(s[..], delim) + 1;
+    if parts > len(out) { fail TextErr.CAPACITY; }
+    let mut idx: i64 = 0;
+    let mut start: i64 = 0;
+    for i in 0..n {
+        if s[i] == delim {
+            out[idx] = bytes::Span { start: start, end: i };
+            idx = idx + 1;
+            start = i + 1;
+        }
+    }
+    out[idx] = bytes::Span { start: start, end: n };
+    return parts;
+}
+
+// --- Bounded text builders on bytes::BufState (failure-atomic) ---
+
+pub fn buf_append_i64(st: bytes::BufState, buf: []mut u8, v: i64) -> bytes::BufState ! TextErr {
+    let mut tmp: [24]u8 = [0; 24];
+    let n: i64 = num::fmt_i64_dec(v, mut tmp[..]) else e { fail TextErr.INVALID; }
+    let st2: bytes::BufState = bytes::buf_append(st, mut buf[..], tmp[0..n]) else e {
+        if e == bytes::BytesErr.CAPACITY { fail TextErr.CAPACITY; }
+        fail TextErr.OUT_OF_BOUNDS;
+    }
+    return st2;
+}
+
+pub fn buf_append_u64_hex(st: bytes::BufState, buf: []mut u8, v: u64, upper: bool, min_width: i64) -> bytes::BufState ! TextErr {
+    if min_width < 0 || min_width > 32 { fail TextErr.INVALID; }
+    let mut tmp: [32]u8 = [0; 32];
+    let n: i64 = num::fmt_u64_hex(v, upper, min_width, mut tmp[..]) else e { fail TextErr.INVALID; }
+    let st2: bytes::BufState = bytes::buf_append(st, mut buf[..], tmp[0..n]) else e {
+        if e == bytes::BytesErr.CAPACITY { fail TextErr.CAPACITY; }
+        fail TextErr.OUT_OF_BOUNDS;
+    }
+    return st2;
+}
+
+pub fn buf_append_line(st: bytes::BufState, buf: []mut u8, line: []u8) -> bytes::BufState ! TextErr {
+    if st.used < 0 || st.cap < 0 || st.used > st.cap || st.cap > len(buf) {
+        fail TextErr.OUT_OF_BOUNDS;
+    }
+    let need: i64 = len(line) + 1;
+    if need > st.cap - st.used { fail TextErr.CAPACITY; }
+    let st1: bytes::BufState = bytes::buf_append(st, mut buf[..], line[..]) else e { fail TextErr.CAPACITY; }
+    let st2: bytes::BufState = bytes::buf_push_byte(st1, mut buf[..], '\n') else e { fail TextErr.CAPACITY; }
+    return st2;
+}
+
+fn hex_lower(n: i64) -> u8 {
+    if n < 10 { return (48 + n) as u8; }
+    return (87 + n) as u8;
+}
+
+pub fn json_escaped_len(s: []u8) -> i64 {
+    let mut total: i64 = 0;
+    for i in 0..len(s) {
+        let c: u8 = s[i];
+        if c == '"' || c == '\\' || c == '\n' || c == '\r' || c == '\t' || c == 8 || c == 12 {
+            total = total + 2;
+        } else {
+            if c < 32 {
+                total = total + 6;
+            } else {
+                total = total + 1;
+            }
+        }
+    }
+    return total;
+}
+
+// Appends s escaped for a JSON string literal (without surrounding quotes). Failure-atomic.
+pub fn buf_append_json_escaped(st: bytes::BufState, buf: []mut u8, s: []u8) -> bytes::BufState ! TextErr {
+    if st.used < 0 || st.cap < 0 || st.used > st.cap || st.cap > len(buf) {
+        fail TextErr.OUT_OF_BOUNDS;
+    }
+    let need: i64 = json_escaped_len(s[..]);
+    if need > st.cap - st.used { fail TextErr.CAPACITY; }
+    let mut pos: i64 = st.used;
+    for i in 0..len(s) {
+        let c: u8 = s[i];
+        if c == '"' {
+            buf[pos] = '\\'; buf[pos + 1] = '"'; pos = pos + 2;
+        } else { if c == '\\' {
+            buf[pos] = '\\'; buf[pos + 1] = '\\'; pos = pos + 2;
+        } else { if c == '\n' {
+            buf[pos] = '\\'; buf[pos + 1] = 'n'; pos = pos + 2;
+        } else { if c == '\r' {
+            buf[pos] = '\\'; buf[pos + 1] = 'r'; pos = pos + 2;
+        } else { if c == '\t' {
+            buf[pos] = '\\'; buf[pos + 1] = 't'; pos = pos + 2;
+        } else { if c == 8 {
+            buf[pos] = '\\'; buf[pos + 1] = 'b'; pos = pos + 2;
+        } else { if c == 12 {
+            buf[pos] = '\\'; buf[pos + 1] = 'f'; pos = pos + 2;
+        } else { if c < 32 {
+            let v: i64 = c as i64;
+            buf[pos] = '\\'; buf[pos + 1] = 'u'; buf[pos + 2] = '0'; buf[pos + 3] = '0';
+            buf[pos + 4] = hex_lower(v / 16);
+            buf[pos + 5] = hex_lower(v % 16);
+            pos = pos + 6;
+        } else {
+            buf[pos] = c;
+            pos = pos + 1;
+        } } } } } } } }
+    }
+    return bytes::BufState { used: pos, cap: st.cap };
+}

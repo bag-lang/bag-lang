@@ -1,0 +1,99 @@
+// std::fs — Layer 2 bounded whole-file convenience wrappers over lib/sys/files.bag.
+// Stability: Experimental (Campaign A7.5). Capabilities: --allow files (ADR-0028 H0).
+//
+// CONTRACT: Wraps existing file_size / file_read / file_write without introducing any new
+// syscalls, handles, or host imports. write_file_all does NOT provide atomic filesystem rename.
+
+pub error FsErr {
+    NOT_FOUND = 1,
+    DENIED = 2,
+    EXISTS = 3,
+    INVALID = 4,
+    LIMIT = 5,
+    NO_SPACE = 6,
+    BROKEN = 7,
+    UNSUPPORTED = 8,
+    IO = 9,
+    CAPACITY = 10,
+    SHORT_READ = 11,
+    ALLOC_FAILED = 12
+}
+
+pub fn fail_sys(e: Sys) -> i64 ! FsErr {
+    match e {
+        Sys.NOT_FOUND => { fail FsErr.NOT_FOUND; }
+        Sys.DENIED => { fail FsErr.DENIED; }
+        Sys.EXISTS => { fail FsErr.EXISTS; }
+        Sys.INVALID => { fail FsErr.INVALID; }
+        Sys.LIMIT => { fail FsErr.LIMIT; }
+        Sys.NO_SPACE => { fail FsErr.NO_SPACE; }
+        Sys.BROKEN => { fail FsErr.BROKEN; }
+        Sys.UNSUPPORTED => { fail FsErr.UNSUPPORTED; }
+        else => { fail FsErr.IO; }
+    }
+}
+
+pub fn write_sys_error_stderr(e: Sys) -> i64 {
+    match e {
+        Sys.NOT_FOUND => { write_stderr("NOT_FOUND"); }
+        Sys.DENIED => { write_stderr("DENIED"); }
+        Sys.EXISTS => { write_stderr("EXISTS"); }
+        Sys.INVALID => { write_stderr("INVALID"); }
+        Sys.LIMIT => { write_stderr("LIMIT"); }
+        Sys.NO_SPACE => { write_stderr("NO_SPACE"); }
+        Sys.BROKEN => { write_stderr("BROKEN"); }
+        Sys.UNSUPPORTED => { write_stderr("UNSUPPORTED"); }
+        else => { write_stderr("IO"); }
+    }
+    return 0;
+}
+
+// Reads entire file into caller-provided buf, handling short reads.
+// Checks file_size <= len(buf) before writing (in-memory failure-atomic on CAPACITY).
+pub fn read_file_into(path: []u8, buf: []mut u8) -> i64 ! FsErr {
+    let sz: i64 = file_size(path[..]) else se {
+        let _x: i64 = try fail_sys(se);
+        return 0;
+    }
+    if sz > len(buf) { fail FsErr.CAPACITY; }
+    let mut got: i64 = 0;
+    while got < sz {
+        let r: i64 = file_read(path[..], got, mut buf[got..sz]) else se {
+            let _x: i64 = try fail_sys(se);
+            return 0;
+        }
+        if r <= 0 { fail FsErr.SHORT_READ; }
+        got = got + r;
+    }
+    return got;
+}
+
+// Reads entire file up to max_bytes into an exact-sized owned buffer.
+pub fn read_file_alloc(path: []u8, max_bytes: i64) -> own []u8 ! FsErr {
+    if max_bytes < 0 { fail FsErr.INVALID; }
+    let sz: i64 = file_size(path[..]) else se {
+        let _x: i64 = try fail_sys(se);
+        let empty: own []u8 = alloc [0; 0] else ae { fail FsErr.ALLOC_FAILED; }
+        return empty;
+    }
+    if sz > max_bytes { fail FsErr.LIMIT; }
+    let mut buf: own []u8 = alloc [0; sz] else ae { fail FsErr.ALLOC_FAILED; }
+    let mut got: i64 = 0;
+    while got < sz {
+        let r: i64 = file_read(path[..], got, mut buf[got..sz]) else se {
+            let _x: i64 = try fail_sys(se);
+            return buf;
+        }
+        if r <= 0 { fail FsErr.SHORT_READ; }
+        got = got + r;
+    }
+    return buf;
+}
+
+pub fn write_file_all(path: []u8, data: []u8, mode: WriteMode) -> i64 ! FsErr {
+    let w: i64 = file_write(path[..], data[..], mode) else se {
+        let _x: i64 = try fail_sys(se);
+        return 0;
+    }
+    return w;
+}

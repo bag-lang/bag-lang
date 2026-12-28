@@ -1,0 +1,5 @@
+// case: b3-095
+// expect: trap OVERFLOW
+// spec: B3-CORE §7.4: 0x80 << 1 shifts a 1 out
+// ---
+fn main() -> i64 { let x: u8 = 0x80; return (x << 1) as i64; }

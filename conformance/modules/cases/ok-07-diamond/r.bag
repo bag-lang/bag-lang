@@ -1,0 +1,2 @@
+use base;
+pub fn f() -> i64 { return base::v() + 2; }

@@ -1,0 +1,5 @@
+// case: b8-048
+// expect: reject T026
+// spec: B8-CORE §6.3
+// ---
+fn main() -> i64 { let x: i64 = 0; match x { 0 => { return 0; } } return 1; }

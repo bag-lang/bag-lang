@@ -1,0 +1,7 @@
+// SPEC-03-004: Negative syntax example — chained comparison MUST reject (P002)
+fn main() -> i64 {
+    if 1 < 2 < 3 {
+        return 0;
+    }
+    return 1;
+}

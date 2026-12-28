@@ -1,0 +1,5 @@
+// case: b3-022
+// expect: reject T008
+// spec: B3-CORE §4.4 rule 2
+// ---
+fn main() -> i64 { let a: u16 = 1; return (a + 65536) as i64; }

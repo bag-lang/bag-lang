@@ -1,0 +1,9 @@
+struct item { item: i64 }
+enum kind { item, kind }
+fn item_of(v: item) -> i64 { return v.item; }
+pub fn run() -> i64 {
+    let v: item = item { item: 5 };
+    let k: kind = kind.kind;
+    if k == kind.item { return 0; }
+    return item_of(v);
+}

@@ -1,0 +1,10 @@
+// case: b1-045
+// expect: reject P001
+// spec: §3.3
+// ---
+fn main() -> i64 {
+    let mut x = 0;
+    let mut y = 0;
+    x = y = 1;
+    return x;
+}

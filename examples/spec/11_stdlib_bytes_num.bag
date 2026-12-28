@@ -1,0 +1,14 @@
+// SPEC-17: First-party standard library (std::bytes + std::num)
+use std::bytes;
+use std::num;
+
+fn main() -> i64 {
+    if !bytes::equal("12345", "12345") {
+        return 2;
+    }
+    let v: i64 = num::parse_i64_dec("12345") else _e { return 3; }
+    if v == 12345 {
+        return 0;
+    }
+    return 1;
+}

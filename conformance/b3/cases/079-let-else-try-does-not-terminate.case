@@ -1,0 +1,8 @@
+// case: b3-079
+// expect: reject T016
+// spec: B3-CORE §6.3: try never terminates
+// ---
+error E { A = 1 }
+fn g() -> i64 ! E { return 1; }
+fn h() -> i64 ! E { let x = g() else e { try g(); } return x; }
+fn main() -> i64 { return 0; }

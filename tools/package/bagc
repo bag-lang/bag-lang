@@ -1,0 +1,777 @@
+#!/bin/sh
+# bagc: the Bag-Lang developer toolchain's front door (POSIX sh, with cat, mktemp, tail, wc,
+# awk, mv, rm, chmod; sha256sum only for --manifest and `version`). It assembles the source
+# text and starts two programs, bin/bagc-modules, which elaborates modules, and bin/bagc-native.
+# It compiles nothing itself, and it starts no assembler, linker or C compiler. Keep in step with
+# bin/bagc.ps1.
+set -u
+LC_ALL=C
+export LC_ALL
+self=$(readlink -f -- "$0") || exit 2
+here=${self%/*}
+root=${here%/*}
+compiler=$here/bagc-native
+elaborator=$here/bagc-modules
+
+usage() {
+    cat >&2 <<'EOF'
+usage:
+  bagc build [-o OUT] [--target T] [--allow S] [--profile P] [--allocation-budget N] [--call-budget N] [--module-path D] [--manifest]
+             [--emit exe|object|header] [--library --lib-prefix P] [--ffi-allow NAMES] [-O 0|1|2|3] FILE...
+  bagc check [--allow S] [--profile P] [--allocation-budget N] [--call-budget N] [--module-path D] FILE...
+  bagc explain CODE
+  bagc version
+  bagc lsp      a language server on standard input and output (experimental)
+
+  --target T    x86_64-linux or x86_64-windows (default: this host)
+  --allow S     host services, comma separated: files, clock, console, window, foreign
+                (foreign: C imports, EXPERIMENTAL B5, object or header output only)
+  --emit E      exe (default), object (a relocatable ELF or COFF object) or header (a library's C header)
+  --library     a library (B5 exports, P_init/P_shutdown/P_abi_version) instead of a program; needs --lib-prefix
+  --lib-prefix P  the object's symbol prefix (a C identifier, at most 64 bytes)
+  --ffi-allow N   the C symbols the program may import, comma separated (needs --allow foreign)
+  --stack-budget N  embedded library host-stack byte budget (4096..2147483647; default 327680; needs --library)
+  --profile P   bounded (default) or general (EXPERIMENTAL)
+  --allocation-budget N  general profile only: live element bytes budget (past it, Alloc.EXHAUSTED)
+  --call-budget N        general profile only: active call limit (past it, exit 4)
+  --module-path D  one more directory to search for modules (repeatable); lib/ is searched last
+  -O L          optimization level, explicit opt-in (EXPERIMENTAL, A8): 0 none, 1 whole-program
+                reachability, 2 reachability + scalar/CFG, 3 backend regalloc/fusion/peepholes; default: 0
+  --manifest    also write OUT.manifest.json
+  FILE...       one entry file, which may `use` modules; several are concatenated first
+
+exit status: 0 built; 1 the source was rejected; 2 usage; 4 host resource exhausted; 5 the compiler failed
+EOF
+    exit "$1"
+}
+
+# Files reach awk, sha256sum and tail on standard input, never as operands: awk takes an operand
+# containing `=` for an assignment, and sha256sum escapes a name containing `\` (W3, D-04).
+# A C identifier of at most MAX bytes outside the reserved COFF import namespace (A2.10).
+c_name() { # OPTION NAME MAX
+    case "$2" in
+        ""|[0-9]*|*[!A-Za-z0-9_]*) printf '%s\n' "bagc: $1 takes C identifiers, not '$2'" >&2; exit 2 ;;
+        __imp_*) printf '%s\n' "bagc: $1: '$2' is in the reserved __imp_ namespace" >&2; exit 2 ;;
+    esac
+    if [ "${#2}" -gt "$3" ]; then
+        printf '%s\n' "bagc: $1: '$2' is longer than $3 bytes" >&2
+        exit 2
+    fi
+}
+
+diag_field() { # CODE FIELD
+    awk -F '\t' -v c="$1" -v f="$2" '$1 == c { print $f; exit }' < "$root/share/diagnostics.tsv" 2>/dev/null
+}
+
+sha() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum < "$1" | cut -d' ' -f1
+    else
+        echo unavailable
+    fi
+}
+
+# $1 as a JSON string (RFC 8259): `"` and `\` escaped, control bytes as \u00XX (W3, D-05). Valid
+# UTF-8 sequences pass through unchanged; ill-formed non-UTF-8 POSIX bytes become \ufffd so the
+# manifest is always valid UTF-8 JSON.
+json_str() {
+    printf '%s' "$1" | awk 'BEGIN {
+        ORS = ""
+        for (i = 1; i < 256; i++) ord[sprintf("%c", i)] = i
+        for (i = 1; i < 32; i++) esc[sprintf("%c", i)] = sprintf("\\u%04x", i)
+        esc["\\"] = "\\\\"; esc["\""] = "\\\""; esc["\t"] = "\\t"; esc["\r"] = "\\r"
+        print "\""
+    }
+    {
+        if (NR > 1) print "\\n"
+        n = length($0)
+        k = 1
+        while (k <= n) {
+            c = substr($0, k, 1)
+            b = ord[c]
+            if (b < 128) { print ((c in esc) ? esc[c] : c); k++ }
+            else if (b >= 194 && b <= 223 && k + 1 <= n) {
+                b2 = ord[substr($0, k + 1, 1)]
+                if (b2 >= 128 && b2 <= 191) { print substr($0, k, 2); k += 2 }
+                else { print "\\ufffd"; k++ }
+            } else if (b >= 224 && b <= 239 && k + 2 <= n) {
+                b2 = ord[substr($0, k + 1, 1)]; b3 = ord[substr($0, k + 2, 1)]
+                if (b2 >= 128 && b2 <= 191 && b3 >= 128 && b3 <= 191 &&
+                    !(b == 224 && b2 < 160) && !(b == 237 && b2 >= 160)) { print substr($0, k, 3); k += 3 }
+                else { print "\\ufffd"; k++ }
+            } else if (b >= 240 && b <= 244 && k + 3 <= n) {
+                b2 = ord[substr($0, k + 1, 1)]; b3 = ord[substr($0, k + 2, 1)]; b4 = ord[substr($0, k + 3, 1)]
+                if (b2 >= 128 && b2 <= 191 && b3 >= 128 && b3 <= 191 && b4 >= 128 && b4 <= 191 &&
+                    !(b == 240 && b2 < 144) && !(b == 244 && b2 >= 144)) { print substr($0, k, 4); k += 4 }
+                else { print "\\ufffd"; k++ }
+            } else { print "\\ufffd"; k++ }
+        }
+    }
+    END { print "\"" }'
+}
+
+nl='
+'
+# A path travels to the elaborator one per line, so it cannot contain a line break.
+check_path() { # WHAT PATH
+    case "$2" in
+        *"$nl"*)
+            printf '%s\n' "bagc: $1 cannot contain a line break" >&2
+            exit 2
+            ;;
+    esac
+}
+
+[ $# -gt 0 ] || usage 2
+cmd=$1
+shift
+case "$cmd" in
+    version|--version)
+        cat "$root/VERSION"
+        printf '%s\n' "compiler sha256 $(sha "$compiler")"
+        exit 0
+        ;;
+    explain)
+        [ $# -eq 1 ] || usage 2
+        code=$(printf '%s' "$1" | tr 'a-z' 'A-Z')
+        what=$(diag_field "$code" 2)
+        if [ -z "$what" ]; then
+            printf '%s\n' "bagc: no diagnostic $1" >&2
+            exit 2
+        fi
+        printf '%s\n' "$code: $what"
+        diag_field "$code" 3
+        exit 0
+        ;;
+    lsp)
+        if [ $# -gt 0 ]; then
+            printf '%s\n' "bagc: lsp takes no command-line options (configure general profile via LSP initialize initializationOptions: {\"profile\":\"general\"})" >&2
+            exit 2
+        fi
+        exec "$here/bag-lsp"
+        ;;
+    build|check) ;;
+    *) usage 2 ;;
+esac
+
+out=
+target=x86_64-linux
+prof=bounded
+alloc_budget=
+call_budget=
+allow=
+foreign=0
+emit=exe
+library=0
+libprefix=
+ffi_allow=
+stack_budget=
+opt_level=
+manifest=0
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/bagc.XXXXXX") || { printf '%s\n' "bagc: cannot make a temporary directory" >&2; exit 5; }
+partials=
+trap 'rm -rf "$tmp"; [ -z "$partials" ] || rm -f "$out.partial" "$out.manifest.json.partial"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+: > "$tmp/files"
+: > "$tmp/paths"
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -o)
+            [ "$cmd" = build ] && [ $# -ge 2 ] || usage 2
+            if [ -z "$2" ]; then
+                printf '%s\n' "bagc: -o needs a file name" >&2
+                usage 2
+            fi
+            check_path "an output path" "$2"
+            out=$2
+            shift 2
+            ;;
+        --target)
+            [ $# -ge 2 ] || usage 2
+            target=$2
+            shift 2
+            ;;
+        --profile)
+            [ $# -ge 2 ] || usage 2
+            prof=$2
+            shift 2
+            ;;
+        --allocation-budget)
+            [ $# -ge 2 ] || usage 2
+            alloc_budget=$2
+            shift 2
+            ;;
+        --call-budget)
+            [ $# -ge 2 ] || usage 2
+            call_budget=$2
+            shift 2
+            ;;
+        --host-stack)
+            printf '%s\n' "bagc: --host-stack applies to the hosted C++ compiler (bagc0) only, not packaged native bagc-general" >&2
+            exit 2
+            ;;
+        --allow)
+            [ $# -ge 2 ] || usage 2
+            for s in $(printf '%s' "$2" | tr ',' ' '); do
+                case "$s" in
+                    none) ;;
+                    files|clock|console|window) allow="$allow $s" ;;
+                    foreign) foreign=1 ;;
+                    *)
+                        printf '%s\n' "bagc: unknown host service '$s'; known: files, clock, console, window, foreign" >&2
+                        exit 2
+                        ;;
+                esac
+            done
+            shift 2
+            ;;
+        --emit)
+            [ "$cmd" = build ] && [ $# -ge 2 ] || usage 2
+            case "$2" in
+                exe|object|header) emit=$2 ;;
+                *) printf '%s\n' "bagc: --emit takes exe, object or header" >&2; exit 2 ;;
+            esac
+            shift 2
+            ;;
+        --library)
+            [ "$cmd" = build ] || usage 2
+            library=1
+            shift
+            ;;
+        --lib-prefix)
+            [ "$cmd" = build ] && [ $# -ge 2 ] || usage 2
+            c_name "--lib-prefix" "$2" 64
+            libprefix=$2
+            shift 2
+            ;;
+        --ffi-allow)
+            [ "$cmd" = build ] && [ $# -ge 2 ] || usage 2
+            case "$2" in
+                *[!A-Za-z0-9_,]*) printf '%s\n' "bagc: --ffi-allow takes comma-separated C identifiers, not '$2'" >&2; exit 2 ;;
+            esac
+            for n in $(printf '%s' "$2" | tr ',' ' '); do
+                c_name "--ffi-allow" "$n" 255
+                case ",$ffi_allow," in
+                    *",$n,"*) printf '%s\n' "bagc: --ffi-allow names $n twice" >&2; exit 2 ;;
+                esac
+                ffi_allow="$ffi_allow${ffi_allow:+,}$n"
+            done
+            [ -n "$ffi_allow" ] || { printf '%s\n' "bagc: --ffi-allow needs at least one C symbol" >&2; exit 2; }
+            shift 2
+            ;;
+        --stack-budget)
+            [ "$cmd" = build ] && [ $# -ge 2 ] || usage 2
+            stack_budget=$2
+            shift 2
+            ;;
+        -O|-O0|-O1|-O2|-O3)
+            # A8 (#148): explicit opt-in only; with no -O nothing is sent (historical header).
+            [ "$cmd" = build ] || { printf '%s\n' "bagc: -O is an option of build" >&2; usage 2; }
+            if [ "$1" = -O ]; then
+                [ $# -ge 2 ] || usage 2
+                lvl=$2
+                shift 2
+            else
+                lvl=${1#-O}
+                shift
+            fi
+            case "$lvl" in
+                0|1|2|3) opt_level=$lvl ;;
+                *) printf '%s\n' "bagc: -O takes 0, 1, 2 or 3" >&2; exit 2 ;;
+            esac
+            ;;
+        --module-path)
+            [ $# -ge 2 ] || usage 2
+            check_path "a module path" "$2"
+            printf 'path %s\n' "$2" >> "$tmp/paths"
+            shift 2
+            ;;
+        --manifest)
+            # A check writes no image, so there is nothing for a manifest to describe (W3, D-31).
+            [ "$cmd" = build ] || { printf '%s\n' "bagc: --manifest is an option of build" >&2; usage 2; }
+            manifest=1
+            shift
+            ;;
+        -*)
+            printf '%s\n' "bagc: unknown option $1" >&2
+            usage 2
+            ;;
+        *)
+            check_path "a source path" "$1"
+            printf '%s\n' "$1" >> "$tmp/files"
+            shift
+            ;;
+    esac
+done
+# A2.10 (B5, Review R2): FFI options reach the compiler only as the header lines written below.
+if [ "$foreign" = 1 ] && [ "$emit" = exe ]; then
+    printf '%s\n' "bagc: --allow foreign requires --emit object or --emit header (link the object with the C code)" >&2
+    exit 2
+fi
+if [ -n "$ffi_allow" ] && [ "$foreign" != 1 ]; then
+    printf '%s\n' "bagc: --ffi-allow requires --allow foreign" >&2
+    exit 2
+fi
+if [ "$library" = 1 ] && { [ "$emit" = exe ] || [ -z "$libprefix" ]; }; then
+    printf '%s\n' "bagc: --library requires --emit object or --emit header, and --lib-prefix" >&2
+    exit 2
+fi
+if [ -n "$opt_level" ] && [ "$emit" = header ]; then
+    printf '%s\n' "bagc: -O applies to code generation, not to --emit header" >&2
+    exit 2
+fi
+if [ "$emit" = header ] && [ "$library" != 1 ]; then
+    printf '%s\n' "bagc: --emit header requires --library" >&2
+    exit 2
+fi
+if [ -n "$libprefix" ] && [ "$emit" = exe ]; then
+    printf '%s\n' "bagc: --lib-prefix requires --emit object or --emit header" >&2
+    exit 2
+fi
+case "$target" in
+    x86_64-linux|x86_64-windows) ;;
+    *) printf '%s\n' "bagc: unknown target $target" >&2; exit 2 ;;
+esac
+case "$prof" in
+    bounded|general) ;;
+    *) printf '%s\n' "bagc: unknown profile $prof" >&2; exit 2 ;;
+esac
+is_uint_le() { # VAL MAX_STR (decimal string comparison)
+    case "$1" in
+        ""|*[!0-9]*) return 1 ;;
+    esac
+    awk -v v="$1" -v m="$2" 'BEGIN {
+        sub(/^0+/, "", v); if (v == "") v = "0"
+        if (length(v) > length(m)) exit 1
+        if (length(v) == length(m) && v > m) exit 1
+        exit 0
+    }'
+}
+if [ -n "$alloc_budget" ]; then
+    if [ "$prof" != general ]; then
+        printf '%s\n' "bagc: --allocation-budget requires --profile general" >&2
+        exit 2
+    fi
+    if ! is_uint_le "$alloc_budget" 9223372036854775807; then
+        printf '%s\n' "bagc: invalid --allocation-budget '$alloc_budget'" >&2
+        exit 2
+    fi
+fi
+if [ -n "$call_budget" ]; then
+    if [ "$prof" != general ]; then
+        printf '%s\n' "bagc: --call-budget requires --profile general" >&2
+        exit 2
+    fi
+    if ! is_uint_le "$call_budget" 2147483647; then
+        printf '%s\n' "bagc: invalid --call-budget '$call_budget'" >&2
+        exit 2
+    fi
+fi
+if [ -n "$stack_budget" ]; then
+    if [ "$library" != 1 ]; then
+        printf '%s\n' "bagc: --stack-budget requires --library" >&2
+        exit 2
+    fi
+    if ! is_uint_le "$stack_budget" 2147483647 || is_uint_le "$stack_budget" 4095; then
+        printf '%s\n' "bagc: invalid --stack-budget '$stack_budget' (expected 4096..2147483647)" >&2
+        exit 2
+    fi
+fi
+compiler_name=bagc-native
+if [ "$prof" = general ]; then
+    compiler=$here/bagc-general
+    compiler_name=bagc-general
+    if [ ! -f "$compiler" ] || [ ! -x "$compiler" ]; then
+        printf '%s\n' "bagc: missing or non-executable general compiler: $compiler" >&2
+        exit 5
+    fi
+fi
+[ -s "$tmp/files" ] || usage 2
+first=$(head -n 1 < "$tmp/files")
+if [ "$cmd" = build ] && [ -n "$out" ] && [ -d "$out" ]; then
+    printf '%s\n' "bagc: cannot write $out: it is a directory" >&2
+    exit 5
+fi
+
+# The services in their fixed order.
+ordered=
+for s in files clock console window; do
+    case " $allow " in
+        *" $s "*) ordered="$ordered $s" ;;
+    esac
+done
+
+# The header lines in the order bagc-native reads them (selfhost/drivers/native.bag main): target,
+# then the profile (and optional budget/calls lines), then the services (W3 D-01, W8 D-15).
+{
+    printf 'target %s\n' "$target"
+    [ "$prof" != general ] || printf 'profile general\n'
+    [ -z "$alloc_budget" ] || printf 'budget %s\n' "$alloc_budget"
+    [ -z "$call_budget" ] || printf 'calls %s\n' "$call_budget"
+    if [ "$foreign" = 1 ]; then
+        printf 'allow%s foreign\n' "$ordered"
+    else
+        [ -z "$ordered" ] || printf 'allow%s\n' "$ordered"
+    fi
+    [ "$emit" != object ] || printf 'output object\n'
+    [ "$emit" != header ] || printf 'output header\n'
+    [ "$library" != 1 ] || printf 'library\n'
+    [ -z "$libprefix" ] || printf 'libprefix %s\n' "$libprefix"
+    [ -z "$ffi_allow" ] || printf 'ffi-allow %s\n' "$ffi_allow"
+    [ -z "$stack_budget" ] || printf 'stackbudget %s\n' "$stack_budget"
+    [ "$opt_level" != 0 ] || printf 'optimize none\n'
+    [ "$opt_level" != 1 ] || printf 'optimize reach\noptreport\n'
+    [ "$opt_level" != 2 ] || printf 'optimize scalar\noptreport\n'
+    [ "$opt_level" != 3 ] || printf 'optimize backend\noptreport\n'
+} > "$tmp/in"
+: > "$tmp/source"
+: > "$tmp/map"
+line=1
+# The map has one line per file: its first line in the source, its line count, the position of the
+# end of the file in its own terms, and the file's name, last, since a name may contain a tab.
+add_source() { # FILE: appends it to the source, and to the map of lines to files
+    if [ ! -r "$1" ] || [ -d "$1" ]; then
+        printf '%s\n' "bagc: cannot read $1" >&2
+        exit 2
+    fi
+    cat < "$1" >> "$tmp/source" || { printf '%s\n' "bagc: cannot read $1" >&2; exit 2; }
+    # A last line without LF gets one, so that the next file starts on a new line. The compiler then
+    # places the end of the file after that LF; in the file's own terms it is after the last byte.
+    if [ -s "$1" ] && [ -n "$(tail -c 1 < "$1" | tr -d '\000')" ]; then
+        printf '\n' >> "$tmp/source"
+        n=$(($(wc -l < "$1") + 1))
+        eof="$n	$(($(tail -n 1 < "$1" | wc -c) + 1))"
+    else
+        n=$(wc -l < "$1")
+        eof="$((n + 1))	1"
+    fi
+    printf '%s\t%s\t%s\t%s\n' "$line" "$n" "$eof" "$1" >> "$tmp/map"
+    line=$((line + n))
+}
+while IFS= read -r f; do
+    add_source "$f"
+done < "$tmp/files"
+
+# Modules (docs/COMPOSITION.md): the entry file, or the concatenation, elaborated to the flat text. With
+# no module syntax the map is empty, and the source goes on as it is. The search list is the first
+# file's directory, then --module-path, then lib/.
+entry=$tmp/source
+[ "$(wc -l < "$tmp/files")" != 1 ] || entry=$first
+case "$first" in
+    */*) dir=${first%/*}/ ;;
+    *) dir= ;;
+esac
+directives() { # flat|map
+    printf '%s\n' "$1"
+    [ "$prof" != general ] || printf 'profile general\n'
+    printf 'root %s\n' "$dir"
+    cat "$tmp/paths"
+    printf 'path %s\nentry %s\n' "$root/lib" "$entry"
+}
+
+report() { # CODE LINE COL FILE: prints the diagnostic, with the source line
+    code=$1
+    localline=$2
+    col=$3
+    name=$4
+    what=$(diag_field "$code" 2)
+    [ -n "$what" ] || what="see the diagnostics guide"
+    printf '%s\n' "${name:-<input>}:${localline:-$l}:$col: error $code: $what" >&2
+    if [ -n "$name" ] && [ -f "$name" ] && [ -r "$name" ]; then
+        awk -v n="$localline" -v c="$col" 'NR == n {
+            sub(/\r$/, "");
+            print "    " $0;
+            p = "";
+            for (k = 1; k < c && k <= length($0); k++) p = p ((substr($0, k, 1) == "\t") ? "\t" : " ");
+            print "    " p "^";
+            exit
+        }' < "$name" >&2
+    fi
+    hint=$(diag_field "$code" 3)
+    [ -z "$hint" ] || printf '%s\n' "  hint: $hint" >&2
+    exit 1
+}
+
+# The file, line and column of a position in the concatenation. The end of the last file lies just
+# past its lines, and is reported where it is in that file (W3, D-43).
+report_in_source() { # CODE LINE COL [MAP]
+    placed=$(awk -F '\t' -v l="$2" -v c="$3" '
+        { name = $0; sub(/^[^\t]*\t[^\t]*\t[^\t]*\t[^\t]*\t/, "", name) }
+        l >= $1 && l < $1 + $2 { print (l - $1 + 1) "\t" c "\t" name; found = 1; exit }
+        { last = (l == $1 + $2 && c == 1) ? ($3 "\t" $4 "\t" name) : "" }
+        END { if (!found && last != "") print last }' < "${4:-$tmp/map}")
+    if [ -z "$placed" ]; then
+        report "$1" "$2" "$3" ""
+    fi
+    pl=${placed%%	*}
+    rest=${placed#*	}
+    pc=${rest%%	*}
+    report "$1" "$pl" "$pc" "${rest#*	}"
+}
+
+directives map > "$tmp/d"
+"$elaborator" < "$tmp/d" > "$tmp/mmap" 2> "$tmp/err"
+rc=$?
+if [ "$rc" = 1 ]; then
+    read -r code pos module < "$tmp/mmap"
+    # Exit status 1 without a coded diagnostic is an elaborator failure, not a diagnostic (CI-R3 F-SPEC12-02).
+    case "$code ${pos:-}" in
+        [LPTM][0-9][0-9][0-9]\ [0-9]*:[0-9]*) ;;
+        *)
+            printf '%s\n' "bagc: the module elaborator failed, exit status $rc" >&2
+            cat "$tmp/err" >&2
+            exit 5
+            ;;
+    esac
+    l=${pos%:*}
+    col=${pos#*:}
+    [ -n "${module:-}" ] || report_in_source "$code" "$l" "$col"
+    # A module's file: the first regular file in the search list, as the elaborator found it. One
+    # search root per line, so a root may contain spaces (W3, D-04), and a directory of the module's
+    # name is not its file (W3, D-25).
+    rel=$(printf '%s' "$module" | awk '{ gsub(/::/, "/"); print }').bag
+    { printf '%s\n' "$dir"; sed 's/^path //' < "$tmp/paths"; printf '%s\n' "$root/lib/"; } > "$tmp/search"
+    found=
+    while IFS= read -r d; do
+        case "$d" in
+            ""|*/) try=$d$rel ;;
+            *) try=$d/$rel ;;
+        esac
+        if [ -f "$try" ] && [ -r "$try" ]; then
+            found=$try
+            break
+        fi
+    done < "$tmp/search"
+    report "$code" "$l" "$col" "${found:-$rel}"
+elif [ "$rc" = 4 ]; then
+    cat "$tmp/err" >&2
+    exit 4
+elif [ "$rc" != 0 ]; then
+    printf '%s\n' "bagc: the module elaborator failed, exit status $rc" >&2
+    cat "$tmp/err" >&2
+    exit 5
+fi
+modules=0
+flatlines=0
+if [ -s "$tmp/mmap" ]; then
+    modules=1
+    directives flat > "$tmp/d"
+    "$elaborator" < "$tmp/d" > "$tmp/flat" 2> "$tmp/err"
+    frc=$?
+    if [ "$frc" = 4 ]; then
+        cat "$tmp/err" >&2
+        exit 4
+    elif [ "$frc" != 0 ]; then
+        printf '%s\n' "bagc: the module elaborator failed" >&2
+        cat "$tmp/err" >&2
+        exit 5
+    fi
+    cp "$tmp/source" "$tmp/user"
+    cp "$tmp/flat" "$tmp/source"
+    # The user's files are behind the flat text now: the map goes on with the library files only.
+    mv "$tmp/map" "$tmp/usermap"
+    : > "$tmp/map"
+    flatlines=$(wc -l < "$tmp/flat")
+    line=$((flatlines + 1))
+fi
+
+# The library sources, after the program.
+if [ -n "$ordered" ]; then
+    add_source "$root/lib/sys/00-sys.bag"
+    for s in $ordered; do
+        add_source "$root/lib/sys/$s.bag"
+    done
+fi
+# The compiler reads its optional header lines before the source. A source that begins with one
+# would stand in for a command-line option, so it is refused (Review R2; tools/b9/bagc_native.py).
+case "$(head -n 1 < "$tmp/source")" in
+    "profile general"|"output object"|"output header"|"library"|"faultinject"|"optreport"|"budget "*|"calls "*|"allow "*|"libprefix "*|"ffi-allow "*|"stackbudget "*|"optimize "*)
+        printf '%s\n' "bagc: native compiler options belong on the command line, outside the source file" >&2
+        exit 2
+        ;;
+esac
+cat "$tmp/source" >> "$tmp/in"
+
+"$compiler" < "$tmp/in" > "$tmp/out" 2> "$tmp/err"
+rc=$?
+if [ "$rc" = 1 ] && [ "$(wc -c < "$tmp/out")" -lt 40 ] && grep -Eq '^[LPTF][0-9]{3} [0-9]+:[0-9]+$' "$tmp/out"; then
+    read -r code pos < "$tmp/out"
+    l=${pos%:*}
+    col=${pos#*:}
+    if [ "$modules" = 1 ] && [ "$l" -le "$flatlines" ]; then
+        # The flat text's position, back through the elaborator's map, whose `file` lines end with
+        # the whole path (W3, D-04).
+        placed=$(awk -v l="$l" -v c="$col" '
+            $1 == "file" { p = $0; sub(/^file [^ ]* [^ ]* /, "", p); path[$2] = p; next }
+            { split($1, f, ":"); if (f[1] + 0 > l || (f[1] + 0 == l && f[2] + 0 > c)) exit; fl = f[1]; fc = f[2]; idx = $2; split($3, s, ":"); sl = s[1]; sc = s[2] }
+            END { print (sl + l - fl) "\t" ((fl + 0 == l + 0) ? sc + c - fc : c) "\t" path[idx] }' < "$tmp/mmap")
+        ml=${placed%%	*}
+        rest=${placed#*	}
+        mc=${rest%%	*}
+        name=${rest#*	}
+        if [ "$name" = "$tmp/source" ]; then
+            report_in_source "$code" "$ml" "$mc" "$tmp/usermap"
+        fi
+        report "$code" "$ml" "$mc" "$name"
+    fi
+    if [ "$modules" = 1 ] && [ "$l" = $((flatlines + 1)) ] && [ "$col" = 1 ] && [ ! -s "$tmp/map" ]; then
+        # The end of the flat text, which ends with LF, with no library after it: the end of the root,
+        # which is last, where it is in the user's files (MODULES 5.2, 7.3; W4, D-23).
+        endline=$(awk -F '\t' 'END { print $1 + $2 }' < "$tmp/usermap")
+        report_in_source "$code" "$endline" 1 "$tmp/usermap"
+    fi
+    report_in_source "$code" "$l" "$col"
+fi
+if [ "$rc" = 4 ] || { [ "$rc" = 1 ] && [ "$(tail -n 1 "$tmp/err")" = "return 4" ] && grep -Eq '^bag native: host resource exhausted:' "$tmp/err"; }; then
+    grep -v '^return 4$' "$tmp/err" >&2 || cat "$tmp/err" >&2
+    exit 4
+fi
+if [ "$rc" != 0 ] || [ "$(tail -n 1 "$tmp/err")" != "return 0" ]; then
+    printf '%s\n' "bagc: the compiler failed, exit status $rc" >&2
+    cat "$tmp/err" >&2
+    exit 5
+fi
+# A8 Phase II/III (O-06): verify authoritative optimization-pass summaries for -O1/-O2/-O3.
+opt_reach_sum=
+opt_scalar_sum=
+opt_backend_sum=
+if [ "$opt_level" = 1 ] || [ "$opt_level" = 2 ] || [ "$opt_level" = 3 ]; then
+    rcnt=$(grep -c '^opt pass reach ' "$tmp/err" || true)
+    scnt=$(grep -c '^opt pass scalar ' "$tmp/err" || true)
+    bcnt=$(grep -c '^opt pass backend ' "$tmp/err" || true)
+    if [ "$rcnt" != 1 ]; then
+        printf '%s\n' "bagc: missing or duplicate reach pass summary for -O$opt_level; output refused" >&2
+        exit 5
+    fi
+    opt_reach_sum=$(grep '^opt pass reach ' "$tmp/err")
+    if [ "$opt_level" = 1 ] && { [ "$scnt" != 0 ] || [ "$bcnt" != 0 ]; }; then
+        printf '%s\n' "bagc: unexpected scalar/backend pass summary for -O1; output refused" >&2
+        exit 5
+    fi
+    if [ "$opt_level" = 2 ] || [ "$opt_level" = 3 ]; then
+        if [ "$scnt" != 1 ]; then
+            printf '%s\n' "bagc: missing or duplicate scalar pass summary for -O$opt_level; output refused" >&2
+            exit 5
+        fi
+        opt_scalar_sum=$(grep '^opt pass scalar ' "$tmp/err")
+        case "$opt_scalar_sum" in
+            "opt pass scalar requested 62 executed 62 "*) ;;
+            *)
+                printf '%s\n' "bagc: scalar pass execution mismatch for -O$opt_level; output refused" >&2
+                exit 5
+                ;;
+        esac
+    fi
+    if [ "$opt_level" = 2 ] && [ "$bcnt" != 0 ]; then
+        printf '%s\n' "bagc: unexpected backend pass summary for -O2; output refused" >&2
+        exit 5
+    fi
+    if [ "$opt_level" = 3 ]; then
+        if [ "$bcnt" != 1 ]; then
+            printf '%s\n' "bagc: missing or duplicate backend pass summary for -O3; output refused" >&2
+            exit 5
+        fi
+        opt_backend_sum=$(grep '^opt pass backend ' "$tmp/err")
+        case "$opt_backend_sum" in
+            "opt pass backend mask 2047 "*) ;;
+            *)
+                printf '%s\n' "bagc: backend pass execution mismatch for -O3; output refused" >&2
+                exit 5
+                ;;
+        esac
+    fi
+fi
+if [ "$cmd" = check ]; then
+    echo ok
+    exit 0
+fi
+if [ -z "$out" ]; then
+    out=${first##*/}
+    out=${out%.bag}
+    case "$emit:$target" in
+        exe:x86_64-windows) out=$out.exe ;;
+        object:x86_64-windows) out=$out.obj ;;
+        object:*) out=$out.o ;;
+        header:*) out=$out.h ;;
+    esac
+fi
+case "$out" in
+    -*) out=./$out ;;  # not an option of cp, chmod, mv or rm
+esac
+if [ -d "$out" ]; then
+    printf '%s\n' "bagc: cannot write $out: it is a directory" >&2
+    exit 5
+fi
+cant_write() {
+    printf '%s\n' "bagc: cannot write $1" >&2
+    exit 5
+}
+# Both files are written beside their targets first and renamed only when both are complete, so a
+# failed build leaves neither a partial image nor a manifest of an image that was not written. An
+# existing OUT is left as it was (W3, D-31).
+partials=1
+rm -f "$out.partial" "$out.manifest.json.partial"
+mode=755
+[ "$emit" = exe ] || mode=644
+{ cp "$tmp/out" "$out.partial" && chmod "$mode" "$out.partial"; } 2>/dev/null || cant_write "$out"
+if [ "$manifest" = 1 ]; then
+    list=
+    for s in $ordered; do
+        list="$list${list:+, }\"$s\""
+    done
+    # The files the command line named, each hashed from the file itself (W3, D-29).
+    inputs=
+    while IFS= read -r f; do
+        inputs="$inputs${inputs:+,$nl}    {\"path\": $(json_str "$f"), \"sha256\": \"$(sha "$f")\"}"
+    done < "$tmp/files"
+    mods=
+    if [ "$modules" = 1 ]; then
+        # The elaborator's `file IDX NAME PATH` lines. With several files the root is their
+        # concatenation, which no file holds: its path is null and its hash is the concatenation's.
+        while IFS= read -r ml; do
+            case "$ml" in
+                "file "*) ;;
+                *) continue ;;
+            esac
+            rest=${ml#file }
+            rest=${rest#* }
+            m=${rest%% *}
+            p=${rest#* }
+            if [ "$p" = "$tmp/source" ]; then
+                row="{\"module\": $(json_str "$m"), \"path\": null, \"sha256\": \"$(sha "$tmp/user")\"}"
+            else
+                row="{\"module\": $(json_str "$m"), \"path\": $(json_str "$p"), \"sha256\": \"$(sha "$p")\"}"
+            fi
+            mods="$mods${mods:+,$nl}    $row"
+        done < "$tmp/mmap"
+    fi
+    {
+        [ "$foreign" != 1 ] || list="$list${list:+, }\"foreign\""
+        printf '{\n  "target": "%s",\n  "profile": "%s",\n  "allow": [%s],\n' "$target" "$prof" "$list"
+        if [ "$emit" != exe ]; then
+            printf '  "emit": "%s",\n  "abi_version": "0x000100A2",\n  "library": %s,\n  "fault_injection": false,\n' "$emit" "$( [ "$library" = 1 ] && echo true || echo false )"
+            [ -z "$libprefix" ] || printf '  "lib_prefix": "%s",\n' "$libprefix"
+            [ -z "$ffi_allow" ] || printf '  "ffi_allow": ["%s"],\n' "$(printf '%s' "$ffi_allow" | sed 's/,/", "/g')"
+            [ -z "$stack_budget" ] || printf '  "host_stack_budget_bytes": %s,\n' "$stack_budget"
+            [ "$foreign" != 1 ] || printf '  "foreign_effects": true,\n  "foreign_effects_disclosure": "trusted_foreign_c_unsandboxed",\n'
+        fi
+        [ "$opt_level" != 0 ] || printf '  "optimization": {"level": "O0", "passes": []},\n'
+        [ "$opt_level" != 1 ] || printf '  "optimization": {"level": "O1", "passes": ["reach"], "summary": %s},\n' "$(json_str "$opt_reach_sum")"
+        [ "$opt_level" != 2 ] || printf '  "optimization": {"level": "O2", "passes": ["reach", "constfold", "prop", "cse", "dce", "cfg"], "summary": %s, "scalar_summary": %s},\n' "$(json_str "$opt_reach_sum")" "$(json_str "$opt_scalar_sum")"
+        [ "$opt_level" != 3 ] || printf '  "optimization": {"level": "O3", "passes": ["reach", "constfold", "prop", "cse", "dce", "cfg", "compact", "regalloc", "imm", "cmpbr", "peep"], "summary": %s, "scalar_summary": %s, "backend_summary": %s},\n' "$(json_str "$opt_reach_sum")" "$(json_str "$opt_scalar_sum")" "$(json_str "$opt_backend_sum")"
+        printf '  "inputs": [\n%s\n  ],\n' "$inputs"
+        [ -z "$mods" ] || printf '  "modules": [\n%s\n  ],\n' "$mods"
+        printf '  "source_sha256": "%s",\n  "compiler_sha256": "%s",\n  "output_sha256": "%s",\n' "$(sha "$tmp/source")" "$(sha "$compiler")" "$(sha "$tmp/out")"
+        printf '  "processes_started": ["bagc-modules", "%s"],\n  "c_compiler": null,\n  "assembler": null,\n  "linker": null\n}\n' "$compiler_name"
+    } 2>/dev/null > "$out.manifest.json.partial" || cant_write "$out.manifest.json"
+fi
+mv -f "$out.partial" "$out" 2>/dev/null || cant_write "$out"
+if [ "$manifest" = 1 ]; then
+    mv -f "$out.manifest.json.partial" "$out.manifest.json" 2>/dev/null || cant_write "$out.manifest.json"
+else
+    rm -f "$out.manifest.json" 2>/dev/null || true
+fi
+partials=
+exit 0

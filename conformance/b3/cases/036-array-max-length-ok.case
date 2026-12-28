@@ -1,0 +1,5 @@
+// case: b3-036
+// expect: return 65536
+// spec: B3-CORE §4.5
+// ---
+fn main() -> i64 { let a: [65536]u8 = [0; 65536]; return len(a); }

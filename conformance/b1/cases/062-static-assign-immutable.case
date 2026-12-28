@@ -1,0 +1,9 @@
+// case: b1-062
+// expect: reject T004
+// spec: §6.2
+// ---
+fn main() -> i64 {
+    let x = 1;
+    x = 2;
+    return x;
+}

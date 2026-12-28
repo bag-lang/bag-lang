@@ -1,0 +1,5 @@
+// case: b3-035
+// expect: reject T018
+// spec: B3-CORE §4.5
+// ---
+fn main() -> i64 { let a = [0; 65537]; return 0; }

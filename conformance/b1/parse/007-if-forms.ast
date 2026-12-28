@@ -1,0 +1,1 @@
+(fn f ((n i64)) i64 (block (if (> n 0) (block (return 1))) (if (== n 0) (block (return 0)) (if (< n (neg 9)) (block (return 9)) (block (block (return 2)))))))

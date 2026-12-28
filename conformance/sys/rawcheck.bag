@@ -1,0 +1,31 @@
+// B-03 console lifecycle (ADR-0028 §7), built with --allow console,clock and
+// run with a terminal (Linux pty) or console (Windows) on stdin by
+// tools/io/sys_conformance.py. It sets raw mode, says "R", then echoes the
+// bytes it polls until one of them ends the run:
+//   q  return 0          t  trap DIV_ZERO       x  console_raw(false), return 5
+//   w  write "w" and keep going (with stdout closed by the peer: exit 4 at the next poll)
+// The peer checks that the console mode is restored after each kind of exit.
+fn main() -> i64 {
+    let r: i64 = console_raw(true) else e { write_stdout("E\n"); return 2; }
+    write_stdout("R\n");
+    let mut b: [16]u8 = [0; 16];
+    loop {
+        let k: i64 = console_poll(mut b[..]) else e2 { return 3; }
+        let mut j: i64 = 0;
+        while j < k {
+            let c: u8 = b[j];
+            write_stdout(b[j..j + 1]);
+            if c == 'q' { return r; }
+            if c == 't' {
+                let z: i64 = 0;
+                return 1 / z;
+            }
+            if c == 'x' {
+                let r2: i64 = console_raw(false) else e3 { return 4; }
+                return 5 + r2;
+            }
+            j = j + 1;
+        }
+        sleep_until_ns(clock_ns() + 1000000);
+    }
+}

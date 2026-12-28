@@ -1,0 +1,5 @@
+// case: b3-107
+// expect: trap OVERFLOW
+// spec: B3-CORE §7.2: i evaluated first
+// ---
+fn main() -> i64 { let mut a = [1, 2]; let z = 0; a[9223372036854775807 + 1] = 1 / z; return 0; }

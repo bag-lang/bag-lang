@@ -1,0 +1,8 @@
+// case: b302-074
+// expect: reject T009
+// spec: B3-02 §5.7
+// why: main cannot have an owned result
+// ---
+fn main() -> own []u8 {
+    return main();
+}

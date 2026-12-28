@@ -1,0 +1,21 @@
+// Fixed arrays live in one function; slices view them for the length of a call.
+fn sum(xs: []i64) -> i64 {
+    let mut s: i64 = 0;
+    for i in 0..len(xs) { s = s + xs[i]; }
+    return s;
+}
+
+fn fill_squares(xs: []mut i64) -> i64 {
+    for i in 0..len(xs) { xs[i] = i * i; }
+    return len(xs);
+}
+
+fn main() -> i64 {
+    let mut a: [8]i64 = [0; 8];
+    fill_squares(mut a[..]);                // 0 1 4 9 16 25 36 49
+    if sum(a[..]) != 140 { return 1; }
+    if sum(a[2..4]) != 13 { return 2; }     // 4 + 9: lo included, hi not
+    if sum(a[3..3]) != 0 { return 3; }      // an empty view is fine
+    write_stdout("next line traps BOUNDS\n");
+    return a[8];                            // the last index is 7
+}

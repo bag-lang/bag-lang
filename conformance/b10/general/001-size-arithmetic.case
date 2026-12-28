@@ -1,0 +1,13 @@
+// case: b10-general-size-arithmetic
+// expect: return 42
+// profile: general
+// spec: proposed ADR-0026; docs/spec/B10-GENERAL.md
+// why: exact add, sub, mul, div, rem and order on size
+// ---
+fn main() -> i64 {
+    let a: size = 40;
+    let b: size = a + 2 * 3 - 4;
+    if b != 42 || b < a || !(b >= 42) { return 0; }
+    let q: size = (b * 10) / 7 + b % 5 - 2;
+    return q as i64 - 18;
+}

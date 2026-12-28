@@ -1,0 +1,9 @@
+fn a() -> i64 {
+    return (1 + 2) * 3;
+}
+fn b() -> bool {
+    return (x < y) == z;
+}
+fn c() -> i64 {
+    return ((((7))));
+}

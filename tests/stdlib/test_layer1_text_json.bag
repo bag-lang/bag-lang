@@ -1,0 +1,136 @@
+use std::bytes;
+use std::text;
+use std::utf8;
+use std::hash;
+use std::json;
+
+fn check_trim(s: []u8) -> bool {
+    let sp: bytes::Span = text::trim_ascii(s[..]);
+    return bytes::equal(s[sp.start..sp.end], "hello");
+}
+
+fn test_text() -> i64 {
+    if !text::equal_ignore_ascii_case("BagLang", "baglang") { return 1; }
+    if !check_trim("  \t hello \r\n ") { return 2; }
+    let mut parts: [4]bytes::Span = [bytes::Span { start: 0, end: 0 }; 4];
+    let n: i64 = text::split_byte("a,bb,,c", ',', mut parts[..]) else e { return 3; }
+    if n != 4 || parts[1].end - parts[1].start != 2 || parts[2].end - parts[2].start != 0 { return 4; }
+    let mut small: [2]bytes::Span = [bytes::Span { start: 0, end: 0 }; 2];
+    let _fail: i64 = text::split_byte("a,b,c", ',', mut small[..]) else e {
+        if e != text::TextErr.CAPACITY { return 5; }
+        let mut buf: [32]u8 = [0; 32];
+        let st0: bytes::BufState = bytes::buf_init(32) else e2 { return 6; }
+        let st1: bytes::BufState = text::buf_append_i64(st0, mut buf[..], -42) else e2 { return 7; }
+        let st2: bytes::BufState = text::buf_append_json_escaped(st1, mut buf[..], "a\"b\nc") else e2 { return 8; }
+        if !bytes::equal(buf[0..st2.used], "-42a\\\"b\\nc") { return 9; }
+        return 0;
+    }
+    return 10;
+}
+
+fn check_lines(doc: []u8) -> i64 {
+    let mut starts: [4]i64 = [0; 4];
+    let nl: i64 = utf8::build_line_starts(doc[..], mut starts[..]) else e2 { return 113; }
+    if nl != 3 || starts[0] != 0 || starts[1] != 7 || starts[2] != 14 { return 114; }
+    let l1: i64 = utf8::offset_to_line(starts[..], nl, 10) else e2 { return 115; }
+    if l1 != 1 { return 116; }
+    let sp0: bytes::Span = utf8::line_span(doc[..], starts[..], nl, 0, true) else e2 { return 117; }
+    if !bytes::equal(doc[sp0.start..sp0.end], "first") { return 118; }
+    return 0;
+}
+
+fn test_utf8() -> i64 {
+    let mut s: [10]u8 = [65, 195, 169, 226, 130, 172, 240, 159, 152, 128];
+    if !utf8::validate(s[..]) { return 101; }
+    let u16l: i64 = utf8::utf16_len(s[..]) else e { return 102; }
+    if u16l != 5 { return 103; }
+    let col: i64 = utf8::byte_to_utf16_col(s[..], 6) else e { return 104; }
+    if col != 3 { return 105; }
+    let boff: i64 = utf8::utf16_col_to_byte(s[..], 5) else e { return 106; }
+    if boff != 10 { return 107; }
+    let _mid: i64 = utf8::utf16_col_to_byte(s[..], 4) else e {
+        if e != utf8::Utf8Err.NOT_BOUNDARY { return 108; }
+        let overlong: [2]u8 = [192, 128];
+        if utf8::validate(overlong[..]) { return 109; }
+        let surr: [3]u8 = [237, 160, 128];
+        if utf8::validate(surr[..]) { return 110; }
+        let mut enc: [4]u8 = [0; 4];
+        let ew: i64 = utf8::encode_scalar(128512, mut enc[..], 0) else e2 { return 111; }
+        if ew != 4 || !bytes::equal(enc[..], s[6..10]) { return 112; }
+        return check_lines("first\r\nsecond\nthird");
+    }
+    return 119;
+}
+
+fn test_hash() -> i64 {
+    let mut hex: [64]u8 = [0; 64];
+    let _n1: i64 = hash::sha256_hex("", mut hex[..]) else e { return 201; }
+    if !bytes::equal(hex[..], "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855") { return 202; }
+    let _n2: i64 = hash::sha256_hex("abc", mut hex[..]) else e { return 203; }
+    if !bytes::equal(hex[..], "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") { return 204; }
+    if hash::adler32("Wikipedia") != 300286872 { return 205; }
+    if hash::fnv1a_64("") != 14695981039346656037 { return 206; }
+    if hash::fnv1a_64("foobar") != 9625390261332436968 { return 207; }
+    let h1: u64 = hash::fnv1a_64_update(hash::fnv1a_64_init(), "foo");
+    let h2: u64 = hash::fnv1a_64_update(h1, "bar");
+    if h2 != 9625390261332436968 { return 208; }
+    return 0;
+}
+
+fn check_json_doc(doc: []u8) -> i64 {
+    let mut toks: [32]json::Token = [json::Token { kind: json::TokKind.NULL, start: 0, end: 0, parent: -1, count: 0, next_sibling: 0 }; 32];
+    let nt: i64 = json::parse(doc[..], mut toks[..], 16) else e { return 301; }
+    if nt != 8 { return 302; }
+    let bi: i64 = json::object_find(doc[..], toks[..], nt, 0, "b") else e { return 303; }
+    let mut ubuf: [32]u8 = [0; 32];
+    let ulen: i64 = json::unescape_string(doc[..], toks[bi], mut ubuf[..]) else e { return 304; }
+    if ulen != 7 || ubuf[0] != 'h' || ubuf[2] != '\n' || ubuf[3] != 240 || ubuf[6] != 128 { return 305; }
+    // Regression: failure-atomic unescape_string when output buffer is 1 byte short
+    let mut short_out: [6]u8 = ['Q', 'Q', 'Q', 'Q', 'Q', 'Q'];
+    let _us: i64 = json::unescape_string(doc[..], toks[bi], mut short_out[..]) else e_cap {
+        if e_cap != json::JsonErr.CAPACITY || short_out[0] != 'Q' { return 320; }
+        return 0;
+    }
+    return 321;
+}
+
+fn test_json() -> i64 {
+    let rc: i64 = check_json_doc("{\"a\": [1, true, null], \"b\": \"hi\\n\\uD83D\\uDE00\"}");
+    if rc != 0 { return rc; }
+    let mut toks: [32]json::Token = [json::Token { kind: json::TokKind.NULL, start: 0, end: 0, parent: -1, count: 0, next_sibling: 0 }; 32];
+    let _dl: i64 = json::parse("[[[]]]", mut toks[..], 2) else e {
+        if e != json::JsonErr.DEPTH_LIMIT { return 306; }
+        let _dl_obj: i64 = json::parse("{\"a\":{\"b\":{\"c\":1}}}", mut toks[..], 2) else e_obj {
+            if e_obj != json::JsonErr.DEPTH_LIMIT { return 318; }
+        let _td: i64 = json::parse("123 456", mut toks[..], 4) else e2 {
+            if e2 != json::JsonErr.TRAILING_DATA { return 307; }
+            let mut wbuf: [64]u8 = [0; 64];
+            let w0: json::WriterState = json::writer_init(64) else e3 { return 308; }
+            let w1: json::WriterState = json::write_obj_start(w0, mut wbuf[..]) else e3 { return 309; }
+            let w2: json::WriterState = json::write_key(w1, mut wbuf[..], "x") else e3 { return 310; }
+            let w3: json::WriterState = json::write_i64(w2, mut wbuf[..], -7) else e3 { return 311; }
+            let w4: json::WriterState = json::write_key(w3, mut wbuf[..], "ok") else e3 { return 312; }
+            let w5: json::WriterState = json::write_bool(w4, mut wbuf[..], true) else e3 { return 313; }
+            let w6: json::WriterState = json::write_obj_end(w5, mut wbuf[..]) else e3 { return 314; }
+            if !bytes::equal(wbuf[0..w6.used], "{\"x\":-7,\"ok\":true}") { return 315; }
+            return 0;
+        }
+        return 316;
+        }
+        return 319;
+    }
+    return 317;
+}
+
+fn main() -> i64 {
+    let r1: i64 = test_text();
+    if r1 != 0 { return r1; }
+    let r2: i64 = test_utf8();
+    if r2 != 0 { return r2; }
+    let r3: i64 = test_hash();
+    if r3 != 0 { return r3; }
+    let r4: i64 = test_json();
+    if r4 != 0 { return r4; }
+    write_stdout("LAYER1_TEXT_JSON PASS\n");
+    return 0;
+}

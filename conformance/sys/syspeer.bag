@@ -1,0 +1,162 @@
+// B-03 host-service conformance peer (B8-CORE §4.9, ADR-0028), built with
+// --allow files,clock,console and driven by tools/io/sys_conformance.py.
+// Commands on standard input (integers little-endian); each answer is one
+// line on stdout, "<op> <value>" or "<op> E<category>", plus any bytes read:
+//
+//   'S' p           file_size(p)
+//   'R' p o:8 n:4   file_read(p, o, buf[0..n]) (n <= 65536): the line, then the bytes;
+//                   o is a sign byte (1: negative; 2: INT64_MAX minus the magnitude) and a 7-byte magnitude
+//   'M' p m:1       sys_file_write(p, "x", m), the primitive itself: "M <result>" (-k: category k)
+//   'W' p m:1 n:4 b file_write(p, b, mode m: 0 CREATE_NEW 1 REPLACE 2 APPEND)
+//   'C'             "C 1" if clock_ns() is non-decreasing over two readings
+//   'L' ms:4        sleep_until_ns(now + ms ms): "L 1" if clock_ns() then has reached it
+//   'K' on:1        console_raw(on != 0)
+//   'P' n:1         console_poll(buf[0..n]): the line, then the bytes
+//   'T'             trap DIV_ZERO       'X'  return 7       end of input: return 0
+//
+// A path p is a length (2 bytes) and its bytes.
+
+fn read_n(buf: []mut u8, n: i64) -> bool {
+    return read_stdin(mut buf[0..n]) == n;
+}
+
+fn le(b: []u8, n: i64) -> i64 {
+    let mut v: i64 = 0;
+    let mut k: i64 = n - 1;
+    while k >= 0 {
+        v = v * 256 + (b[k] as i64);
+        k = k - 1;
+    }
+    return v;
+}
+
+fn put_dec(v: i64) -> i64 {
+    let mut d: [20]u8 = [0; 20];
+    let mut n: i64 = 0;
+    let mut x: i64 = v;
+    if x < 0 {
+        write_stdout("-");
+        x = 0 - x;
+    }
+    loop {
+        d[19 - n] = (48 + x % 10) as u8;
+        n = n + 1;
+        x = x / 10;
+        if x == 0 { break; }
+    }
+    write_stdout(d[20 - n..20]);
+    return 0;
+}
+
+fn cat(e: Sys) -> i64 {
+    match e {
+        Sys.NOT_FOUND => { return 1; }
+        Sys.DENIED => { return 2; }
+        Sys.EXISTS => { return 3; }
+        Sys.INVALID => { return 4; }
+        Sys.LIMIT => { return 5; }
+        Sys.NO_SPACE => { return 6; }
+        Sys.BROKEN => { return 7; }
+        Sys.UNSUPPORTED => { return 8; }
+        Sys.IO => { return 9; }
+    }
+}
+
+fn answer(op: []u8, v: i64) -> i64 {
+    write_stdout(op[..]);
+    write_stdout(" ");
+    put_dec(v);
+    write_stdout("\n");
+    return 0;
+}
+
+fn fail_line(op: []u8, e: Sys) -> i64 {
+    write_stdout(op[..]);
+    write_stdout(" E");
+    put_dec(cat(e));
+    write_stdout("\n");
+    return 0;
+}
+
+fn main() -> i64 {
+    let mut buf: own []u8 = alloc [0; 65536] else e0 { return 98; }
+    let mut path: [8192]u8 = [0; 8192];
+    let mut h: [16]u8 = [0; 16];
+    let mut c: [1]u8 = [0];
+    loop {
+        if read_stdin(mut c[..]) == 0 { break; }
+        let op: u8 = c[0];
+        let mut plen: i64 = 0;
+        if op == 'S' || op == 'R' || op == 'W' || op == 'M' {
+            if !read_n(mut h[..], 2) { return 97; }
+            plen = le(h[..], 2);
+            if plen > 8192 || !read_n(mut path[..], plen) { return 97; }
+        }
+        match op {
+            'S' => {
+                let v: i64 = file_size(path[0..plen]) else e { fail_line("S", e); continue; }
+                answer("S", v);
+            }
+            'R' => {
+                if !read_n(mut h[..], 12) { return 97; }
+                let mut off: i64 = le(h[1..8], 7);
+                if h[0] == 1 { off = 0 - off; }
+                if h[0] == 2 { off = 9223372036854775807 - off; }   // W5: offsets near INT64_MAX
+                let n: i64 = le(h[8..12], 4);
+                if n > 65536 { return 97; }
+                let k: i64 = file_read(path[0..plen], off, mut buf[0..n]) else e2 { fail_line("R", e2); continue; }
+                answer("R", k);
+                write_stdout(buf[0..k]);
+            }
+            'W' => {
+                if !read_n(mut h[..], 5) { return 97; }
+                let n: i64 = le(h[1..5], 4);
+                if n > 65536 || !read_n(mut buf[..], n) { return 97; }
+                let mut mode: WriteMode = WriteMode.CREATE_NEW;
+                if h[0] == 1 { mode = WriteMode.REPLACE; }
+                if h[0] == 2 { mode = WriteMode.APPEND; }
+                let k: i64 = file_write(path[0..plen], buf[0..n], mode) else e3 { fail_line("W", e3); continue; }
+                answer("W", k);
+            }
+            'M' => {
+                if !read_n(mut h[..], 1) { return 97; }
+                answer("M", sys_file_write(path[0..plen], "x", h[0] as i64));
+            }
+            'C' => {
+                let t0: i64 = clock_ns();
+                let t1: i64 = clock_ns();
+                let mut ok: i64 = 0;
+                if t1 >= t0 { ok = 1; }
+                answer("C", ok);
+            }
+            'L' => {
+                if !read_n(mut h[..], 4) { return 97; }
+                let target: i64 = clock_ns() + le(h[0..4], 4) * 1000000;
+                let back: i64 = sleep_until_ns(target);
+                let mut ok: i64 = 0;
+                if back >= target && clock_ns() >= target { ok = 1; }
+                answer("L", ok);
+            }
+            'K' => {
+                if !read_n(mut h[..], 1) { return 97; }
+                let r: i64 = console_raw(h[0] != 0) else e4 { fail_line("K", e4); continue; }
+                answer("K", r);
+            }
+            'P' => {
+                if !read_n(mut h[..], 1) { return 97; }
+                let n: i64 = h[0] as i64;
+                let k: i64 = console_poll(mut buf[0..n]) else e5 { fail_line("P", e5); continue; }
+                answer("P", k);
+                write_stdout(buf[0..k]);
+            }
+            'T' => {
+                let z: i64 = 0;
+                return 1 / z;
+            }
+            'X' => { drop buf; return 7; }
+            else => { drop buf; return 99; }
+        }
+    }
+    drop buf;
+    return 0;
+}

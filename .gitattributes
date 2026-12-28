@@ -1,0 +1,11 @@
+# B3-01c (ADR-0017 D6): every file is checked out byte-for-byte on every host,
+# so a Windows checkout (core.autocrlf=true is Git for Windows' default) cannot
+# change fixtures, expected outputs, scripts or sources. The narrower rules
+# below predate this one and are kept as documentation.
+* -text
+# Conformance cases contain deliberate CR, CRLF and NUL bytes (B1-CORE §1).
+# Never convert line endings or treat them as text, on any platform.
+*.case -text
+# Lexer fixtures contain deliberate CR, NUL and UTF-8 bytes; expected outputs must stay byte-exact.
+conformance/b1/lex/*.in -text
+conformance/b1/lex/*.tokens -text

@@ -1,0 +1,11 @@
+// case: b1-033
+// expect: trap STACK_LIMIT
+// spec: §7.10
+// ---
+fn forever(n: i64) -> i64 {
+    return forever(n + 1) + 1;
+}
+
+fn main() -> i64 {
+    return forever(0);
+}

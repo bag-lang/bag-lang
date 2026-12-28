@@ -1,0 +1,311 @@
+// A6.4 / A6.5: URI <-> path conversion, lexical path normalization, root containment,
+// and cross-platform path identity helpers for the native language server.
+
+fn p_is_slash(c: u8) -> bool {
+    return c == '/' || c == '\\';
+}
+
+fn p_is_alpha(c: u8) -> bool {
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+}
+
+fn p_to_lower(c: u8) -> u8 {
+    if c >= 'A' && c <= 'Z' { return ((c as i64) + 32) as u8; }
+    return c;
+}
+
+fn p_to_upper(c: u8) -> u8 {
+    if c >= 'a' && c <= 'z' { return ((c as i64) - 32) as u8; }
+    return c;
+}
+
+fn p_has_drive(path: []u8) -> bool {
+    return len(path) >= 2 && p_is_alpha(path[0]) && path[1] == ':';
+}
+
+fn p_is_abs(path: []u8) -> bool {
+    if len(path) == 0 { return false; }
+    if p_is_slash(path[0]) { return true; }
+    return p_has_drive(path[..]);
+}
+
+// Decodes a file:// URI into a normalized path in `out`. Returns length or -1 on error.
+fn p_uri_to_path(uri: []u8, out: []mut u8) -> i64 {
+    if len(uri) < 7 { return 0 - 1; }
+    if !bytes_equal(uri[0..7], "file://") { return 0 - 1; }
+    let mut p: i64 = 7;
+    let mut is_unc: bool = false;
+    if p < len(uri) && uri[p] == '/' {
+        // file:///... (local path)
+    } else if len(uri) >= 17 && bytes_equal(uri[7..17], "localhost/") {
+        p = 16;  // point at '/'
+    } else {
+        // file://server/share/... (UNC path)
+        is_unc = true;
+    }
+    let mut raw: [2048]u8 = [0; 2048];
+    let mut rn: i64 = 0;
+    if is_unc {
+        raw[0] = '/';
+        raw[1] = '/';
+        rn = 2;
+    }
+    while p < len(uri) {
+        let c: u8 = uri[p];
+        if c == '#' || c == '?' { break; }
+        if rn >= 2047 { return 0 - 1; }
+        if c == '%' {
+            if p + 2 >= len(uri) { return 0 - 1; }
+            let hi: i64 = j_hex(uri[p + 1]);
+            let lo: i64 = j_hex(uri[p + 2]);
+            if hi < 0 || lo < 0 { return 0 - 1; }
+            let byte: i64 = hi * 16 + lo;
+            if byte == 0 { return 0 - 1; }  // NUL forbidden in paths
+            raw[rn] = byte as u8;
+            rn = rn + 1;
+            p = p + 3;
+        } else {
+            if c == 0 { return 0 - 1; }
+            raw[rn] = c;
+            rn = rn + 1;
+            p = p + 1;
+        }
+    }
+    if rn == 0 { return 0 - 1; }
+    // Strip leading '/' before Windows drive letter: /C:/foo -> C:/foo
+    let mut start: i64 = 0;
+    if !is_unc && rn >= 3 && raw[0] == '/' && p_is_alpha(raw[1]) && raw[2] == ':' {
+        start = 1;
+    }
+    return p_normalize_path(raw[start..rn], mut out[..]);
+}
+
+// Encodes a path into a file:// URI in `out`. Returns length or -1 on overflow.
+fn p_path_to_uri(path: []u8, out: []mut u8) -> i64 {
+    let cap: i64 = len(out);
+    if len(path) == 0 || cap < 16 { return 0 - 1; }
+    let mut n: i64 = 0;
+    if p_has_drive(path[..]) {
+        n = ls_put(mut out[..], 0, "file:///");
+    } else if len(path) >= 2 && p_is_slash(path[0]) && p_is_slash(path[1]) {
+        n = ls_put(mut out[..], 0, "file:");
+    } else if p_is_slash(path[0]) {
+        n = ls_put(mut out[..], 0, "file://");
+    } else {
+        n = ls_put(mut out[..], 0, "file:///");
+    }
+    let hex: [16]u8 = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'A', 'B', 'C', 'D', 'E', 'F'];
+    let mut k: i64 = 0;
+    while k < len(path) {
+        let mut c: u8 = path[k];
+        if c == '\\' { c = '/'; }
+        let safe: bool = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+                         c == '/' || c == '-' || c == '_' || c == '.' || c == '~' || c == ':';
+        if safe {
+            if n + 1 > cap { return 0 - 1; }
+            out[n] = c;
+            n = n + 1;
+        } else {
+            if n + 3 > cap { return 0 - 1; }
+            let v: i64 = c as i64;
+            out[n] = '%';
+            out[n + 1] = hex[(v / 16) % 16];
+            out[n + 2] = hex[v % 16];
+            n = n + 3;
+        }
+        k = k + 1;
+    }
+    return n;
+}
+
+// Lexically normalizes a path into `out` using '/' separators, collapsing '.' and '..'.
+// Rejects NUL bytes. Returns normalized length or -1 on error/overflow.
+fn p_normalize_path(path: []u8, out: []mut u8) -> i64 {
+    let plen: i64 = len(path);
+    if plen == 0 { return 0 - 1; }
+    let mut k: i64 = 0;
+    while k < plen {
+        if path[k] == 0 { return 0 - 1; }
+        k = k + 1;
+    }
+    let cap: i64 = len(out);
+    let mut prefix_len: i64 = 0;
+    let mut p: i64 = 0;
+    let mut is_abs: bool = false;
+    if p_has_drive(path[..]) {
+        if cap < 3 { return 0 - 1; }
+        out[0] = p_to_upper(path[0]);
+        out[1] = ':';
+        prefix_len = 2;
+        p = 2;
+        if p < plen && p_is_slash(path[p]) {
+            out[2] = '/';
+            prefix_len = 3;
+            p = p + 1;
+            is_abs = true;
+        }
+    } else if plen >= 2 && p_is_slash(path[0]) && p_is_slash(path[1]) {
+        if cap < 2 { return 0 - 1; }
+        out[0] = '/';
+        out[1] = '/';
+        prefix_len = 2;
+        p = 2;
+        is_abs = true;
+    } else if p_is_slash(path[0]) {
+        if cap < 1 { return 0 - 1; }
+        out[0] = '/';
+        prefix_len = 1;
+        p = 1;
+        is_abs = true;
+    }
+    // Segment stack (offsets into `out` where each segment starts)
+    let mut segs: [128]i64 = [0; 128];
+    let mut nsegs: i64 = 0;
+    let mut n: i64 = prefix_len;
+    while p < plen {
+        while p < plen && p_is_slash(path[p]) { p = p + 1; }
+        if p >= plen { break; }
+        let s0: i64 = p;
+        while p < plen && !p_is_slash(path[p]) { p = p + 1; }
+        let slen: i64 = p - s0;
+        if slen == 1 && path[s0] == '.' {
+            continue;
+        }
+        if slen == 2 && path[s0] == '.' && path[s0 + 1] == '.' {
+            if nsegs > 0 {
+                // Check if top segment is itself ".." (only possible for relative paths)
+                let top_start: i64 = segs[nsegs - 1];
+                let top_len: i64 = n - top_start;
+                if !(top_len == 2 && out[top_start] == '.' && out[top_start + 1] == '.') {
+                    nsegs = nsegs - 1;
+                    if nsegs == 0 {
+                        n = prefix_len;
+                    } else {
+                        // Trim back to end of previous segment (before the '/')
+                        n = top_start - 1;
+                    }
+                    continue;
+                }
+            } else if is_abs {
+                // At root of absolute path: ignore extra ".."
+                continue;
+            }
+        }
+        if nsegs >= 128 { return 0 - 1; }
+        if n > prefix_len {
+            if n + 1 > cap { return 0 - 1; }
+            out[n] = '/';
+            n = n + 1;
+        }
+        if n + slen > cap { return 0 - 1; }
+        segs[nsegs] = n;
+        nsegs = nsegs + 1;
+        let mut j: i64 = 0;
+        while j < slen {
+            out[n + j] = path[s0 + j];
+            j = j + 1;
+        }
+        n = n + slen;
+    }
+    if n == 0 {
+        if cap < 1 { return 0 - 1; }
+        out[0] = '.';
+        return 1;
+    }
+    return n;
+}
+
+// Returns length of the parent directory of a normalized path, or 0 if at root / no parent.
+fn p_parent_dir(path: []u8) -> i64 {
+    let mut n: i64 = len(path);
+    if n == 0 { return 0; }
+    // Root cases: "/", "C:/", "C:"
+    if n == 1 && path[0] == '/' { return 0; }
+    if n == 3 && p_has_drive(path[..]) && path[2] == '/' { return 0; }
+    if n == 2 && p_has_drive(path[..]) { return 0; }
+    while n > 0 && path[n - 1] == '/' { n = n - 1; }
+    while n > 0 && path[n - 1] != '/' { n = n - 1; }
+    if n == 0 { return 0; }
+    if n == 1 { return 1; }  // "/"
+    if n == 3 && p_has_drive(path[..]) { return 3; }  // "C:/"
+    return n - 1;
+}
+
+// Joins dir + "/" + rel and normalizes into `out`. Returns length or -1 on error.
+fn p_join_path(dir: []u8, rel: []u8, out: []mut u8) -> i64 {
+    if len(rel) == 0 { return 0 - 1; }
+    if p_is_abs(rel[..]) {
+        return p_normalize_path(rel[..], mut out[..]);
+    }
+    let mut tmp: [2048]u8 = [0; 2048];
+    if len(dir) + len(rel) + 2 > 2048 { return 0 - 1; }
+    let mut n: i64 = 0;
+    let mut k: i64 = 0;
+    while k < len(dir) {
+        tmp[n] = dir[k];
+        n = n + 1;
+        k = k + 1;
+    }
+    if n > 0 && !p_is_slash(tmp[n - 1]) {
+        tmp[n] = '/';
+        n = n + 1;
+    }
+    k = 0;
+    while k < len(rel) {
+        tmp[n] = rel[k];
+        n = n + 1;
+        k = k + 1;
+    }
+    return p_normalize_path(tmp[0..n], mut out[..]);
+}
+
+// Joins relative `rel` under normalized `root` and verifies the result stays strictly inside `root`
+// (no absolute path, no ".." escape). Returns length or -1 if rejected.
+fn p_join_contained(root: []u8, rel: []u8, out: []mut u8) -> i64 {
+    if len(rel) == 0 || p_is_abs(rel[..]) { return 0 - 1; }
+    let mut norm_root: [1024]u8 = [0; 1024];
+    let rlen: i64 = p_normalize_path(root[..], mut norm_root[..]);
+    if rlen <= 0 { return 0 - 1; }
+    let jlen: i64 = p_join_path(norm_root[0..rlen], rel[..], mut out[..]);
+    if jlen <= 0 { return 0 - 1; }
+    // Check containment: out[0..jlen] must equal norm_root or start with norm_root + '/'
+    let mut r_eff: i64 = rlen;
+    if r_eff > 1 && norm_root[r_eff - 1] == '/' { r_eff = r_eff - 1; }
+    if jlen < r_eff { return 0 - 1; }
+    if !p_prefix_equal(out[0..r_eff], norm_root[0..r_eff], p_has_drive(norm_root[0..rlen])) {
+        return 0 - 1;
+    }
+    if jlen == r_eff { return jlen; }
+    if r_eff == 1 && norm_root[0] == '/' { return jlen; }
+    if out[r_eff] != '/' { return 0 - 1; }
+    return jlen;
+}
+
+fn p_prefix_equal(a: []u8, b: []u8, case_insensitive: bool) -> bool {
+    if len(a) != len(b) { return false; }
+    let mut k: i64 = 0;
+    while k < len(a) {
+        let mut ca: u8 = a[k];
+        let mut cb: u8 = b[k];
+        if ca == '\\' { ca = '/'; }
+        if cb == '\\' { cb = '/'; }
+        if case_insensitive {
+            ca = p_to_lower(ca);
+            cb = p_to_lower(cb);
+        }
+        if ca != cb { return false; }
+        k = k + 1;
+    }
+    return true;
+}
+
+// Compares two paths after normalization. Case-insensitive on Windows drive paths, case-sensitive on POSIX.
+fn p_paths_equal(a: []u8, b: []u8) -> bool {
+    let mut na: [1024]u8 = [0; 1024];
+    let mut nb: [1024]u8 = [0; 1024];
+    let la: i64 = p_normalize_path(a[..], mut na[..]);
+    let lb: i64 = p_normalize_path(b[..], mut nb[..]);
+    if la <= 0 || lb <= 0 || la != lb { return false; }
+    let ci: bool = p_has_drive(na[0..la]) || p_has_drive(nb[0..lb]);
+    return p_prefix_equal(na[0..la], nb[0..lb], ci);
+}

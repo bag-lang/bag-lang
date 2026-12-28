@@ -1,0 +1,3 @@
+use l;
+use r;
+fn main() -> i64 { return l::f() + r::f(); }

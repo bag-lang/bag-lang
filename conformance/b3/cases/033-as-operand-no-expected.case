@@ -1,0 +1,5 @@
+// case: b3-033
+// expect: trap OVERFLOW
+// spec: B3-CORE §4.4: 300 is i64; 300 as u8 traps
+// ---
+fn main() -> i64 { let x: u8 = 300 as u8; return x as i64; }

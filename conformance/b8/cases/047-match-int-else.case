@@ -1,0 +1,13 @@
+// case: b8-047
+// expect: return 202
+// spec: B8-CORE §6.3, §7.3
+// why: 1 + 100 + 100 (0x37 is '7') + 1 + 0
+// ---
+fn cls(c: u8) -> i64 {
+    match c {
+        '+' | '-' => { return 1; }
+        '0' | '1' | '2' | '3' | '4' | '5' | '6' | '7' | '8' | '9' => { return 100; }
+        else => { return 0; }
+    }
+}
+fn main() -> i64 { return cls('+') + cls('7') + cls(0x37) + cls('-') + cls('x'); }

@@ -1,0 +1,10 @@
+// The monotonic clock with --allow clock: sleep until a moment, check that it has passed.
+fn main() -> i64 {
+    let t0: i64 = clock_ns();
+    let target: i64 = t0 + 50000000;       // 50 ms from now
+    let woke: i64 = sleep_until_ns(target);
+    if woke < target { return 1; }         // the service guarantees this; how late is the host's
+    if clock_ns() < woke { return 2; }     // it never decreases
+    write_stdout("slept at least 50 ms\n");
+    return 0;
+}

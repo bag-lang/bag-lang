@@ -1,0 +1,597 @@
+// A6.4: Native bag-project.json manifest parser, upward project discovery (<= 8 dirs),
+// and deterministic target selection matching compiler/src/project.cpp.
+
+fn pm_max_targets() -> i64 { return 64; }
+fn pm_max_sources() -> i64 { return 512; }
+fn pm_max_mpaths() -> i64 { return 128; }
+fn pm_max_discover_depth() -> i64 { return 8; }
+
+struct PmSlice { off: i64, slen: i64 }
+
+struct PmTarget {
+    name: PmSlice,
+    profile: PmSlice,
+    entry: PmSlice,
+    entrypoint: PmSlice,     // A6.9c: manifest "entrypoint" (reported by baglang/context); slen -1 = absent ("main")
+    require_main: bool,
+    include_sys_library: bool,
+    library: bool,
+    allow_mask: i64,
+    allow_order: i64,        // A6.9c: allow bits in manifest order, base 32, first service most significant
+    src0: i64,
+    src1: i64,
+    mpath0: i64,
+    mpath1: i64
+}
+
+struct PmManifest {
+    ok: bool,
+    err: PmSlice,
+    root_dir: PmSlice,
+    manifest_path: PmSlice,
+    default_target: PmSlice,
+    profile: PmSlice,
+    name: PmSlice,           // A6.9c: manifest "name" (default "project"), reported by baglang/context
+    ntargets: i64,
+    manifest_hash: i64,
+    manifest_len: i64
+}
+
+fn pm_empty_slice() -> PmSlice { return PmSlice { off: 0, slen: 0 }; }
+
+fn pm_empty_target() -> PmTarget {
+    return PmTarget {
+        name: pm_empty_slice(), profile: pm_empty_slice(), entry: pm_empty_slice(),
+        entrypoint: PmSlice { off: 0, slen: 0 - 1 },
+        require_main: true, include_sys_library: true, library: false, allow_mask: 0, allow_order: 0,
+        src0: 0, src1: 0, mpath0: 0, mpath1: 0
+    };
+}
+
+fn pm_empty_manifest() -> PmManifest {
+    return PmManifest {
+        ok: false, err: pm_empty_slice(), root_dir: pm_empty_slice(),
+        manifest_path: pm_empty_slice(), default_target: pm_empty_slice(),
+        profile: pm_empty_slice(), name: pm_empty_slice(), ntargets: 0, manifest_hash: 0, manifest_len: 0
+    };
+}
+
+fn pm_intern(str_buf: []mut u8, str_used: []mut i64, s: []u8) -> PmSlice {
+    let u: i64 = str_used[0];
+    let n: i64 = len(s);
+    if u + n > len(str_buf) { return PmSlice { off: 0, slen: 0 - 1 }; }
+    let mut k: i64 = 0;
+    while k < n {
+        str_buf[u + k] = s[k];
+        k = k + 1;
+    }
+    str_used[0] = u + n;
+    return PmSlice { off: u, slen: n };
+}
+
+fn pm_set_err(out_m: []mut PmManifest, str_buf: []mut u8, str_used: []mut i64, msg: []u8) -> bool {
+    out_m[0].ok = false;
+    out_m[0].err = pm_intern(mut str_buf[..], mut str_used[..], msg[..]);
+    return false;
+}
+
+// Decodes a JSON string at `val_at` into `tmp` (max 1024 bytes). Returns length or -1 on error.
+fn pm_decode_str(b: []u8, val_at: i64, tmp: []mut u8) -> i64 {
+    if val_at < 0 || val_at >= len(b) || b[val_at] != 34 { return 0 - 1; }
+    let end: i64 = j_string_end(b[..], val_at);
+    if end < 0 { return 0 - 1; }
+    // Conservative check before j_decode (decoded length <= raw length - 2)
+    if end - val_at - 2 > len(tmp) { return 0 - 1; }
+    return j_decode(b[..], val_at, mut tmp[..]);
+}
+
+fn pm_allow_bit(s: []u8) -> i64 {
+    if bytes_equal(s[..], "files") { return 1; }
+    if bytes_equal(s[..], "clock") { return 2; }
+    if bytes_equal(s[..], "console") { return 4; }
+    if bytes_equal(s[..], "window") { return 8; }
+    if bytes_equal(s[..], "foreign") { return 16; }
+    return 0;
+}
+
+// Parses one target object at `obj_at` into `targets[tidx]`.
+fn pm_parse_target(b: []u8, obj_at: i64, name_slice: PmSlice, root_dir: []u8, default_prof: PmSlice,
+                   out_m: []mut PmManifest, targets: []mut PmTarget, tidx: i64,
+                   srcs: []mut PmSlice, nsrcs: []mut i64,
+                   mpaths: []mut PmSlice, nmpaths: []mut i64,
+                   str_buf: []mut u8, str_used: []mut i64) -> bool {
+    if obj_at < 0 || b[obj_at] != '{' {
+        return pm_set_err(mut out_m[..], mut str_buf[..], mut str_used[..], "manifest target must be a JSON object");
+    }
+    let mut t: PmTarget = pm_empty_target();
+    t.name = name_slice;
+    t.profile = default_prof;
+
+    let mut tmp: [1024]u8 = [0; 1024];
+    let mut resolved: [1024]u8 = [0; 1024];
+
+    // Optional profile
+    let pv: i64 = j_get(b[..], obj_at, "profile");
+    if pv >= 0 && b[pv] == 34 {
+        let plen: i64 = pm_decode_str(b[..], pv, mut tmp[..]);
+        if plen > 0 {
+            let ps: PmSlice = pm_intern(mut str_buf[..], mut str_used[..], tmp[0..plen]);
+            if ps.slen < 0 { return pm_set_err(mut out_m[..], mut str_buf[..], mut str_used[..], "manifest string table overflow"); }
+            t.profile = ps;
+        }
+    }
+
+    // Optional entrypoint (reported verbatim, as hosted ProjectTarget::entrypoint)
+    let epv: i64 = j_get(b[..], obj_at, "entrypoint");
+    if epv >= 0 && b[epv] == 34 {
+        let elen: i64 = pm_decode_str(b[..], epv, mut tmp[..]);
+        if elen >= 0 {
+            let es: PmSlice = pm_intern(mut str_buf[..], mut str_used[..], tmp[0..elen]);
+            if es.slen < 0 { return pm_set_err(mut out_m[..], mut str_buf[..], mut str_used[..], "manifest string table overflow"); }
+            t.entrypoint = es;
+        }
+    }
+
+    // Optional require_main / entrypoint_required
+    let er: i64 = j_get(b[..], obj_at, "entrypoint_required");
+    if er >= 0 {
+        if b[er] == 't' { t.require_main = true; }
+        else if b[er] == 'f' { t.require_main = false; }
+    }
+    let rm: i64 = j_get(b[..], obj_at, "require_main");
+    if rm >= 0 {
+        if b[rm] == 't' { t.require_main = true; }
+        else if b[rm] == 'f' { t.require_main = false; }
+    }
+
+    // Optional include_sys_library
+    let isl: i64 = j_get(b[..], obj_at, "include_sys_library");
+    if isl >= 0 {
+        if b[isl] == 't' { t.include_sys_library = true; }
+        else if b[isl] == 'f' { t.include_sys_library = false; }
+    }
+
+    // Optional library
+    let libv: i64 = j_get(b[..], obj_at, "library");
+    if libv >= 0 && b[libv] == 't' {
+        t.library = true;
+        t.require_main = false;
+    }
+
+    // Optional allow array
+    let av: i64 = j_get(b[..], obj_at, "allow");
+    if av >= 0 {
+        if b[av] != '[' {
+            return pm_set_err(mut out_m[..], mut str_buf[..], mut str_used[..], "target 'allow' must be an array of service names");
+        }
+        let mut elem: i64 = j_ws(b[..], av + 1);
+        if b[elem] != ']' {
+            loop {
+                let alen: i64 = pm_decode_str(b[..], elem, mut tmp[..]);
+                if alen <= 0 {
+                    return pm_set_err(mut out_m[..], mut str_buf[..], mut str_used[..], "target 'allow' entries must be non-empty strings");
+                }
+                let bit: i64 = pm_allow_bit(tmp[0..alen]);
+                if bit == 0 {
+                    return pm_set_err(mut out_m[..], mut str_buf[..], mut str_used[..], "unknown service in target 'allow'");
+                }
+                if (t.allow_mask / bit) % 2 == 0 {
+                    t.allow_mask = t.allow_mask + bit;
+                    t.allow_order = t.allow_order * 32 + bit;
+                }
+                let after: i64 = j_ws(b[..], j_value_end(b[..], elem, 0));
+                if b[after] == ']' { break; }
+                if b[after] != ',' { return pm_set_err(mut out_m[..], mut str_buf[..], mut str_used[..], "malformed 'allow' array"); }
+                elem = j_ws(b[..], after + 1);
+            }
+        }
+    }
+
+    // entry vs sources (mutually exclusive)
+    let ev: i64 = j_get(b[..], obj_at, "entry");
+    let sv: i64 = j_get(b[..], obj_at, "sources");
+    let has_entry: bool = ev >= 0 && b[ev] == 34;
+    let has_sources: bool = sv >= 0;
+    if has_entry && has_sources {
+        return pm_set_err(mut out_m[..], mut str_buf[..], mut str_used[..], "target cannot specify both 'entry' and 'sources'");
+    }
+    if has_entry {
+        let elen: i64 = pm_decode_str(b[..], ev, mut tmp[..]);
+        if elen <= 0 {
+            return pm_set_err(mut out_m[..], mut str_buf[..], mut str_used[..], "target 'entry' must be a non-empty string");
+        }
+        let rlen: i64 = p_join_contained(root_dir[..], tmp[0..elen], mut resolved[..]);
+        if rlen <= 0 {
+            return pm_set_err(mut out_m[..], mut str_buf[..], mut str_used[..], "target 'entry' escapes manifest root");
+        }
+        let es: PmSlice = pm_intern(mut str_buf[..], mut str_used[..], resolved[0..rlen]);
+        if es.slen < 0 { return pm_set_err(mut out_m[..], mut str_buf[..], mut str_used[..], "manifest string table overflow"); }
+        t.entry = es;
+        // Optional module_path array
+        t.mpath0 = nmpaths[0];
+        let mpv: i64 = j_get(b[..], obj_at, "module_path");
+        if mpv >= 0 {
+            if b[mpv] != '[' {
+                return pm_set_err(mut out_m[..], mut str_buf[..], mut str_used[..], "target 'module_path' must be an array");
+            }
+            let mut elem: i64 = j_ws(b[..], mpv + 1);
+            if b[elem] != ']' {
+                loop {
+                    if nmpaths[0] >= len(mpaths) {
+                        return pm_set_err(mut out_m[..], mut str_buf[..], mut str_used[..], "manifest exceeds module_path limit");
+                    }
+                    let mlen: i64 = pm_decode_str(b[..], elem, mut tmp[..]);
+                    if mlen <= 0 {
+                        return pm_set_err(mut out_m[..], mut str_buf[..], mut str_used[..], "target 'module_path' entries must be non-empty strings");
+                    }
+                    let mrlen: i64 = p_join_contained(root_dir[..], tmp[0..mlen], mut resolved[..]);
+                    if mrlen <= 0 {
+                        return pm_set_err(mut out_m[..], mut str_buf[..], mut str_used[..], "target 'module_path' escapes manifest root");
+                    }
+                    let ms: PmSlice = pm_intern(mut str_buf[..], mut str_used[..], resolved[0..mrlen]);
+                    if ms.slen < 0 { return pm_set_err(mut out_m[..], mut str_buf[..], mut str_used[..], "manifest string table overflow"); }
+                    mpaths[nmpaths[0]] = ms;
+                    nmpaths[0] = nmpaths[0] + 1;
+                    let after: i64 = j_ws(b[..], j_value_end(b[..], elem, 0));
+                    if b[after] == ']' { break; }
+                    if b[after] != ',' { return pm_set_err(mut out_m[..], mut str_buf[..], mut str_used[..], "malformed 'module_path' array"); }
+                    elem = j_ws(b[..], after + 1);
+                }
+            }
+        }
+        t.mpath1 = nmpaths[0];
+        // The packaged elaborator has 64 slots including entry and library.
+        if t.mpath1 - t.mpath0 > 62 {
+            return pm_set_err(mut out_m[..], mut str_buf[..], mut str_used[..], "target exceeds 62 module paths");
+        }
+    } else if has_sources {
+        if b[sv] != '[' {
+            return pm_set_err(mut out_m[..], mut str_buf[..], mut str_used[..], "target 'sources' must be a non-empty array");
+        }
+        t.src0 = nsrcs[0];
+        let mut elem: i64 = j_ws(b[..], sv + 1);
+        if b[elem] == ']' {
+            return pm_set_err(mut out_m[..], mut str_buf[..], mut str_used[..], "target 'sources' must be non-empty");
+        }
+        loop {
+            if nsrcs[0] >= len(srcs) {
+                return pm_set_err(mut out_m[..], mut str_buf[..], mut str_used[..], "manifest exceeds source count limit");
+            }
+            let slen: i64 = pm_decode_str(b[..], elem, mut tmp[..]);
+            if slen <= 0 {
+                return pm_set_err(mut out_m[..], mut str_buf[..], mut str_used[..], "target 'sources' entries must be non-empty strings");
+            }
+            let srlen: i64 = p_join_contained(root_dir[..], tmp[0..slen], mut resolved[..]);
+            if srlen <= 0 {
+                return pm_set_err(mut out_m[..], mut str_buf[..], mut str_used[..], "target source path is outside manifest root (escapes root)");
+            }
+            let ss: PmSlice = pm_intern(mut str_buf[..], mut str_used[..], resolved[0..srlen]);
+            if ss.slen < 0 { return pm_set_err(mut out_m[..], mut str_buf[..], mut str_used[..], "manifest string table overflow"); }
+            srcs[nsrcs[0]] = ss;
+            nsrcs[0] = nsrcs[0] + 1;
+            let after: i64 = j_ws(b[..], j_value_end(b[..], elem, 0));
+            if b[after] == ']' { break; }
+            if b[after] != ',' { return pm_set_err(mut out_m[..], mut str_buf[..], mut str_used[..], "malformed 'sources' array"); }
+            elem = j_ws(b[..], after + 1);
+        }
+        t.src1 = nsrcs[0];
+    } else {
+        return pm_set_err(mut out_m[..], mut str_buf[..], mut str_used[..], "target must define either 'entry' or 'sources'");
+    }
+
+    targets[tidx] = t;
+    return true;
+}
+
+// Parses bag-project.json bytes into `out_m`, `targets`, `srcs`, `mpaths`, `str_buf`.
+fn pm_parse_manifest(b: []u8, manifest_path: []u8, out_m: []mut PmManifest,
+                     targets: []mut PmTarget, srcs: []mut PmSlice, mpaths: []mut PmSlice,
+                     str_buf: []mut u8, str_used: []mut i64) -> bool {
+    out_m[0] = pm_empty_manifest();
+    str_used[0] = 0;
+    out_m[0].manifest_len = len(b);
+    out_m[0].manifest_hash = ls_hash_source(b[..]);
+    let mp_s: PmSlice = pm_intern(mut str_buf[..], mut str_used[..], manifest_path[..]);
+    if mp_s.slen < 0 { return pm_set_err(mut out_m[..], mut str_buf[..], mut str_used[..], "manifest path too long"); }
+    out_m[0].manifest_path = mp_s;
+
+    let top: i64 = j_ws(b[..], 0);
+    let vend: i64 = j_value_end(b[..], 0, 0);
+    if vend < 0 || j_ws(b[..], vend) != len(b) {
+        return pm_set_err(mut out_m[..], mut str_buf[..], mut str_used[..], "invalid JSON in bag-project.json");
+    }
+    if b[top] != '{' {
+        return pm_set_err(mut out_m[..], mut str_buf[..], mut str_used[..], "bag-project.json root must be an object");
+    }
+
+    let mut tmp: [1024]u8 = [0; 1024];
+
+    // schema_version or schema
+    let mut sv: i64 = j_get(b[..], top, "schema_version");
+    if sv < 0 { sv = j_get(b[..], top, "schema"); }
+    if sv >= 0 {
+        let slen: i64 = pm_decode_str(b[..], sv, mut tmp[..]);
+        if slen <= 0 || !bytes_equal(tmp[0..slen], "bag-project-v1") {
+            return pm_set_err(mut out_m[..], mut str_buf[..], mut str_used[..], "unsupported bag-project.json schema (expected bag-project-v1)");
+        }
+    }
+
+    // root (default ".") resolved relative to manifest parent dir
+    let mut norm_mp: [1024]u8 = [0; 1024];
+    let nmlen: i64 = p_normalize_path(manifest_path[..], mut norm_mp[..]);
+    if nmlen <= 0 { return pm_set_err(mut out_m[..], mut str_buf[..], mut str_used[..], "invalid manifest path"); }
+    let pdir_len: i64 = p_parent_dir(norm_mp[0..nmlen]);
+    let mut root_buf: [1024]u8 = [0; 1024];
+    let mut rlen: i64 = 0;
+    let rv: i64 = j_get(b[..], top, "root");
+    if rv >= 0 && b[rv] == 34 {
+        let rrel: i64 = pm_decode_str(b[..], rv, mut tmp[..]);
+        if rrel > 0 {
+            if pdir_len > 0 {
+                rlen = p_join_path(norm_mp[0..pdir_len], tmp[0..rrel], mut root_buf[..]);
+            } else {
+                rlen = p_normalize_path(tmp[0..rrel], mut root_buf[..]);
+            }
+        }
+    }
+    if rlen <= 0 {
+        if pdir_len > 0 {
+            let mut k: i64 = 0;
+            while k < pdir_len { root_buf[k] = norm_mp[k]; k = k + 1; }
+            rlen = pdir_len;
+        } else {
+            root_buf[0] = '.';
+            rlen = 1;
+        }
+    }
+    let root_s: PmSlice = pm_intern(mut str_buf[..], mut str_used[..], root_buf[0..rlen]);
+    if root_s.slen < 0 { return pm_set_err(mut out_m[..], mut str_buf[..], mut str_used[..], "manifest string table overflow"); }
+    out_m[0].root_dir = root_s;
+
+    // profile (default "b8-core")
+    let mut prof_s: PmSlice = pm_intern(mut str_buf[..], mut str_used[..], "b8-core");
+    let pv: i64 = j_get(b[..], top, "profile");
+    if pv >= 0 && b[pv] == 34 {
+        let plen: i64 = pm_decode_str(b[..], pv, mut tmp[..]);
+        if plen > 0 {
+            prof_s = pm_intern(mut str_buf[..], mut str_used[..], tmp[0..plen]);
+        }
+    }
+    if prof_s.slen < 0 { return pm_set_err(mut out_m[..], mut str_buf[..], mut str_used[..], "manifest string table overflow"); }
+    out_m[0].profile = prof_s;
+
+    // name (default "project", matching compiler/src/project.cpp)
+    let mut name_s: PmSlice = pm_intern(mut str_buf[..], mut str_used[..], "project");
+    let nmv: i64 = j_get(b[..], top, "name");
+    if nmv >= 0 && b[nmv] == 34 {
+        let nlen: i64 = pm_decode_str(b[..], nmv, mut tmp[..]);
+        if nlen > 0 {
+            name_s = pm_intern(mut str_buf[..], mut str_used[..], tmp[0..nlen]);
+        }
+    }
+    if name_s.slen < 0 { return pm_set_err(mut out_m[..], mut str_buf[..], mut str_used[..], "manifest string table overflow"); }
+    out_m[0].name = name_s;
+
+    let mut nsrcs: [1]i64 = [0];
+    let mut nmpaths: [1]i64 = [0];
+    let mut ntargets: i64 = 0;
+
+    let tv: i64 = j_get(b[..], top, "targets");
+    let top_srcs: i64 = j_get(b[..], top, "sources");
+    if tv >= 0 {
+        if b[tv] == '{' {
+            let mut p: i64 = j_ws(b[..], tv + 1);
+            if b[p] == '}' {
+                return pm_set_err(mut out_m[..], mut str_buf[..], mut str_used[..], "manifest 'targets' must be non-empty");
+            }
+            loop {
+                if ntargets >= len(targets) {
+                    return pm_set_err(mut out_m[..], mut str_buf[..], mut str_used[..], "manifest exceeds target count limit");
+                }
+                let klen: i64 = pm_decode_str(b[..], p, mut tmp[..]);
+                if klen <= 0 {
+                    return pm_set_err(mut out_m[..], mut str_buf[..], mut str_used[..], "target name must be non-empty");
+                }
+                let tname: PmSlice = pm_intern(mut str_buf[..], mut str_used[..], tmp[0..klen]);
+                if tname.slen < 0 { return pm_set_err(mut out_m[..], mut str_buf[..], mut str_used[..], "manifest string table overflow"); }
+                let kend: i64 = j_string_end(b[..], p);
+                let colon: i64 = j_ws(b[..], kend);
+                let val_at: i64 = j_ws(b[..], colon + 1);
+                if !pm_parse_target(b[..], val_at, tname, root_buf[0..rlen], prof_s, mut out_m[..],
+                                    mut targets[..], ntargets, mut srcs[..], mut nsrcs[..],
+                                    mut mpaths[..], mut nmpaths[..], mut str_buf[..], mut str_used[..]) {
+                    return false;
+                }
+                ntargets = ntargets + 1;
+                let after: i64 = j_ws(b[..], j_value_end(b[..], val_at, 0));
+                if b[after] == '}' { break; }
+                if b[after] != ',' { return pm_set_err(mut out_m[..], mut str_buf[..], mut str_used[..], "malformed 'targets' object"); }
+                p = j_ws(b[..], after + 1);
+            }
+        } else if b[tv] == '[' {
+            let mut elem: i64 = j_ws(b[..], tv + 1);
+            if b[elem] == ']' {
+                return pm_set_err(mut out_m[..], mut str_buf[..], mut str_used[..], "manifest 'targets' must be non-empty");
+            }
+            loop {
+                if ntargets >= len(targets) {
+                    return pm_set_err(mut out_m[..], mut str_buf[..], mut str_used[..], "manifest exceeds target count limit");
+                }
+                if b[elem] != '{' {
+                    return pm_set_err(mut out_m[..], mut str_buf[..], mut str_used[..], "manifest target array elements must be objects");
+                }
+                let nv: i64 = j_get(b[..], elem, "name");
+                let nlen: i64 = pm_decode_str(b[..], nv, mut tmp[..]);
+                if nlen <= 0 {
+                    return pm_set_err(mut out_m[..], mut str_buf[..], mut str_used[..], "manifest target must have a non-empty 'name'");
+                }
+                let tname: PmSlice = pm_intern(mut str_buf[..], mut str_used[..], tmp[0..nlen]);
+                if tname.slen < 0 { return pm_set_err(mut out_m[..], mut str_buf[..], mut str_used[..], "manifest string table overflow"); }
+                if !pm_parse_target(b[..], elem, tname, root_buf[0..rlen], prof_s, mut out_m[..],
+                                    mut targets[..], ntargets, mut srcs[..], mut nsrcs[..],
+                                    mut mpaths[..], mut nmpaths[..], mut str_buf[..], mut str_used[..]) {
+                    return false;
+                }
+                ntargets = ntargets + 1;
+                let after: i64 = j_ws(b[..], j_value_end(b[..], elem, 0));
+                if b[after] == ']' { break; }
+                if b[after] != ',' { return pm_set_err(mut out_m[..], mut str_buf[..], mut str_used[..], "malformed 'targets' array"); }
+                elem = j_ws(b[..], after + 1);
+            }
+        } else {
+            return pm_set_err(mut out_m[..], mut str_buf[..], mut str_used[..], "manifest 'targets' must be an object or array");
+        }
+    } else if top_srcs >= 0 {
+        let def_name: PmSlice = pm_intern(mut str_buf[..], mut str_used[..], "default");
+        if !pm_parse_target(b[..], top, def_name, root_buf[0..rlen], prof_s, mut out_m[..],
+                            mut targets[..], 0, mut srcs[..], mut nsrcs[..],
+                            mut mpaths[..], mut nmpaths[..], mut str_buf[..], mut str_used[..]) {
+            return false;
+        }
+        ntargets = 1;
+    } else {
+        return pm_set_err(mut out_m[..], mut str_buf[..], mut str_used[..], "manifest must define either 'targets' or 'sources'");
+    }
+
+    out_m[0].ntargets = ntargets;
+    let dtv: i64 = j_get(b[..], top, "default_target");
+    if dtv >= 0 && b[dtv] == 34 {
+        let dlen: i64 = pm_decode_str(b[..], dtv, mut tmp[..]);
+        if dlen > 0 {
+            let ds: PmSlice = pm_intern(mut str_buf[..], mut str_used[..], tmp[0..dlen]);
+            if ds.slen < 0 { return pm_set_err(mut out_m[..], mut str_buf[..], mut str_used[..], "manifest string table overflow"); }
+            out_m[0].default_target = ds;
+        }
+    }
+    if out_m[0].default_target.slen == 0 && ntargets > 0 {
+        out_m[0].default_target = targets[0].name;
+    }
+    out_m[0].ok = true;
+    return true;
+}
+
+// Walks up at most 8 parent directories from `file_path` looking for `bag-project.json`.
+// Returns path length written to `out_path`, 0 if not found, or -2 if `!allow_files`.
+fn pm_discover_manifest(file_path: []u8, allow_files: bool, out_path: []mut u8) -> i64 {
+    if !allow_files { return 0 - 2; }
+    let mut cur: [1024]u8 = [0; 1024];
+    let mut clen: i64 = p_normalize_path(file_path[..], mut cur[..]);
+    if clen <= 0 { return 0; }
+    clen = p_parent_dir(cur[0..clen]);
+    let mut depth: i64 = 0;
+    while clen > 0 && depth < pm_max_discover_depth() {
+        let cand_len: i64 = p_join_path(cur[0..clen], "bag-project.json", mut out_path[..]);
+        if cand_len > 0 {
+            let sz: i64 = file_size(out_path[0..cand_len]) else e {
+                let next_len: i64 = p_parent_dir(cur[0..clen]);
+                if next_len == clen { break; }
+                clen = next_len;
+                depth = depth + 1;
+                continue;
+            }
+            if sz >= 0 { return cand_len; }
+        }
+        let next_len: i64 = p_parent_dir(cur[0..clen]);
+        if next_len == clen { break; }
+        clen = next_len;
+        depth = depth + 1;
+    }
+    return 0;
+}
+
+// Walks up at most 10 parent directories from `start_dir` looking for `lib/sys/00-sys.bag`
+// to locate the repository/toolchain root (matches compiler/src/project.cpp find_repo_root).
+fn pm_find_repo_root(start_dir: []u8, allow_files: bool, out_root: []mut u8) -> i64 {
+    if !allow_files { return 0; }
+    let mut cur: [1024]u8 = [0; 1024];
+    let mut probe: [1024]u8 = [0; 1024];
+    let mut clen: i64 = p_normalize_path(start_dir[..], mut cur[..]);
+    if clen <= 0 { return 0; }
+    let mut depth: i64 = 0;
+    while clen > 0 && depth < 10 {
+        let plen: i64 = p_join_path(cur[0..clen], "lib/sys/00-sys.bag", mut probe[..]);
+        if plen > 0 {
+            let sz: i64 = file_size(probe[0..plen]) else e {
+                let next_len: i64 = p_parent_dir(cur[0..clen]);
+                if next_len == clen { break; }
+                clen = next_len;
+                depth = depth + 1;
+                continue;
+            }
+            if sz > 0 {
+                let mut k: i64 = 0;
+                while k < clen && k < len(out_root) {
+                    out_root[k] = cur[k];
+                    k = k + 1;
+                }
+                return k;
+            }
+        }
+        let next_len: i64 = p_parent_dir(cur[0..clen]);
+        if next_len == clen { break; }
+        clen = next_len;
+        depth = depth + 1;
+    }
+    return 0;
+}
+
+fn pm_find_target_by_name(targets: []PmTarget, ntargets: i64, str_buf: []u8, name: []u8) -> i64 {
+    let mut k: i64 = 0;
+    while k < ntargets {
+        let s: PmSlice = targets[k].name;
+        if bytes_equal(str_buf[s.off..s.off + s.slen], name[..]) { return k; }
+        k = k + 1;
+    }
+    return 0 - 1;
+}
+
+fn pm_target_has_flat(t: PmTarget, srcs: []PmSlice, str_buf: []u8, focus_path: []u8) -> bool {
+    let mut k: i64 = t.src0;
+    while k < t.src1 {
+        let s: PmSlice = srcs[k];
+        if p_paths_equal(str_buf[s.off..s.off + s.slen], focus_path[..]) { return true; }
+        k = k + 1;
+    }
+    return false;
+}
+
+// A6.9a (R2-M1): the single authoritative implicit-target precedence order, shared by
+// cold resolution (proj_build_context) and warm lookup (proj_try_warm_snap):
+// default_target first (when it names a target), then every other target in manifest order.
+fn pm_target_at_step(step: i64, def_idx: i64) -> i64 {
+    if def_idx < 0 { return step; }
+    if step == 0 { return def_idx; }
+    if step <= def_idx { return step - 1; }
+    return step;
+}
+
+// Membership decidable without module elaboration: 1 = member, 0 = not a member,
+// -1 = undecidable (module target whose entry is not the focus file; only an
+// elaboration probe can establish transitive membership).
+fn pm_target_static_member(t: PmTarget, srcs: []PmSlice, str_buf: []u8, focus_path: []u8) -> i64 {
+    if t.entry.slen > 0 {
+        if p_paths_equal(str_buf[t.entry.off..t.entry.off + t.entry.slen], focus_path[..]) { return 1; }
+        return 0 - 1;
+    }
+    if pm_target_has_flat(t, srcs[..], str_buf[..], focus_path[..]) { return 1; }
+    return 0;
+}
+
+// Warm-path implicit target selection. Returns a target index only when it is provably the
+// target cold resolution selects: every higher-precedence target is a flat target that does
+// not list the focus file, and the selected target is a flat member or a module entry (cold
+// proj_mod_target_has accepts entry equality before probing). Returns -1 when no target owns
+// the file statically and -2 when a higher-precedence module target might own it
+// transitively; callers must then use cold resolution.
+fn pm_select_target_static(targets: []PmTarget, ntargets: i64, def_idx: i64,
+                           srcs: []PmSlice, str_buf: []u8, focus_path: []u8) -> i64 {
+    let mut step: i64 = 0;
+    while step < ntargets {
+        let ti: i64 = pm_target_at_step(step, def_idx);
+        let m: i64 = pm_target_static_member(targets[ti], srcs[..], str_buf[..], focus_path[..]);
+        if m == 1 { return ti; }
+        if m < 0 { return 0 - 2; }
+        step = step + 1;
+    }
+    return 0 - 1;
+}

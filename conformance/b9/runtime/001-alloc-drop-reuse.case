@@ -1,0 +1,23 @@
+// case: b9-runtime-001
+// expect: return 300
+// spec: B3-02 §6.2, §6.3: a dropped buffer's bytes return to the heap. 300 buffers of 16 MiB (2 097 152 i64),
+//       each allocated, written and dropped, are 4.8 GB in total, more than a native heap without reuse could hold.
+// ---
+fn one(k: i64) -> i64 ! Alloc {
+    let mut b: own []i64 = try alloc [0; 2097152];
+    b[2097151] = k;
+    let v: i64 = b[2097151] - k + 1;
+    drop b;
+    return v;
+}
+
+fn main() -> i64 {
+    let mut n: i64 = 0;
+    let mut k: i64 = 0;
+    while k < 300 {
+        let r: i64 = one(k) else e { return 0 - 1; }
+        n = n + r;
+        k = k + 1;
+    }
+    return n;
+}

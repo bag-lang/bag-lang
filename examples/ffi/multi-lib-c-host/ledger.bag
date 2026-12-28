@@ -1,0 +1,28 @@
+// Multi-library consumer example (Library 1: prefix `ldg`):
+// Computes a bounded ledger summary over an input record and byte buffer.
+error LedgerErr { BAD_RATE = 3, EMPTY = 7 }
+
+extern "C" struct LedgerEntry {
+    account: u32,
+    amount: i64,
+    tax_bps: u16,
+    urgent: bool
+}
+
+extern "C" fn ldg_net_amount(e: LedgerEntry) -> i64 ! LedgerErr as "ldg_net_amount" {
+    if e.tax_bps > 10000 { fail LedgerErr.BAD_RATE; }
+    let tax: i64 = (e.amount * (e.tax_bps as i64)) / 10000;
+    let mut bonus: i64 = 0;
+    if e.urgent { bonus = 50; }
+    return e.amount - tax + bonus;
+}
+
+extern "C" fn ldg_checksum(buf: []u8) -> u64 ! LedgerErr as "ldg_checksum" {
+    if len(buf) == 0 { fail LedgerErr.EMPTY; }
+    let mut h: u64 = 2166136261;
+    for i in 0..len(buf) {
+        h = (h ^ (buf[i] as u64)) * 16777619;
+        h = h & 4294967295;
+    }
+    return h;
+}

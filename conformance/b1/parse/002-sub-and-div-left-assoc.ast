@@ -1,0 +1,2 @@
+(fn s () i64 (block (return (- (- 10 3) 2))))
+(fn d () i64 (block (return (/ (/ 8 4) 2))))

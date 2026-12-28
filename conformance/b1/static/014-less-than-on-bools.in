@@ -1,0 +1,7 @@
+fn f() -> bool {
+    return true < false;
+}
+
+fn main() -> i64 {
+    return 0;
+}

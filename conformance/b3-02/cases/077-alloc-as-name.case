@@ -1,0 +1,9 @@
+// case: b302-077
+// expect: reject P001
+// spec: B3-02 §2.1
+// why: alloc is a keyword
+// ---
+fn main() -> i64 {
+    let alloc = 1;
+    return alloc;
+}

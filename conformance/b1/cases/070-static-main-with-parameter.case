@@ -1,0 +1,7 @@
+// case: b1-070
+// expect: reject T009
+// spec: §6.7
+// ---
+fn main(x: i64) -> i64 {
+    return x;
+}

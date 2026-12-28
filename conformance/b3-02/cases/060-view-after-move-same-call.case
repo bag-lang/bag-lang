@@ -1,0 +1,12 @@
+// case: b302-060
+// expect: reject T020
+// spec: B3-02 §5.2
+// why: x moved by the first argument, viewed by the second
+// ---
+fn f(p: own []u8, s: []u8) -> i64 {
+    return len(p);
+}
+fn main() -> i64 {
+    let x: own []u8 = alloc [1; 2] else e { return 99; }
+    return f(x, x[..]);
+}

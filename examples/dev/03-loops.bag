@@ -1,0 +1,37 @@
+// for, while, loop, break, continue. Returns the sum of the odd numbers below 10 (25),
+// then the same sum computed with the other two loop forms.
+fn sum_for(n: i64) -> i64 {
+    let mut s: i64 = 0;
+    for i in 0..n {
+        if i % 2 == 0 { continue; }
+        s = s + i;
+    }
+    return s;
+}
+
+fn sum_while(n: i64) -> i64 {
+    let mut s: i64 = 0;
+    let mut i: i64 = 1;
+    while i < n {
+        s = s + i;
+        i = i + 2;
+    }
+    return s;
+}
+
+fn sum_loop(n: i64) -> i64 {
+    let mut s: i64 = 0;
+    let mut i: i64 = 0;
+    loop {
+        if i >= n { break; }
+        if i % 2 == 1 { s = s + i; }
+        i = i + 1;
+    }
+    return s;
+}
+
+fn main() -> i64 {
+    if sum_for(10) != 25 || sum_while(10) != 25 || sum_loop(10) != 25 { return 1; }
+    write_stdout("three loops, one sum\n");
+    return 0;
+}

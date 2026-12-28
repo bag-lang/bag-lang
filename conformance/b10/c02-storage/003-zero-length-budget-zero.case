@@ -1,0 +1,12 @@
+// case: b10-c02-zero-length-budget-zero
+// expect: return 0
+// spec: proposed ADR-0026 §6
+// why: a zero-length allocation is valid and owns a destructible empty extent even with a zero abstract-byte budget.
+// ---
+fn main() -> i64 {
+    let empty: own []u8 = alloc [0; 0] else e {
+        match e { Alloc.EXHAUSTED => { return 42; } }
+    }
+    drop empty;
+    return 0;
+}

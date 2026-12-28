@@ -1,0 +1,11 @@
+// case: b302-078
+// expect: reject P001
+// spec: B3-02 §2.1
+// why: drop is a keyword
+// ---
+fn drop() -> i64 {
+    return 0;
+}
+fn main() -> i64 {
+    return 0;
+}

@@ -1,0 +1,8 @@
+// case: b8-055
+// expect: return 22
+// spec: B8-CORE §6.3
+// ---
+error E { A = 1, B = 2 }
+fn f(k: i64) -> i64 ! E { if k == 0 { fail E.A; } fail E.B; }
+fn g(k: i64) -> i64 { let v = f(k) else e { match e { E.A => { return 11; } E.B => { return 22; } } } return v; }
+fn main() -> i64 { return g(1); }

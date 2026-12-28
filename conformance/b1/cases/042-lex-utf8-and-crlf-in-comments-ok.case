@@ -1,0 +1,9 @@
+// case: b1-042
+// expect: return 3
+// spec: §1.1 §1.2 §2.2
+// ---
+// café — UTF-8 is fine in comments
+fn main() -> i64 {
+    // CRLF line endings are fine
+    return 3;
+}

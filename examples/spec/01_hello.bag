@@ -1,0 +1,5 @@
+// SPEC-02 / SPEC-07: Hello world executable specification example
+fn main() -> i64 {
+    write_stdout("hello world\n");
+    return 0;
+}

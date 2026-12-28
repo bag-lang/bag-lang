@@ -1,0 +1,526 @@
+// Campaign A6.9c — native `baglang/context` extension (docs/lsp/PROTOCOL.md).
+//
+// The response follows the hosted `bagc-intelligence-v1` context schema
+// (compiler/src/analysis_json.cpp format_context_json). Project discovery, target
+// selection, overlay precedence and composition all come from the authoritative
+// proj_build_context used by every other query; this file only serialises the result.
+// No new host service is used: sources are those proj_build_context already read
+// under the files capability, and a standalone unopened document is read only when
+// the files capability is granted.
+
+// ---- SHA-256 (FIPS 180-4) over 32-bit words held in u64. Pure computation.
+
+fn sha_k(i: i64) -> u64 {
+    let k: [64]u64 = [1116352408, 1899447441, 3049323471, 3921009573, 961987163, 1508970993, 2453635748, 2870763221,
+                      3624381080, 310598401, 607225278, 1426881987, 1925078388, 2162078206, 2614888103, 3248222580,
+                      3835390401, 4022224774, 264347078, 604807628, 770255983, 1249150122, 1555081692, 1996064986,
+                      2554220882, 2821834349, 2952996808, 3210313671, 3336571891, 3584528711, 113926993, 338241895,
+                      666307205, 773529912, 1294757372, 1396182291, 1695183700, 1986661051, 2177026350, 2456956037,
+                      2730485921, 2820302411, 3259730800, 3345764771, 3516065817, 3600352804, 4094571909, 275423344,
+                      430227734, 506948616, 659060556, 883997877, 958139571, 1322822218, 1537002063, 1747873779,
+                      1955562222, 2024104815, 2227730452, 2361852424, 2428436474, 2756734187, 3204031479, 3329325298];
+    return k[i];
+}
+
+fn sha_rotr(x: u64, n: u32) -> u64 {
+    return ((x >> n) | (x << (32 - n))) & 4294967295;
+}
+
+// Byte `i` of the padded message for an `mlen`-byte input whose padded length is `plen`.
+fn sha_pad_byte(data: []u8, mlen: i64, plen: i64, i: i64) -> u64 {
+    if i < mlen { return data[i] as u64; }
+    if i == mlen { return 128; }
+    if i >= plen - 8 {
+        let bits: u64 = (mlen as u64) * 8;
+        let shift: u32 = ((plen - 1 - i) * 8) as u32;
+        return (bits >> shift) & 255;
+    }
+    return 0;
+}
+
+// Writes the 64 lowercase hex digits of SHA-256(data) at out[at..at+64]; returns at + 64.
+fn ctx_sha256_hex(data: []u8, out: []mut u8, at: i64) -> i64 {
+    let mut h: [8]u64 = [1779033703, 3144134277, 1013904242, 2773480762, 1359893119, 2600822924, 528734635, 1541459225];
+    let mlen: i64 = len(data);
+    let plen: i64 = ((mlen + 9 + 63) / 64) * 64;
+    let mut w: [64]u64 = [0; 64];
+    let mut blk: i64 = 0;
+    while blk < plen {
+        let mut t: i64 = 0;
+        while t < 16 {
+            let p: i64 = blk + t * 4;
+            w[t] = (sha_pad_byte(data[..], mlen, plen, p) << 24) | (sha_pad_byte(data[..], mlen, plen, p + 1) << 16) |
+                   (sha_pad_byte(data[..], mlen, plen, p + 2) << 8) | sha_pad_byte(data[..], mlen, plen, p + 3);
+            t = t + 1;
+        }
+        while t < 64 {
+            let x15: u64 = w[t - 15];
+            let x2: u64 = w[t - 2];
+            let s0: u64 = sha_rotr(x15, 7) ^ sha_rotr(x15, 18) ^ (x15 >> 3);
+            let s1: u64 = sha_rotr(x2, 17) ^ sha_rotr(x2, 19) ^ (x2 >> 10);
+            w[t] = (w[t - 16] + s0 + w[t - 7] + s1) & 4294967295;
+            t = t + 1;
+        }
+        let mut a: u64 = h[0];
+        let mut b: u64 = h[1];
+        let mut c: u64 = h[2];
+        let mut d: u64 = h[3];
+        let mut e: u64 = h[4];
+        let mut f: u64 = h[5];
+        let mut g: u64 = h[6];
+        let mut hh: u64 = h[7];
+        t = 0;
+        while t < 64 {
+            let bs1: u64 = sha_rotr(e, 6) ^ sha_rotr(e, 11) ^ sha_rotr(e, 25);
+            let ch: u64 = (e & f) ^ ((e ^ 4294967295) & g);
+            let t1: u64 = (hh + bs1 + ch + sha_k(t) + w[t]) & 4294967295;
+            let bs0: u64 = sha_rotr(a, 2) ^ sha_rotr(a, 13) ^ sha_rotr(a, 22);
+            let mj: u64 = (a & b) ^ (a & c) ^ (b & c);
+            let t2: u64 = (bs0 + mj) & 4294967295;
+            hh = g;
+            g = f;
+            f = e;
+            e = (d + t1) & 4294967295;
+            d = c;
+            c = b;
+            b = a;
+            a = (t1 + t2) & 4294967295;
+            t = t + 1;
+        }
+        h[0] = (h[0] + a) & 4294967295;
+        h[1] = (h[1] + b) & 4294967295;
+        h[2] = (h[2] + c) & 4294967295;
+        h[3] = (h[3] + d) & 4294967295;
+        h[4] = (h[4] + e) & 4294967295;
+        h[5] = (h[5] + f) & 4294967295;
+        h[6] = (h[6] + g) & 4294967295;
+        h[7] = (h[7] + hh) & 4294967295;
+        blk = blk + 64;
+    }
+    let mut n: i64 = at;
+    let mut wi: i64 = 0;
+    while wi < 8 {
+        let mut nib: i64 = 0;
+        while nib < 8 {
+            let sh: u32 = (28 - nib * 4) as u32;
+            out[n] = ls_hex_digit(((h[wi] >> sh) & 15) as i64);
+            n = n + 1;
+            nib = nib + 1;
+        }
+        wi = wi + 1;
+    }
+    return n;
+}
+
+// ---- Bounded writers: each returns the new length, or -1 once `lim` would be exceeded
+// (complete-or-error: a context response is never truncated).
+
+fn ctx_put(out: []mut u8, n: i64, lim: i64, s: []u8) -> i64 {
+    if n < 0 || n + len(s) > lim { return 0 - 1; }
+    return ls_put(mut out[..], n, s[..]);
+}
+
+fn ctx_put_str(out: []mut u8, n: i64, lim: i64, s: []u8) -> i64 {
+    if n < 0 || n + 6 * len(s) + 2 > lim { return 0 - 1; }
+    let mut m: i64 = ls_put(mut out[..], n, "\"");
+    m = ls_put_json_escaped(mut out[..], m, lim, s[..]);
+    return ls_put(mut out[..], m, "\"");
+}
+
+// A path string with its drive letter lowercased (hosted normalize_path: "c:/…").
+fn ctx_put_path(out: []mut u8, n: i64, lim: i64, s: []u8) -> i64 {
+    let m: i64 = ctx_put_str(mut out[..], n, lim, s[..]);
+    if m >= 0 && len(s) >= 2 && s[1] == ':' && s[0] >= 'A' && s[0] <= 'Z' {
+        out[n + 1] = s[0] + 32;
+    }
+    return m;
+}
+
+fn ctx_put_int(out: []mut u8, n: i64, lim: i64, v: i64) -> i64 {
+    if n < 0 || n + 24 > lim { return 0 - 1; }
+    return ls_put_int(mut out[..], n, v);
+}
+
+fn ctx_put_bool(out: []mut u8, n: i64, lim: i64, v: bool) -> i64 {
+    if v { return ctx_put(mut out[..], n, lim, "true"); }
+    return ctx_put(mut out[..], n, lim, "false");
+}
+
+fn ctx_put_sha(out: []mut u8, n: i64, lim: i64, data: []u8) -> i64 {
+    if n < 0 || n + 66 > lim { return 0 - 1; }
+    let mut m: i64 = ls_put(mut out[..], n, "\"");
+    m = ctx_sha256_hex(data[..], mut out[..], m);
+    return ls_put(mut out[..], m, "\"");
+}
+
+fn ctx_max0(v: i64) -> i64 {
+    if v < 0 { return 0; }
+    return v;
+}
+
+fn ctx_count_nl(s: []u8) -> i64 {
+    let mut c: i64 = 0;
+    let mut k: i64 = 0;
+    while k < len(s) {
+        if s[k] == 10 { c = c + 1; }
+        k = k + 1;
+    }
+    return c;
+}
+
+fn ctx_put_key(out: []mut u8, n: i64, lim: i64, key: []u8) -> i64 {
+    let mut m: i64 = ctx_put(mut out[..], n, lim, "\"");
+    m = ctx_put(mut out[..], m, lim, key[..]);
+    return ctx_put(mut out[..], m, lim, "\":");
+}
+
+// `"schema_version":…,"command":"context","bagc_revision":…,"ok":` prefix of every response.
+fn ctx_put_header(out: []mut u8, lim: i64, ok: bool) -> i64 {
+    let mut n: i64 = ls_put(mut out[..], 0, ",\"result\":{\"schema_version\":\"bagc-intelligence-v1\",\"command\":\"context\",");
+    n = ctx_put(mut out[..], n, lim, "\"bagc_revision\":\"bag-lsp-native-0.1.0\",\"ok\":");
+    return ctx_put_bool(mut out[..], n, lim, ok);
+}
+
+fn ctx_send_error(out: []mut u8, b: []u8, id: i64, msg: []u8) -> i64 {
+    let lim: i64 = len(out);
+    let mut n: i64 = ctx_put_header(mut out[..], lim, false);
+    n = ctx_put(mut out[..], n, lim, ",\"error\":");
+    n = ctx_put_str(mut out[..], n, lim, msg[..]);
+    n = ctx_put(mut out[..], n, lim, "}}");
+    if n < 0 { return ls_send_exhausted(mut out[..], b[..], id); }
+    return ls_send_with_id(out[..], n, b[..], id);
+}
+
+// Fields common to project and standalone contexts, up to and including "focus_file".
+fn ctx_put_summary_head(out: []mut u8, n0: i64, lim: i64, st: []LsState, is_project: bool,
+                        pname: []u8, has_manifest: bool, manifest: []u8, root: []u8, tname: []u8,
+                        target_prof: []u8, entrypoint: []u8, has_ep: bool, entry_required: bool, allow_order: i64, focus: []u8) -> i64 {
+    let mut n: i64 = ctx_put(mut out[..], n0, lim, "\"context\":{\"is_project\":");
+    n = ctx_put_bool(mut out[..], n, lim, is_project);
+    n = ctx_put(mut out[..], n, lim, ",\"schema_version\":\"bag-project-v1\",\"project_name\":");
+    n = ctx_put_str(mut out[..], n, lim, pname[..]);
+    n = ctx_put(mut out[..], n, lim, ",\"manifest_path\":");
+    if has_manifest {
+        n = ctx_put_path(mut out[..], n, lim, manifest[..]);
+    } else {
+        n = ctx_put(mut out[..], n, lim, "null");
+    }
+    n = ctx_put(mut out[..], n, lim, ",\"root_dir\":");
+    n = ctx_put_path(mut out[..], n, lim, root[..]);
+    n = ctx_put(mut out[..], n, lim, ",\"target_name\":");
+    n = ctx_put_str(mut out[..], n, lim, tname[..]);
+    // The session profile option overrides the target's profile, as in hosted `bagc lsp`.
+    n = ctx_put(mut out[..], n, lim, ",\"profile\":");
+    if st[0].prof_override == 2 {
+        n = ctx_put_str(mut out[..], n, lim, "general");
+    } else if st[0].prof_override == 1 {
+        n = ctx_put_str(mut out[..], n, lim, "bounded");
+    } else {
+        n = ctx_put_str(mut out[..], n, lim, target_prof[..]);
+    }
+    n = ctx_put(mut out[..], n, lim, ",\"entrypoint\":");
+    if has_ep {
+        n = ctx_put_str(mut out[..], n, lim, entrypoint[..]);
+    } else {
+        n = ctx_put(mut out[..], n, lim, "\"main\"");
+    }
+    n = ctx_put(mut out[..], n, lim, ",\"entrypoint_required\":");
+    n = ctx_put_bool(mut out[..], n, lim, entry_required);
+    n = ctx_put(mut out[..], n, lim, ",\"allowed_services\":[");
+    // Services in the manifest's declared order (hosted keeps that order).
+    let mut digits: [8]i64 = [0; 8];
+    let mut nd: i64 = 0;
+    let mut rest: i64 = allow_order;
+    while rest > 0 && nd < 8 {
+        digits[nd] = rest % 32;
+        rest = rest / 32;
+        nd = nd + 1;
+    }
+    let mut di: i64 = nd - 1;
+    while di >= 0 {
+        let bit: i64 = digits[di];
+        if di < nd - 1 { n = ctx_put(mut out[..], n, lim, ", "); }
+        if bit == 1 { n = ctx_put(mut out[..], n, lim, "\"files\""); }
+        if bit == 2 { n = ctx_put(mut out[..], n, lim, "\"clock\""); }
+        if bit == 4 { n = ctx_put(mut out[..], n, lim, "\"console\""); }
+        if bit == 8 { n = ctx_put(mut out[..], n, lim, "\"window\""); }
+        if bit == 16 { n = ctx_put(mut out[..], n, lim, "\"foreign\""); }
+        di = di - 1;
+    }
+    n = ctx_put(mut out[..], n, lim, "],\"focus_file\":");
+    return ctx_put_path(mut out[..], n, lim, focus[..]);
+}
+
+fn ctx_put_source(out: []mut u8, n0: i64, lim: i64, index: i64, path: []u8, resolved: []u8, text: []u8,
+                  is_override: bool, is_sys: bool, cstart: i64, cend: i64, lstart: i64) -> i64 {
+    let lcount: i64 = ctx_count_nl(text[..]) + 1;
+    let mut n: i64 = ctx_put(mut out[..], n0, lim, "{\"index\":");
+    n = ctx_put_int(mut out[..], n, lim, index);
+    n = ctx_put(mut out[..], n, lim, ",\"path\":");
+    n = ctx_put_path(mut out[..], n, lim, path[..]);
+    n = ctx_put(mut out[..], n, lim, ",\"resolved_path\":");
+    n = ctx_put_path(mut out[..], n, lim, resolved[..]);
+    n = ctx_put(mut out[..], n, lim, ",\"sha256\":");
+    n = ctx_put_sha(mut out[..], n, lim, text[..]);
+    n = ctx_put(mut out[..], n, lim, ",\"is_override\":");
+    n = ctx_put_bool(mut out[..], n, lim, is_override);
+    n = ctx_put(mut out[..], n, lim, ",\"is_sys_library\":");
+    n = ctx_put_bool(mut out[..], n, lim, is_sys);
+    n = ctx_put(mut out[..], n, lim, ",\"byte_length\":");
+    n = ctx_put_int(mut out[..], n, lim, len(text));
+    n = ctx_put(mut out[..], n, lim, ",\"line_count\":");
+    n = ctx_put_int(mut out[..], n, lim, lcount);
+    n = ctx_put(mut out[..], n, lim, ",\"composed_byte_start\":");
+    n = ctx_put_int(mut out[..], n, lim, cstart);
+    n = ctx_put(mut out[..], n, lim, ",\"composed_byte_end\":");
+    n = ctx_put_int(mut out[..], n, lim, cend);
+    n = ctx_put(mut out[..], n, lim, ",\"composed_line_start\":");
+    n = ctx_put_int(mut out[..], n, lim, lstart);
+    n = ctx_put(mut out[..], n, lim, ",\"composed_line_end\":");
+    n = ctx_put_int(mut out[..], n, lim, lstart + lcount - 1);
+    return ctx_put(mut out[..], n, lim, "}");
+}
+
+fn ctx_put_tail(out: []mut u8, n0: i64, lim: i64, comp: []u8) -> i64 {
+    let mut n: i64 = ctx_put(mut out[..], n0, lim, ",\"composed_sha256\":");
+    n = ctx_put_sha(mut out[..], n, lim, comp[..]);
+    n = ctx_put(mut out[..], n, lim, ",\"composed_bytes\":");
+    n = ctx_put_int(mut out[..], n, lim, len(comp));
+    return ctx_put(mut out[..], n, lim, ",\"sources\":[");
+}
+
+fn ctx_put_position_encoding(out: []mut u8, n0: i64, lim: i64, utf8: bool) -> i64 {
+    let mut n: i64 = ctx_put(mut out[..], n0, lim,
+        ",\"position_encoding\":{\"cli_line_base\":1,\"cli_column_base\":1,\"cli_column_unit\":\"bytes\",\"lsp_line_base\":0,\"lsp_character_base\":0,\"lsp_character_unit\":");
+    // Reports the negotiated position encoding unit (matching hosted after DIV-CTX-04 fix).
+    if utf8 {
+        n = ctx_put(mut out[..], n, lim, "\"utf8\"},");
+    } else {
+        n = ctx_put(mut out[..], n, lim, "\"utf16\"},");
+    }
+    return n;
+}
+
+// Reads a whole file of at most len(buf) - 1 bytes; -1 when unreadable or too large.
+fn ctx_read_disk(path: []u8, buf: []mut u8) -> i64 {
+    let sz: i64 = file_size(path[..]) else ef { return 0 - 1; }
+    if sz < 0 || sz >= len(buf) { return 0 - 1; }
+    if sz == 0 { return 0; }
+    if !m_read_whole(path[..], mut buf[0..sz]) { return 0 - 1; }
+    return sz;
+}
+
+// Composed extent of file `fid`: which 0 = smallest start of a non-synthetic segment,
+// 1 = largest end of a non-synthetic segment, 2 = smallest start of any segment,
+// 3 = largest end of any segment. -1 if none.
+fn ctx_file_span(segs: []SrcMapSeg, nsegs: i64, fid: i64, which: i64) -> i64 {
+    let mut r: i64 = 0 - 1;
+    let mut k: i64 = 0;
+    while k < nsegs {
+        let sg: SrcMapSeg = segs[k];
+        if sg.file_id == fid && (which >= 2 || sg.kind != sm_kind_synth()) {
+            if which == 1 || which == 3 {
+                if sg.comp_end > r { r = sg.comp_end; }
+            } else if r < 0 || sg.comp_start < r {
+                r = sg.comp_start;
+            }
+        }
+        k = k + 1;
+    }
+    return r;
+}
+
+// Handles `baglang/context`. `uri` indexes the request's textDocument.uri string.
+fn proj_send_context(out: []mut u8, b: []u8, id: i64, uri: i64, focus_text: []u8, has_focus_text: bool,
+                     st: []LsState, proj_cfg: []u8, docs: []LsDoc, names: []u8, doc_buf: []u8) -> i64 {
+    let uri_end: i64 = j_string_end(b[..], uri);
+    let mut comp_cap: i64 = 262144;
+    let mut osrc_cap: i64 = 262144;
+    let mut seg_cap: i64 = 4096;
+    let mut file_cap: i64 = 64;
+    let mut pstr_cap: i64 = 32768;
+    if st[0].general_heap {
+        comp_cap = 2621440;
+        osrc_cap = 2621440;
+        seg_cap = 32768;
+        file_cap = 256;
+        pstr_cap = 262144;
+    }
+    let mut comp_src: own []u8 = alloc [0; comp_cap] else e0 { return ls_send_exhausted(mut out[..], b[..], id); }
+    let mut osrc: own []u8 = alloc [0; osrc_cap] else e1 { return ls_send_exhausted(mut out[..], b[..], id); }
+    let mut files: own []ProjFile = alloc [empty_proj_file(); file_cap] else e2 { return ls_send_exhausted(mut out[..], b[..], id); }
+    let mut segs: own []SrcMapSeg = alloc [empty_src_seg(); seg_cap] else e3 { return ls_send_exhausted(mut out[..], b[..], id); }
+    let mut pstr: own []u8 = alloc [0; pstr_cap] else e4 { return ls_send_exhausted(mut out[..], b[..], id); }
+    let mut pstr_u: [1]i64 = [0];
+    let mut ctx: [1]ProjCtx = [empty_proj_ctx()];
+    let mut err_buf: [1024]u8 = [0; 1024];
+
+    proj_build_context(b[uri..uri_end], focus_text[..], has_focus_text,
+                       st[..], proj_cfg[..], docs[..], names[..], doc_buf[..],
+                       mut ctx[..], mut err_buf[..], mut comp_src[..], mut osrc[..],
+                       mut files[..], mut segs[..], mut pstr[..], mut pstr_u[..]);
+    // A closed standalone document is classified from its text on disk, as the hosted server reads it:
+    // module-mode text there selects the standalone module program (files capability only).
+    if ctx[0].kind == proj_kind_plain() && !has_focus_text && st[0].allow_files {
+        let mut ud: [1024]u8 = [0; 1024];
+        let ul: i64 = pm_decode_str(b[uri..uri_end], 0, mut ud[..]);
+        let mut fp: [1024]u8 = [0; 1024];
+        let mut fl: i64 = 0;
+        if ul > 0 { fl = p_uri_to_path(ud[0..ul], mut fp[..]); }
+        if fl > 0 {
+            let mut dcap: i64 = source_limit() + 2;
+            if st[0].general { dcap = 2097152 + 2; }
+            let mut dtext: own []u8 = alloc [0; dcap] else e6 { return ls_send_exhausted(mut out[..], b[..], id); }
+            let dl: i64 = ctx_read_disk(fp[0..fl], mut dtext[0..dcap - 1]);
+            if dl > 0 && ls_is_module_mode(dtext[0..dl]) {
+                ctx[0] = empty_proj_ctx();
+                pstr_u[0] = 0;
+                proj_build_context(b[uri..uri_end], dtext[0..dl], true,
+                                   st[..], proj_cfg[..], docs[..], names[..], doc_buf[..],
+                                   mut ctx[..], mut err_buf[..], mut comp_src[..], mut osrc[..],
+                                   mut files[..], mut segs[..], mut pstr[..], mut pstr_u[..]);
+            }
+        }
+    }
+    let kind: i64 = ctx[0].kind;
+    if kind == proj_kind_exhausted() { return ls_send_exhausted(mut out[..], b[..], id); }
+    if kind == proj_kind_err() {
+        return ctx_send_error(mut out[..], b[..], id, err_buf[0..ctx[0].err_len]);
+    }
+    if kind == proj_kind_mod_diag() {
+        let mut msg: [1100]u8 = [0; 1100];
+        let mut mn: i64 = ls_put(mut msg[..], 0, "module elaboration failed in '");
+        let pl: i64 = ctx[0].mod_fail_path_len;
+        if pl > 0 && pl <= 1024 { mn = ls_put(mut msg[..], mn, err_buf[0..pl]); }
+        mn = ls_put(mut msg[..], mn, "'");
+        return ctx_send_error(mut out[..], b[..], id, msg[0..mn]);
+    }
+
+    // Decode the focus path (proj_build_context succeeded or classified the document as plain).
+    let mut uri_dec: [1024]u8 = [0; 1024];
+    let ulen: i64 = pm_decode_str(b[uri..uri_end], 0, mut uri_dec[..]);
+    let mut focus: [1024]u8 = [0; 1024];
+    let mut flen: i64 = 0;
+    if ulen > 0 { flen = p_uri_to_path(uri_dec[0..ulen], mut focus[..]); }
+    if flen <= 0 {
+        return ctx_send_error(mut out[..], b[..], id, "no source files specified for compilation context");
+    }
+    let lim: i64 = len(out);
+    let mut n: i64 = ctx_put_header(mut out[..], lim, true);
+    n = ctx_put_position_encoding(mut out[..], n, lim, st[0].utf8_pos);
+    let dir_len: i64 = p_parent_dir(focus[0..flen]);
+
+    if kind == proj_kind_plain() {
+        // Standalone single document: the open buffer, else the file on disk (files capability only).
+        let mut cap: i64 = source_limit() + 2;
+        if st[0].general { cap = 2097152 + 2; }
+        if has_focus_text { cap = len(focus_text) + 2; }
+        let mut disk: own []u8 = alloc [0; cap] else e5 { return ls_send_exhausted(mut out[..], b[..], id); }
+        let mut text_len: i64 = 0;
+        if has_focus_text {
+            text_len = len(focus_text);
+            let mut k: i64 = 0;
+            while k < text_len { disk[k] = focus_text[k]; k = k + 1; }
+        } else {
+            let mut ok_read: bool = false;
+            if st[0].allow_files {
+                let sz: i64 = ctx_read_disk(focus[0..flen], mut disk[0..cap - 1]);
+                if sz >= 0 {
+                    text_len = sz;
+                    ok_read = true;
+                }
+            }
+            if !ok_read {
+                let mut msg: [2200]u8 = [0; 2200];
+                let mut mn: i64 = ls_put(mut msg[..], 0, "cannot read source file '");
+                let p0: i64 = mn;
+                mn = ls_put(mut msg[..], mn, focus[0..flen]);
+                mn = ls_put(mut msg[..], mn, "' (resolved: '");
+                let p1: i64 = mn;
+                mn = ls_put(mut msg[..], mn, focus[0..flen]);
+                mn = ls_put(mut msg[..], mn, "')");
+                if flen >= 2 && focus[1] == ':' && focus[0] >= 'A' && focus[0] <= 'Z' {
+                    msg[p0] = focus[0] + 32;
+                    msg[p1] = focus[0] + 32;
+                }
+                return ctx_send_error(mut out[..], b[..], id, msg[0..mn]);
+            }
+        }
+        n = ctx_put_summary_head(mut out[..], n, lim, st[..], false, "single-file", false, "",
+                                 focus[0..dir_len], "default", "b8-core", "", false, true, 0, focus[0..flen]);
+        let mut comp_len: i64 = text_len;
+        if text_len > 0 && disk[text_len - 1] != 10 {
+            disk[text_len] = 10;
+            comp_len = text_len + 1;
+        }
+        n = ctx_put_tail(mut out[..], n, lim, disk[0..comp_len]);
+        n = ctx_put_source(mut out[..], n, lim, 0, focus[0..flen], focus[0..flen], disk[0..text_len],
+                           has_focus_text, false, 0, text_len, 1);
+        n = ctx_put(mut out[..], n, lim, "]}}}");
+        if n < 0 { return ls_send_exhausted(mut out[..], b[..], id); }
+        return ls_send_with_id(out[..], n, b[..], id);
+    }
+
+    // Project (flat or module target) or standalone module program.
+    let is_project: bool = kind == proj_kind_flat() || kind == proj_kind_mod_target();
+    let clen: i64 = ctx[0].comp_len;
+    if ctx[0].has_meta {
+        let c: ProjCtx = ctx[0];
+        n = ctx_put_summary_head(mut out[..], n, lim, st[..], is_project, pstr[c.pname_off..c.pname_off + c.pname_len],
+                                 true, pstr[c.man_off..c.man_off + c.man_len], pstr[c.root_off..c.root_off + c.root_len],
+                                 pstr[c.tname_off..c.tname_off + c.tname_len], pstr[c.prof_off..c.prof_off + c.prof_len],
+                                 pstr[c.ep_off..c.ep_off + ctx_max0(c.ep_len)], c.ep_len >= 0,
+                                 c.require_main && !c.library, c.allow_order, focus[0..flen]);
+    } else {
+        n = ctx_put_summary_head(mut out[..], n, lim, st[..], false, "single-file", false, "",
+                                 focus[0..dir_len], "default", "b8-core", "", false, true, 0, focus[0..flen]);
+    }
+    n = ctx_put_tail(mut out[..], n, lim, comp_src[0..clen]);
+    // Composed spans follow the hosted rules (compiler/src/project.cpp): a flat source spans its own
+    // bytes (an injected trailing newline excluded); a module file starts at its first mapped byte
+    // (after its `// module` header) and ends where the next file's header starts.
+    let is_mod: bool = kind == proj_kind_mod_target() || kind == proj_kind_mod_standalone();
+    let mut prev_end: i64 = 0;
+    let mut fi: i64 = 0;
+    while fi < ctx[0].nfiles {
+        let f: ProjFile = files[fi];
+        let cs: i64 = ctx_file_span(segs[..], ctx[0].nsegs, fi, 0);
+        let mut ce: i64 = ctx_file_span(segs[..], ctx[0].nsegs, fi, 1);
+        let mut cs2: i64 = cs;
+        let mut lstart: i64 = 0;
+        if cs < 0 {
+            // No mapped byte (an empty file): a module file starts after its synthetic header.
+            cs2 = prev_end;
+            if is_mod {
+                cs2 = 0;
+                let he: i64 = ctx_file_span(segs[..], ctx[0].nsegs, fi, 3);
+                if he >= 0 { cs2 = he; }
+                lstart = ctx_count_nl(comp_src[0..cs2]) + 1;
+            }
+            ce = cs2;
+        } else {
+            lstart = ctx_count_nl(comp_src[0..cs]) + 1;
+        }
+        if !is_mod && cs < 0 { lstart = ctx_count_nl(comp_src[0..cs2]) + 1; }
+        if is_mod {
+            if fi + 1 < ctx[0].nfiles {
+                let nh: i64 = ctx_file_span(segs[..], ctx[0].nsegs, fi + 1, 2);
+                if nh >= 0 { ce = nh; }
+            } else {
+                ce = clen;
+            }
+        }
+        if ce > prev_end { prev_end = ce; }
+        let mut d0: i64 = f.path_off;
+        let mut dl: i64 = f.path_len;
+        if kind == proj_kind_flat() && !f.is_sys_lib { d0 = f.disp_off; dl = f.disp_len; }
+        if fi > 0 { n = ctx_put(mut out[..], n, lim, ","); }
+        n = ctx_put_source(mut out[..], n, lim, fi, pstr[d0..d0 + dl], pstr[f.path_off..f.path_off + f.path_len],
+                           osrc[f.osrc_off..f.osrc_off + f.osrc_len],
+                           f.is_overlay, f.is_sys_lib, cs2, ce, lstart);
+        fi = fi + 1;
+    }
+    n = ctx_put(mut out[..], n, lim, "]}}}");
+    if n < 0 { return ls_send_exhausted(mut out[..], b[..], id); }
+    return ls_send_with_id(out[..], n, b[..], id);
+}

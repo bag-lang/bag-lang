@@ -1,0 +1,11 @@
+// case: b10-general-declared-size-wins
+// expect: return 5
+// profile: general
+// spec: proposed ADR-0026; docs/spec/B10-GENERAL.md
+// why: a program declaring its own type size keeps it
+// ---
+struct size { a: i64 }
+fn main() -> i64 {
+    let s: size = size { a: 5 };
+    return s.a;
+}

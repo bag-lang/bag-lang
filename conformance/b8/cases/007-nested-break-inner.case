@@ -1,0 +1,13 @@
+// case: b8-007
+// expect: return 30
+// spec: B8-CORE §6.1, §7.1
+// why: break leaves only the inner loop; each of 10 outer runs adds 3 (j = 0, 1, 2)
+// ---
+fn main() -> i64 {
+    let mut s: i64 = 0;
+    for i in 0..10 {
+        let mut j: i64 = 0;
+        loop { if j == 3 { break; } s = s + 1; j = j + 1; }
+    }
+    return s;
+}

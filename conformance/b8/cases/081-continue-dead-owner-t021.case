@@ -1,0 +1,8 @@
+// case: b8-081
+// expect: reject T021
+// spec: B8-CORE §6.4
+// ---
+fn main() -> i64 {
+    let b = alloc [0 as u8; 1] else e { return 1; }
+    loop { drop b; continue; }
+}

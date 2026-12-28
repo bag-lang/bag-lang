@@ -1,0 +1,6 @@
+use a;
+fn h() -> i64 {
+    return
+        a::f() + nope();
+}
+fn main() -> i64 { return h(); }

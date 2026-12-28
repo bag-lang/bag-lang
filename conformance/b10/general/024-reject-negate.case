@@ -1,0 +1,11 @@
+// case: b10-general-reject-negate
+// expect: reject T003
+// profile: general
+// spec: proposed ADR-0026; docs/spec/B10-GENERAL.md
+// why: no negation of size
+// ---
+fn main() -> i64 {
+    let a: size = 3;
+    let b: size = -a;
+    return b as i64;
+}

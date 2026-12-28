@@ -1,0 +1,15 @@
+// case: b9-runtime-003
+// expect: return 100000
+// spec: B3-02 §6.2: a zero-length alloc succeeds (it uses no capacity) and gives a non-empty owner of length 0.
+// ---
+fn main() -> i64 {
+    let mut n: i64 = 0;
+    let mut k: i64 = 0;
+    while k < 100000 {
+        let mut z: own []u16 = alloc [7; 0] else e { return 0 - 1; }
+        n = n + len(z) + 1;
+        drop z;
+        k = k + 1;
+    }
+    return n;
+}

@@ -1,0 +1,21 @@
+// Request and response on the standard streams. Output is delivered before each read
+// that may block (B8-CORE 7.6), so a peer waiting for the prompt receives it: no flush call.
+// Reads one byte commands: 'u' uppercase the next byte, 'q' quit, anything else echoes.
+fn main() -> i64 {
+    let mut c: [1]u8 = [0; 1];
+    loop {
+        write_stdout("> ");
+        if read_stdin(mut c[..]) == 0 { break; }
+        match c[0] {
+            'q' => { break; }
+            'u' => {
+                if read_stdin(mut c[..]) == 0 { break; }
+                if c[0] >= 'a' && c[0] <= 'z' { c[0] = c[0] - 32; }
+                write_stdout(c[..]);
+            }
+            else => { write_stdout(c[..]); }
+        }
+    }
+    write_stdout("bye\n");
+    return 0;
+}

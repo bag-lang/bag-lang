@@ -1,0 +1,7 @@
+// case: b1-069
+// expect: reject T009
+// spec: §6.7
+// ---
+fn start() -> i64 {
+    return 0;
+}

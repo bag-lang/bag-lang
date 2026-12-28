@@ -1,0 +1,155 @@
+use std::bytes;
+use std::algo;
+use std::num;
+use std::binary;
+
+fn test_bytes() -> i64 {
+    if !bytes::equal("hello", "hello") { return 1; }
+    if bytes::equal("hello", "hell!") { return 2; }
+    if bytes::equal("abc", "abcd") { return 36; }
+    if bytes::compare("abc", "abd") != -1 { return 3; }
+    if bytes::compare("abd", "abc") != 1 { return 4; }
+    if bytes::compare("ab", "abc") != -1 { return 5; }
+    if bytes::compare("", "") != 0 { return 6; }
+    if !bytes::starts_with("foobar", "foo") { return 7; }
+    if bytes::starts_with("fo", "foo") { return 8; }
+    if !bytes::ends_with("foobar", "bar") { return 9; }
+    if bytes::index_of_byte("banana", 'a') != 1 { return 10; }
+    if bytes::last_index_of_byte("banana", 'a') != 5 { return 11; }
+    if bytes::index_of("abracadabra", "cada") != 4 { return 12; }
+    if bytes::index_of("abc", "") != 0 { return 13; }
+    if bytes::count_byte("banana", 'a') != 3 { return 14; }
+
+    // Overlap-safe move_range (right and left)
+    let mut b: [8]u8 = [0; 8];
+    let _c1: i64 = bytes::copy_exact(mut b[..], "ABCDEFGH") else e { return 15; }
+    let _m1: i64 = bytes::move_range(mut b[..], 2, 0, 5) else e { return 16; }
+    if !bytes::equal(b[..], "ABABCDEH") { return 17; }
+    let _m2: i64 = bytes::move_range(mut b[..], 0, 2, 5) else e { return 18; }
+    if !bytes::equal(b[..], "ABCDEDEH") { return 19; }
+    // Out-of-bounds move_range must fail atomically without modifying b
+    let _m3: i64 = bytes::move_range(mut b[..], 5, 0, 4) else e {
+        if e != bytes::BytesErr.OUT_OF_BOUNDS { return 20; }
+        if !bytes::equal(b[..], "ABCDEDEH") { return 21; }
+        // Bounded builder + failure atomicity
+        let mut out: [5]u8 = [0; 5];
+        let st0: bytes::BufState = bytes::buf_init(5) else e2 { return 22; }
+        let st1: bytes::BufState = bytes::buf_append(st0, mut out[..], "hi") else e2 { return 23; }
+        let st: bytes::BufState = bytes::buf_push_byte(st1, mut out[..], '!') else e2 { return 24; }
+        if st.used != 3 { return 25; }
+        // Try appending 3 bytes when only 2 remain -> must fail CAPACITY and leave out[0..3] & out[3..5] unchanged
+        let _st2: bytes::BufState = bytes::buf_append(st, mut out[..], "XYZ") else e2 {
+            if e2 != bytes::BytesErr.CAPACITY { return 26; }
+            if !bytes::equal(out[0..3], "hi!") { return 27; }
+            if out[3] != 0 || out[4] != 0 { return 28; }
+            // Exact capacity must succeed
+            let st_final: bytes::BufState = bytes::buf_append(st, mut out[..], "OK") else e3 { return 29; }
+            if st_final.used != 5 || !bytes::equal(out[..], "hi!OK") { return 30; }
+            // alloc_copy growth
+            let mut ob: own []u8 = alloc [0; 3] else ae { return 31; }
+            ob[0] = 'x'; ob[1] = 'y'; ob[2] = 'z';
+            let nb: own []u8 = bytes::alloc_copy(ob[..], 6) else ae { return 32; }
+            drop ob;
+            ob = nb;
+            if len(ob) != 6 || !bytes::equal(ob[0..3], "xyz") || ob[3] != 0 { return 33; }
+            return 0;
+        }
+        return 34;
+    }
+    return 35;
+}
+
+fn test_algo() -> i64 {
+    let min_v: i64 = -9223372036854775807 - 1;
+    let max_v: i64 = 9223372036854775807;
+    let mut a: [7]i64 = [5, min_v, 3, max_v, 3, 0, -1];
+    let _n: i64 = algo::sort_i64(mut a[..]);
+    if !algo::is_sorted_i64(a[..]) { return 101; }
+    if a[0] != min_v || a[1] != -1 || a[2] != 0 || a[3] != 3 || a[4] != 3 || a[5] != 5 || a[6] != max_v { return 102; }
+    if algo::lower_bound_i64(a[..], 3) != 3 { return 103; }
+    if algo::upper_bound_i64(a[..], 3) != 5 { return 104; }
+    if algo::binary_search_i64(a[..], max_v) != 6 { return 105; }
+    if algo::binary_search_i64(a[..], 4) != -1 { return 106; }
+    let ulen: i64 = algo::dedup_sorted_i64(mut a[..]);
+    if ulen != 6 || a[4] != 5 || a[5] != max_v { return 107; }
+
+    let mut b: [5]u8 = [200, 1, 255, 0, 1];
+    let _nb: i64 = algo::sort_u8(mut b[..]);
+    if !algo::is_sorted_u8(b[..]) || b[0] != 0 || b[4] != 255 { return 108; }
+    return 0;
+}
+
+fn test_num() -> i64 {
+    let min_v: i64 = -9223372036854775807 - 1;
+    let max_v: i64 = 9223372036854775807;
+    if num::min_i64(-5, 3) != -5 || num::max_i64(-5, 3) != 3 { return 201; }
+    let cl: i64 = num::clamp_i64(10, 0, 5) else e { return 202; }
+    if cl != 5 { return 203; }
+    let _ab: i64 = num::abs_i64(min_v) else e {
+        if e != num::NumErr.OVERFLOW { return 204; }
+        let _ov: i64 = num::checked_add_i64(max_v, 1) else e2 {
+            if e2 != num::NumErr.OVERFLOW { return 205; }
+            let _dv: i64 = num::checked_div_i64(min_v, -1) else e3 {
+                if e3 != num::NumErr.OVERFLOW { return 206; }
+                let pmin: i64 = num::parse_i64_dec("-9223372036854775808") else e4 { return 207; }
+                if pmin != min_v { return 208; }
+                let pmax: i64 = num::parse_i64_dec("9223372036854775807") else e4 { return 209; }
+                if pmax != max_v { return 210; }
+                let phex: u64 = num::parse_u64_hex("DEADBEEF") else e4 { return 211; }
+                if phex != 3735928559 { return 212; }
+                let pbin: u64 = num::parse_u64_bin("101101") else e4 { return 213; }
+                if pbin != 45 { return 214; }
+                let mut fb: [32]u8 = [0; 32];
+                let fl: i64 = num::fmt_i64_dec(min_v, mut fb[..]) else e4 { return 215; }
+                if fl != 20 || !bytes::equal(fb[0..fl], "-9223372036854775808") { return 216; }
+                let hl: i64 = num::fmt_u64_hex(255, true, 4, mut fb[..]) else e4 { return 217; }
+                if hl != 4 || !bytes::equal(fb[0..hl], "00FF") { return 218; }
+                // Failure atomicity: 1-byte-short buffer must fail CAPACITY without mutating
+                let mut sb: [3]u8 = ['Z', 'Z', 'Z'];
+                let _sf: i64 = num::fmt_i64_dec(1234, mut sb[..]) else e5 {
+                    if e5 != num::NumErr.CAPACITY { return 219; }
+                    if sb[0] != 'Z' || sb[1] != 'Z' || sb[2] != 'Z' { return 220; }
+                    return 0;
+                }
+                return 221;
+            }
+            return 222;
+        }
+        return 223;
+    }
+    return 224;
+}
+
+fn test_binary() -> i64 {
+    let mut buf: [16]u8 = [0; 16];
+    let _w1: i64 = binary::write_u16_le(mut buf[..], 0, 65535) else e { return 301; }
+    let r1: i64 = binary::read_i16_le(buf[..], 0) else e { return 302; }
+    if r1 != -1 { return 303; }
+    let _w2: i64 = binary::write_u32_le(mut buf[..], 2, 2147483648) else e { return 304; }
+    let r2: i64 = binary::read_i32_le(buf[..], 2) else e { return 305; }
+    if r2 != -2147483648 { return 306; }
+    let _w3: i64 = binary::write_u64_be(mut buf[..], 8, 72623859790382856) else e { return 307; }
+    let r3: u64 = binary::read_u64_be(buf[..], 8) else e { return 308; }
+    if r3 != 72623859790382856 { return 309; }
+    if buf[8] != 1 || buf[15] != 8 { return 310; }
+    // Out-of-bounds write fails atomically
+    let _w4: i64 = binary::write_u32_le(mut buf[..], 14, 1) else e {
+        if e != binary::BinaryErr.OUT_OF_BOUNDS { return 311; }
+        if buf[15] != 8 { return 312; }
+        return 0;
+    }
+    return 313;
+}
+
+fn main() -> i64 {
+    let r1: i64 = test_bytes();
+    if r1 != 0 { return r1; }
+    let r2: i64 = test_algo();
+    if r2 != 0 { return r2; }
+    let r3: i64 = test_num();
+    if r3 != 0 { return r3; }
+    let r4: i64 = test_binary();
+    if r4 != 0 { return r4; }
+    write_stdout("LAYER0 PASS\n");
+    return 0;
+}

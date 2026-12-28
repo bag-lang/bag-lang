@@ -1,0 +1,20 @@
+// case: b302-043
+// expect: return 9000001
+// spec: B3-02 §5.5a, §6.3
+// why: x is maybe after &&; it is moved (k=1) or dropped at return (k=0), never both: 9 MB twice fits only then
+// ---
+fn consume(p: own []u8) -> bool {
+    return len(p) > 0;
+}
+fn body(k: i64) -> i64 ! Alloc {
+    let x: own []u8 = try alloc [0; 9000000];
+    let mut r = 0;
+    if k == 1 && consume(x) { r = 9000000; }
+    return r;
+}
+fn main() -> i64 {
+    let a = body(0) else e { return 0 - 1; }
+    let b = body(1) else e { return 0 - 2; }
+    let c = body(0) else e { return 0 - 3; }
+    return a + b + c + 1;
+}

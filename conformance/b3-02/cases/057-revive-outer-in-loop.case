@@ -1,0 +1,14 @@
+// case: b302-057
+// expect: reject T021
+// spec: B3-02 §5.5
+// why: x is dead at body start and live at body end; y is local to the body
+// ---
+fn main() -> i64 {
+    let mut x: own []u8 = alloc [1; 2] else e { return 99; }
+    drop x;
+    for i in 0..1 {
+        let y: own []u8 = alloc [1; 2] else e { return 98; }
+        x = y;
+    }
+    return 0;
+}

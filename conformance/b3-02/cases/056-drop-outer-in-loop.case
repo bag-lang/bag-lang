@@ -1,0 +1,10 @@
+// case: b302-056
+// expect: reject T021
+// spec: B3-02 §5.5
+// why: drop changes an outer owner's state inside the body
+// ---
+fn main() -> i64 {
+    let x: own []u8 = alloc [1; 2] else e { return 99; }
+    for i in 0..1 { drop x; }
+    return 0;
+}

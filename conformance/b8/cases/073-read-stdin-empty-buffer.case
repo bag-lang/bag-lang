@@ -1,0 +1,14 @@
+// case: b8-073
+// expect: return 0
+// stdin: "zz"
+// stdout: "zz"
+// spec: B8-CORE §7.5
+// why: a zero-length read returns 0 and consumes nothing
+// ---
+fn main() -> i64 {
+    let mut b = [0 as u8; 2];
+    let z = read_stdin(mut b[0..0]);
+    let n = read_stdin(mut b[..]);
+    write_stdout(b[0..n]);
+    return z;
+}

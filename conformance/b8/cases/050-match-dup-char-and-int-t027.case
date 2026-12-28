@@ -1,0 +1,6 @@
+// case: b8-050
+// expect: reject T027
+// spec: B8-CORE §6.3
+// why: 'A' and 65 are the same u8 value
+// ---
+fn main() -> i64 { let c: u8 = 1; match c { 'A' => { } 65 => { } else => { } } return 0; }

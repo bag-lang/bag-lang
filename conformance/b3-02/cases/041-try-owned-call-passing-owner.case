@@ -1,0 +1,19 @@
+// case: b302-041
+// expect: return 6
+// spec: B3-02 §4.4
+// why: owner moved into a fallible callee consumed by try
+// ---
+fn grow(p: own []u8) -> own []u8 ! Alloc {
+    let mut q: own []u8 = try alloc [0; len(p) * 2];
+    for i in 0..len(p) { q[i] = p[i]; }
+    return q;
+}
+fn body() -> i64 ! Alloc {
+    let a: own []u8 = try alloc [3; 3];
+    let b = try grow(a);
+    return len(b) + (b[5] as i64) * 0 + (b[2] as i64) - 3;
+}
+fn main() -> i64 {
+    let r = body() else e { return 0 - (e as i64); }
+    return r;
+}

@@ -1,0 +1,7 @@
+// case: b3-082
+// expect: return 5
+// spec: B3-CORE §6.3: fail terminates; no T006
+// ---
+error E { A = 5 }
+fn g(b: bool) -> i64 ! E { if b { return 1; } else { fail E.A; } }
+fn main() -> i64 { let x = g(false) else e { return e as i64; } return x; }

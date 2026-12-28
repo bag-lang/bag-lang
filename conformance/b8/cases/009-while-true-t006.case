@@ -1,0 +1,7 @@
+// case: b8-009
+// expect: reject T006
+// spec: B8-CORE §6.2
+// why: a while can always complete normally, even with a true condition
+// ---
+fn f() -> i64 { while true { return 1; } }
+fn main() -> i64 { return f(); }

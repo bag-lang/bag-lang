@@ -1,0 +1,6 @@
+fn f() -> i64 {
+    fn g() -> i64 {
+        return 1;
+    }
+    return 0;
+}

@@ -1,0 +1,2 @@
+use lib;
+fn main() -> i64 { for lib::one in 0..2 { } return 0; }

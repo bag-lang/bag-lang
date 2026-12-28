@@ -1,0 +1,157 @@
+// std::binary — Layer 0 bounds-safe fixed-width little-endian and big-endian codecs.
+// Stability: Preview (Campaign A7.3). Capabilities: none.
+// No unchecked memory reinterpretation; all offsets are validated before access.
+
+pub error BinaryErr {
+    OUT_OF_BOUNDS = 1
+}
+
+fn check_bounds(total: i64, off: i64, width: i64) -> i64 ! BinaryErr {
+    if off < 0 || width < 0 || width > total - off { fail BinaryErr.OUT_OF_BOUNDS; }
+    return 0;
+}
+
+// --- Little-endian reads ---
+
+pub fn read_u16_le(b: []u8, off: i64) -> u16 ! BinaryErr {
+    let _ok: i64 = try check_bounds(len(b), off, 2);
+    let lo: u64 = b[off] as u64;
+    let hi: u64 = b[off + 1] as u64;
+    return (lo | (hi << 8)) as u16;
+}
+
+pub fn read_i16_le(b: []u8, off: i64) -> i64 ! BinaryErr {
+    let u: u16 = try read_u16_le(b[..], off);
+    let v: i64 = u as i64;
+    if v >= 32768 { return v - 65536; }
+    return v;
+}
+
+pub fn read_u32_le(b: []u8, off: i64) -> u32 ! BinaryErr {
+    let _ok: i64 = try check_bounds(len(b), off, 4);
+    let b0: u64 = b[off] as u64;
+    let b1: u64 = b[off + 1] as u64;
+    let b2: u64 = b[off + 2] as u64;
+    let b3: u64 = b[off + 3] as u64;
+    return (b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)) as u32;
+}
+
+pub fn read_i32_le(b: []u8, off: i64) -> i64 ! BinaryErr {
+    let u: u32 = try read_u32_le(b[..], off);
+    let v: i64 = u as i64;
+    if v >= 2147483648 { return v - 4294967296; }
+    return v;
+}
+
+pub fn read_u64_le(b: []u8, off: i64) -> u64 ! BinaryErr {
+    let _ok: i64 = try check_bounds(len(b), off, 8);
+    let mut acc: u64 = 0;
+    let mut i: i64 = 0;
+    while i < 8 {
+        let shift: u32 = (i * 8) as u32;
+        acc = acc | ((b[off + i] as u64) << shift);
+        i = i + 1;
+    }
+    return acc;
+}
+
+pub fn read_i64_le(b: []u8, off: i64) -> i64 ! BinaryErr {
+    let u: u64 = try read_u64_le(b[..], off);
+    let sign_bit: u64 = 9223372036854775808;
+    if u < sign_bit { return u as i64; }
+    let mag: u64 = u - sign_bit;
+    let min_v: i64 = -9223372036854775807 - 1;
+    return min_v + (mag as i64);
+}
+
+// --- Little-endian writes (failure-atomic) ---
+
+pub fn write_u16_le(out: []mut u8, off: i64, v: u16) -> i64 ! BinaryErr {
+    let _ok: i64 = try check_bounds(len(out), off, 2);
+    let u: u64 = v as u64;
+    out[off] = (u & 255) as u8;
+    out[off + 1] = ((u >> 8) & 255) as u8;
+    return 2;
+}
+
+pub fn write_u32_le(out: []mut u8, off: i64, v: u32) -> i64 ! BinaryErr {
+    let _ok: i64 = try check_bounds(len(out), off, 4);
+    let u: u64 = v as u64;
+    out[off] = (u & 255) as u8;
+    out[off + 1] = ((u >> 8) & 255) as u8;
+    out[off + 2] = ((u >> 16) & 255) as u8;
+    out[off + 3] = ((u >> 24) & 255) as u8;
+    return 4;
+}
+
+pub fn write_u64_le(out: []mut u8, off: i64, v: u64) -> i64 ! BinaryErr {
+    let _ok: i64 = try check_bounds(len(out), off, 8);
+    let mut i: i64 = 0;
+    while i < 8 {
+        let shift: u32 = (i * 8) as u32;
+        out[off + i] = ((v >> shift) & 255) as u8;
+        i = i + 1;
+    }
+    return 8;
+}
+
+// --- Big-endian reads ---
+
+pub fn read_u16_be(b: []u8, off: i64) -> u16 ! BinaryErr {
+    let _ok: i64 = try check_bounds(len(b), off, 2);
+    let hi: u64 = b[off] as u64;
+    let lo: u64 = b[off + 1] as u64;
+    return ((hi << 8) | lo) as u16;
+}
+
+pub fn read_u32_be(b: []u8, off: i64) -> u32 ! BinaryErr {
+    let _ok: i64 = try check_bounds(len(b), off, 4);
+    let b0: u64 = b[off] as u64;
+    let b1: u64 = b[off + 1] as u64;
+    let b2: u64 = b[off + 2] as u64;
+    let b3: u64 = b[off + 3] as u64;
+    return ((b0 << 24) | (b1 << 16) | (b2 << 8) | b3) as u32;
+}
+
+pub fn read_u64_be(b: []u8, off: i64) -> u64 ! BinaryErr {
+    let _ok: i64 = try check_bounds(len(b), off, 8);
+    let mut acc: u64 = 0;
+    let mut i: i64 = 0;
+    while i < 8 {
+        let shift: u32 = ((7 - i) * 8) as u32;
+        acc = acc | ((b[off + i] as u64) << shift);
+        i = i + 1;
+    }
+    return acc;
+}
+
+// --- Big-endian writes (failure-atomic) ---
+
+pub fn write_u16_be(out: []mut u8, off: i64, v: u16) -> i64 ! BinaryErr {
+    let _ok: i64 = try check_bounds(len(out), off, 2);
+    let u: u64 = v as u64;
+    out[off] = ((u >> 8) & 255) as u8;
+    out[off + 1] = (u & 255) as u8;
+    return 2;
+}
+
+pub fn write_u32_be(out: []mut u8, off: i64, v: u32) -> i64 ! BinaryErr {
+    let _ok: i64 = try check_bounds(len(out), off, 4);
+    let u: u64 = v as u64;
+    out[off] = ((u >> 24) & 255) as u8;
+    out[off + 1] = ((u >> 16) & 255) as u8;
+    out[off + 2] = ((u >> 8) & 255) as u8;
+    out[off + 3] = (u & 255) as u8;
+    return 4;
+}
+
+pub fn write_u64_be(out: []mut u8, off: i64, v: u64) -> i64 ! BinaryErr {
+    let _ok: i64 = try check_bounds(len(out), off, 8);
+    let mut i: i64 = 0;
+    while i < 8 {
+        let shift: u32 = ((7 - i) * 8) as u32;
+        out[off + i] = ((v >> shift) & 255) as u8;
+        i = i + 1;
+    }
+    return 8;
+}

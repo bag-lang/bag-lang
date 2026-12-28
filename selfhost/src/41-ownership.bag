@@ -1,0 +1,526 @@
+// B3-02 §5 ownership states (B8-03b): compiler/src/ownership.cpp. T020
+// (states), T021 (loops) and T022 (borrows held by a call), checked only for a
+// program that passed every other static rule (§5.8), so every name resolves
+// and every expression's type is in Node.ty.
+//
+// The visible owners form a stack (names are unique among visible bindings, and
+// a block's owners are erased at its end), so a state set is an array indexed
+// by owner slot, and Sym.slot maps a name to its slot. States: 0 live, 1 dead,
+// 2 maybe. Copies of the state array (branches, loop entries, the joins of
+// breaks and of match arms) go on a save stack, freed in LIFO order.
+//
+// ow layout: [0, ocap) owner syms; [ocap, 2 * ocap) owner states; [bor0, bor0 +
+// bcap) roots of slice arguments of calls being evaluated; [sv0, sv0 + svcap)
+// the save stack.
+
+struct OState {
+    err: i64,
+    err_pos: i64,
+    n: i64,
+    ocap: i64,
+    bor0: i64,
+    nbor: i64,
+    bcap: i64,
+    sv0: i64,
+    svtop: i64,
+    svcap: i64,
+    l_n: i64,      // the innermost loop: its outer owners, entry states and joined break states
+    l_entry: i64,
+    l_brk: i64,
+    l_has: bool
+}
+
+fn o_fail(os: []mut OState, code: i64, pos: i64) -> i64 {
+    if os[0].err == 0 {
+        os[0].err = code;
+        os[0].err_pos = pos;
+    }
+    return 0 - 1;
+}
+
+fn o_failed(os: []OState) -> bool {
+    return os[0].err != 0;
+}
+
+fn o_state(ow: []i64, os: []OState, slot: i64) -> i64 {
+    return ow[os[0].ocap + slot];
+}
+
+fn o_set(ow: []mut i64, os: []OState, slot: i64, state: i64) -> i64 {
+    ow[os[0].ocap + slot] = state;
+    return 0;
+}
+
+// Pushes a copy of the first `count` states; returns its offset, or -1 when the save stack is full.
+fn o_save(ow: []mut i64, os: []mut OState, count: i64) -> i64 {
+    let base: i64 = os[0].svtop;
+    if base + count > os[0].svcap {
+        return o_fail(mut os[..], capacity_code(), 0);
+    }
+    let from: i64 = os[0].ocap;
+    let to: i64 = os[0].sv0 + base;
+    let mut k: i64 = 0;
+    while k < count {
+        ow[to + k] = ow[from + k];
+        k = k + 1;
+    }
+    os[0].svtop = base + count;
+    return base;
+}
+
+fn o_restore(ow: []mut i64, os: []OState, base: i64, count: i64) -> i64 {
+    let to: i64 = os[0].ocap;
+    let from: i64 = os[0].sv0 + base;
+    let mut k: i64 = 0;
+    while k < count {
+        ow[to + k] = ow[from + k];
+        k = k + 1;
+    }
+    return 0;
+}
+
+// The first `count` states := their join with the saved copy at base (equal states stay, others become 2).
+fn o_join_saved(ow: []mut i64, os: []OState, base: i64, count: i64) -> i64 {
+    let cur: i64 = os[0].ocap;
+    let saved: i64 = os[0].sv0 + base;
+    let mut k: i64 = 0;
+    while k < count {
+        if ow[cur + k] != ow[saved + k] {
+            ow[cur + k] = 2;
+        }
+        k = k + 1;
+    }
+    return 0;
+}
+
+// The saved copy at `into` := its join with the current states.
+fn o_join_into(ow: []mut i64, os: []OState, into: i64, count: i64) -> i64 {
+    let cur: i64 = os[0].ocap;
+    let saved: i64 = os[0].sv0 + into;
+    let mut k: i64 = 0;
+    while k < count {
+        if ow[saved + k] != ow[cur + k] {
+            ow[saved + k] = 2;
+        }
+        k = k + 1;
+    }
+    return 0;
+}
+
+fn o_copy_saved(ow: []mut i64, os: []OState, to: i64, from: i64, count: i64) -> i64 {
+    let a: i64 = os[0].sv0 + to;
+    let b: i64 = os[0].sv0 + from;
+    let mut k: i64 = 0;
+    while k < count {
+        ow[a + k] = ow[b + k];
+        k = k + 1;
+    }
+    return 0;
+}
+
+fn o_declare(sy: []mut Sym, ow: []mut i64, os: []mut OState, s: i64) -> i64 {
+    let slot: i64 = os[0].n;
+    if slot >= os[0].ocap {
+        return o_fail(mut os[..], capacity_code(), 0);
+    }
+    ow[slot] = s;
+    o_set(mut ow[..], os[..], slot, 0);
+    sy[s].slot = slot;
+    os[0].n = slot + 1;
+    return 0;
+}
+
+fn o_pop(sy: []mut Sym, ow: []i64, os: []mut OState, mark: i64) -> i64 {
+    while os[0].n > mark {
+        os[0].n = os[0].n - 1;
+        sy[ow[os[0].n]].slot = 0 - 1;
+    }
+    return 0;
+}
+
+fn owned_type(nd: []Node, e: i64) -> bool {
+    return nd[e].ty >= 0 && ty_kind(nd[e].ty) == 4;
+}
+
+// A use that needs the owner to hold its buffer: a borrow, a move or a drop (§5.2).
+fn need_live(ow: []i64, os: []mut OState, slot: i64, pos: i64) -> i64 {
+    if o_state(ow[..], os[..], slot) != 0 {
+        return o_fail(mut os[..], 3020, pos);
+    }
+    return 0;
+}
+
+// The owner slot of the name at pos, or -1 if it is not an owner.
+fn owner_at(source: []u8, sy: []Sym, wk: []i64, cs: []CheckState, pos: i64) -> i64 {
+    return sy[sym_at(source[..], sy[..], wk[..], cs[..], pos)].slot;
+}
+
+// T021: every outer owner of the innermost loop must be back in its loop-entry state.
+fn require_entry(ow: []i64, os: []mut OState, pos: i64) -> i64 {
+    let mut k: i64 = 0;
+    while k < os[0].l_n {
+        if o_state(ow[..], os[..], k) != ow[os[0].sv0 + os[0].l_entry + k] {
+            return o_fail(mut os[..], 3021, pos);
+        }
+        k = k + 1;
+    }
+    return 0;
+}
+
+// Uses in B3-CORE §7.2's order. A bare owner name reaching here is a move.
+fn o_expr(source: []u8, nd: []Node, sy: []mut Sym, wk: []i64, cs: []CheckState, ow: []mut i64, os: []mut OState, e: i64) -> i64 {
+    let k: NodeKind = nd[e].kind;
+    if k == NodeKind.EName {
+        let slot: i64 = owner_at(source[..], sy[..], wk[..], cs[..], nd[e].ts);
+        if slot >= 0 && owned_type(nd[..], e) {
+            let s: i64 = ow[slot];
+            let mut b: i64 = 0;
+            while b < os[0].nbor {
+                if ow[os[0].bor0 + b] == s {
+                    return o_fail(mut os[..], 3022, nd[e].pos);
+                }
+                b = b + 1;
+            }
+            need_live(ow[..], mut os[..], slot, nd[e].pos);
+            if o_failed(os[..]) { return 0 - 1; }
+            o_set(mut ow[..], os[..], slot, 1);
+        }
+        return 0;
+    }
+    if k == NodeKind.EIndex || k == NodeKind.ELen || k == NodeKind.ESlice {
+        if k == NodeKind.EIndex {
+            o_expr(source[..], nd[..], mut sy[..], wk[..], cs[..], mut ow[..], mut os[..], nd[e].b);
+        } else if k == NodeKind.ESlice && !has_flag(nd[e], f_full()) {
+            o_expr(source[..], nd[..], mut sy[..], wk[..], cs[..], mut ow[..], mut os[..], nd[e].b);
+            if o_failed(os[..]) { return 0 - 1; }
+            o_expr(source[..], nd[..], mut sy[..], wk[..], cs[..], mut ow[..], mut os[..], nd[e].c);
+        }
+        if o_failed(os[..]) { return 0 - 1; }
+        let base: i64 = nd[e].a;
+        let slot: i64 = owner_at(source[..], sy[..], wk[..], cs[..], nd[base].ts);
+        if slot >= 0 {
+            return need_live(ow[..], mut os[..], slot, nd[base].pos);
+        }
+        return 0;
+    }
+    if k == NodeKind.ECall {  // §5.6: a slice argument borrows its root until the call returns
+        let mark: i64 = os[0].nbor;
+        let mut a: i64 = nd[e].a;
+        while a >= 0 {
+            o_expr(source[..], nd[..], mut sy[..], wk[..], cs[..], mut ow[..], mut os[..], a);
+            if o_failed(os[..]) { return 0 - 1; }
+            if nd[a].kind == NodeKind.ESlice {
+                if os[0].nbor >= os[0].bcap {
+                    return o_fail(mut os[..], capacity_code(), 0);
+                }
+                ow[os[0].bor0 + os[0].nbor] = sym_at(source[..], sy[..], wk[..], cs[..], nd[nd[a].a].ts);
+                os[0].nbor = os[0].nbor + 1;
+            }
+            a = nd[a].next;
+        }
+        os[0].nbor = mark;
+        return 0;
+    }
+    if k == NodeKind.EBinary && (nd[e].op == 1 || nd[e].op == 2) {  // the right operand may not run
+        o_expr(source[..], nd[..], mut sy[..], wk[..], cs[..], mut ow[..], mut os[..], nd[e].a);
+        if o_failed(os[..]) { return 0 - 1; }
+        let n: i64 = os[0].n;
+        let before: i64 = o_save(mut ow[..], mut os[..], n);
+        if o_failed(os[..]) { return 0 - 1; }
+        o_expr(source[..], nd[..], mut sy[..], wk[..], cs[..], mut ow[..], mut os[..], nd[e].b);
+        if o_failed(os[..]) { return 0 - 1; }
+        o_join_saved(mut ow[..], os[..], before, n);
+        os[0].svtop = before;
+        return 0;
+    }
+    // Every other expression: its operands in order.
+    if k == NodeKind.EUnary || k == NodeKind.ECast || k == NodeKind.ETry || k == NodeKind.EField || k == NodeKind.EArrayRep {
+        return o_expr(source[..], nd[..], mut sy[..], wk[..], cs[..], mut ow[..], mut os[..], nd[e].a);
+    }
+    if k == NodeKind.EBinary || k == NodeKind.EAlloc {
+        o_expr(source[..], nd[..], mut sy[..], wk[..], cs[..], mut ow[..], mut os[..], nd[e].a);
+        if o_failed(os[..]) { return 0 - 1; }
+        return o_expr(source[..], nd[..], mut sy[..], wk[..], cs[..], mut ow[..], mut os[..], nd[e].b);
+    }
+    if k == NodeKind.EArrayList || k == NodeKind.EStructLit {
+        let mut kid: i64 = nd[e].a;
+        while kid >= 0 {
+            let mut x: i64 = kid;
+            if k == NodeKind.EStructLit {
+                x = nd[kid].a;
+            }
+            o_expr(source[..], nd[..], mut sy[..], wk[..], cs[..], mut ow[..], mut os[..], x);
+            if o_failed(os[..]) { return 0 - 1; }
+            kid = nd[kid].next;
+        }
+    }
+    return 0;
+}
+
+fn o_block(source: []u8, nd: []Node, sy: []mut Sym, wk: []i64, cs: []CheckState, ow: []mut i64, os: []mut OState, b: i64) -> i64 {
+    let mark: i64 = os[0].n;
+    let mut s: i64 = nd[b].a;
+    while s >= 0 {
+        o_stmt(source[..], nd[..], mut sy[..], wk[..], cs[..], mut ow[..], mut os[..], s);
+        if o_failed(os[..]) { return 0 - 1; }
+        s = nd[s].next;
+    }
+    return o_pop(mut sy[..], ow[..], mut os[..], mark);  // dropped at the block's end (§6.3)
+}
+
+fn o_stmt(source: []u8, nd: []Node, sy: []mut Sym, wk: []i64, cs: []CheckState, ow: []mut i64, os: []mut OState, s: i64) -> i64 {
+    let k: NodeKind = nd[s].kind;
+    if k == NodeKind.SLet || k == NodeKind.SLetElse {
+        o_expr(source[..], nd[..], mut sy[..], wk[..], cs[..], mut ow[..], mut os[..], nd[s].a);
+        if o_failed(os[..]) { return 0 - 1; }
+        if k == NodeKind.SLetElse {  // the arguments' moves happen before the call can fail (§6.4)
+            let n: i64 = os[0].n;
+            let after_call: i64 = o_save(mut ow[..], mut os[..], n);
+            if o_failed(os[..]) { return 0 - 1; }
+            o_block(source[..], nd[..], mut sy[..], wk[..], cs[..], mut ow[..], mut os[..], nd[s].b);
+            if o_failed(os[..]) { return 0 - 1; }
+            o_restore(mut ow[..], os[..], after_call, n);
+            os[0].svtop = after_call;
+        }
+        if owned_type(nd[..], nd[s].a) {
+            return o_declare(mut sy[..], mut ow[..], mut os[..], sym_at(source[..], sy[..], wk[..], cs[..], nd[s].ts));
+        }
+        return 0;
+    }
+    if k == NodeKind.SAssign {
+        o_expr(source[..], nd[..], mut sy[..], wk[..], cs[..], mut ow[..], mut os[..], nd[s].a);
+        if o_failed(os[..]) { return 0 - 1; }
+        let slot: i64 = owner_at(source[..], sy[..], wk[..], cs[..], nd[s].ts);
+        if slot >= 0 {  // §5.3: never overwrite a buffer
+            if o_state(ow[..], os[..], slot) != 1 {
+                return o_fail(mut os[..], 3020, nd[s].ts);
+            }
+            o_set(mut ow[..], os[..], slot, 0);
+        }
+        return 0;
+    }
+    if k == NodeKind.SAssignIndex {  // index, then value, then the store (B3 §7.2, B8 §7.2)
+        o_expr(source[..], nd[..], mut sy[..], wk[..], cs[..], mut ow[..], mut os[..], nd[s].c);
+        if o_failed(os[..]) { return 0 - 1; }
+        o_expr(source[..], nd[..], mut sy[..], wk[..], cs[..], mut ow[..], mut os[..], nd[s].a);
+        if o_failed(os[..]) { return 0 - 1; }
+        let slot: i64 = owner_at(source[..], sy[..], wk[..], cs[..], nd[s].ts);
+        if slot >= 0 {
+            return need_live(ow[..], mut os[..], slot, nd[s].ts);
+        }
+        return 0;
+    }
+    if k == NodeKind.SIf {
+        o_expr(source[..], nd[..], mut sy[..], wk[..], cs[..], mut ow[..], mut os[..], nd[s].a);
+        if o_failed(os[..]) { return 0 - 1; }
+        let n: i64 = os[0].n;
+        let before: i64 = o_save(mut ow[..], mut os[..], n);
+        if o_failed(os[..]) { return 0 - 1; }
+        o_block(source[..], nd[..], mut sy[..], wk[..], cs[..], mut ow[..], mut os[..], nd[s].b);
+        if o_failed(os[..]) { return 0 - 1; }
+        let then_s: i64 = o_save(mut ow[..], mut os[..], n);
+        if o_failed(os[..]) { return 0 - 1; }
+        let then_ends: bool = !block_can_complete(nd[..], nd[s].b);
+        o_restore(mut ow[..], os[..], before, n);
+        let mut else_ends: bool = false;
+        if nd[s].c >= 0 {
+            o_stmt(source[..], nd[..], mut sy[..], wk[..], cs[..], mut ow[..], mut os[..], nd[s].c);
+            if o_failed(os[..]) { return 0 - 1; }
+            else_ends = !can_complete(nd[..], nd[s].c);
+        }
+        if else_ends && !then_ends {
+            o_restore(mut ow[..], os[..], then_s, n);
+        } else if !(then_ends && !else_ends) {
+            o_join_saved(mut ow[..], os[..], then_s, n);
+        }
+        os[0].svtop = before;
+        return 0;
+    }
+    if k == NodeKind.SFor || k == NodeKind.SWhile || k == NodeKind.SLoop {  // B3-02 §5.5, B8 §6.4
+        if k == NodeKind.SFor {
+            o_expr(source[..], nd[..], mut sy[..], wk[..], cs[..], mut ow[..], mut os[..], nd[s].a);
+            if o_failed(os[..]) { return 0 - 1; }
+            o_expr(source[..], nd[..], mut sy[..], wk[..], cs[..], mut ow[..], mut os[..], nd[s].b);
+            if o_failed(os[..]) { return 0 - 1; }
+        }
+        let outer_n: i64 = os[0].l_n;
+        let outer_entry: i64 = os[0].l_entry;
+        let outer_brk: i64 = os[0].l_brk;
+        let outer_has: bool = os[0].l_has;
+        let n: i64 = os[0].n;
+        let entry: i64 = o_save(mut ow[..], mut os[..], n);
+        if o_failed(os[..]) { return 0 - 1; }
+        let brk: i64 = o_save(mut ow[..], mut os[..], n);
+        if o_failed(os[..]) { return 0 - 1; }
+        os[0].l_n = n;
+        os[0].l_entry = entry;
+        os[0].l_brk = brk;
+        os[0].l_has = false;
+        let mut body: i64 = nd[s].b;
+        if k == NodeKind.SFor {
+            body = nd[s].c;
+        }
+        if k == NodeKind.SWhile {
+            o_expr(source[..], nd[..], mut sy[..], wk[..], cs[..], mut ow[..], mut os[..], nd[s].a);
+            if o_failed(os[..]) { return 0 - 1; }
+            require_entry(ow[..], mut os[..], nd[nd[s].a].pos);
+            if o_failed(os[..]) { return 0 - 1; }
+        }
+        o_block(source[..], nd[..], mut sy[..], wk[..], cs[..], mut ow[..], mut os[..], body);
+        if o_failed(os[..]) { return 0 - 1; }
+        if block_can_complete(nd[..], body) {
+            require_entry(ow[..], mut os[..], nd[s].pos);
+            if o_failed(os[..]) { return 0 - 1; }
+        }
+        // After the loop: the join of its breaks and, unless it is a `loop`, its entry.
+        o_restore(mut ow[..], os[..], entry, n);
+        if os[0].l_has {
+            if k == NodeKind.SLoop {
+                o_restore(mut ow[..], os[..], brk, n);
+            } else {
+                o_join_saved(mut ow[..], os[..], brk, n);
+            }
+        }
+        os[0].svtop = entry;
+        os[0].l_n = outer_n;
+        os[0].l_entry = outer_entry;
+        os[0].l_brk = outer_brk;
+        os[0].l_has = outer_has;
+        return 0;
+    }
+    if k == NodeKind.SBreak {
+        if os[0].l_has {
+            o_join_into(mut ow[..], os[..], os[0].l_brk, os[0].l_n);
+        } else {
+            let saved: i64 = os[0].svtop;
+            os[0].svtop = os[0].l_brk;
+            o_save(mut ow[..], mut os[..], os[0].l_n);
+            os[0].svtop = saved;
+            os[0].l_has = true;
+        }
+        return 0;
+    }
+    if k == NodeKind.SContinue {
+        return require_entry(ow[..], mut os[..], nd[s].pos);
+    }
+    if k == NodeKind.SMatch {  // the join of the arms that can complete normally
+        o_expr(source[..], nd[..], mut sy[..], wk[..], cs[..], mut ow[..], mut os[..], nd[s].a);
+        if o_failed(os[..]) { return 0 - 1; }
+        let n: i64 = os[0].n;
+        let before: i64 = o_save(mut ow[..], mut os[..], n);
+        if o_failed(os[..]) { return 0 - 1; }
+        let out: i64 = o_save(mut ow[..], mut os[..], n);
+        if o_failed(os[..]) { return 0 - 1; }
+        let mut has_out: bool = false;
+        let mut arm: i64 = nd[s].b;
+        while arm >= 0 {
+            o_restore(mut ow[..], os[..], before, n);
+            o_block(source[..], nd[..], mut sy[..], wk[..], cs[..], mut ow[..], mut os[..], nd[arm].b);
+            if o_failed(os[..]) { return 0 - 1; }
+            if block_can_complete(nd[..], nd[arm].b) {
+                if has_out {
+                    o_join_into(mut ow[..], os[..], out, n);
+                } else {
+                    let saved: i64 = os[0].svtop;
+                    os[0].svtop = out;
+                    o_save(mut ow[..], mut os[..], n);
+                    os[0].svtop = saved;
+                    has_out = true;
+                }
+            }
+            arm = nd[arm].next;
+        }
+        if has_out {
+            o_restore(mut ow[..], os[..], out, n);
+        } else {
+            o_restore(mut ow[..], os[..], before, n);
+        }
+        os[0].svtop = before;
+        return 0;
+    }
+    if k == NodeKind.SReturn || k == NodeKind.SFail || k == NodeKind.SCall {
+        return o_expr(source[..], nd[..], mut sy[..], wk[..], cs[..], mut ow[..], mut os[..], nd[s].a);
+    }
+    if k == NodeKind.SDrop {
+        let slot: i64 = owner_at(source[..], sy[..], wk[..], cs[..], nd[s].ts);
+        need_live(ow[..], mut os[..], slot, nd[s].ts);
+        if o_failed(os[..]) { return 0 - 1; }
+        return o_set(mut ow[..], os[..], slot, 1);
+    }
+    return o_block(source[..], nd[..], mut sy[..], wk[..], cs[..], mut ow[..], mut os[..], s);
+}
+
+fn check_ownership(source: []u8, nd: []Node, sy: []mut Sym, wk: []i64, cs: []CheckState, ow: []mut i64, os: []mut OState, first: i64) -> i64 {
+    let mut k: i64 = 0;
+    while k < cs[0].nsyms {  // a retry after a full save stack starts clean
+        sy[k].slot = 0 - 1;
+        k = k + 1;
+    }
+    let mut f: i64 = first;
+    while f >= 0 {
+        if nd[f].kind == NodeKind.IFn && nd[f].d >= 0 {
+            os[0].n = 0;
+            os[0].nbor = 0;
+            os[0].svtop = 0;
+            os[0].l_n = 0;
+            let mut p: i64 = nd[f].a;
+            while p >= 0 {  // §5.1
+                if ty_kind(nd[p].b) == 4 {
+                    o_declare(mut sy[..], mut ow[..], mut os[..], sym_at(source[..], sy[..], wk[..], cs[..], nd[p].pos));
+                    if o_failed(os[..]) { return 0 - 1; }
+                }
+                p = nd[p].next;
+            }
+            o_block(source[..], nd[..], mut sy[..], wk[..], cs[..], mut ow[..], mut os[..], nd[f].d);
+            o_pop(mut sy[..], ow[..], mut os[..], 0);
+            if o_failed(os[..]) { return 0 - 1; }
+        }
+        f = nd[f].next;
+    }
+    return 0;
+}
+
+// Analysis-only ownership recovery (N2, A4.4): checks every cleanly type-checked function
+// (marked with `f_fn_clean()`), including in main-less components and files with errors in
+// other functions. Continues across functions on error; aborts only on save-stack capacity_code().
+fn check_ownership_recover(source: []u8, nd: []Node, sy: []mut Sym, wk: []i64, cs: []CheckState,
+                           ow: []mut i64, os: []mut OState, first: i64,
+                           diags: []mut Diag, dcount: []mut i64, overflow: []mut bool) -> i64 {
+    let mut k: i64 = 0;
+    while k < cs[0].nsyms {
+        sy[k].slot = 0 - 1;
+        k = k + 1;
+    }
+    let mut f: i64 = first;
+    while f >= 0 {
+        if nd[f].kind == NodeKind.IFn && nd[f].d >= 0 && has_flag(nd[f], f_fn_clean()) {
+            os[0].err = 0;
+            os[0].err_pos = 0;
+            os[0].n = 0;
+            os[0].nbor = 0;
+            os[0].svtop = 0;
+            os[0].l_n = 0;
+            os[0].l_has = false;
+            let mut p: i64 = nd[f].a;
+            while p >= 0 {
+                if ty_kind(nd[p].b) == 4 {
+                    o_declare(mut sy[..], mut ow[..], mut os[..], sym_at(source[..], sy[..], wk[..], cs[..], nd[p].pos));
+                    if o_failed(os[..]) { break; }
+                }
+                p = nd[p].next;
+            }
+            if !o_failed(os[..]) {
+                o_block(source[..], nd[..], mut sy[..], wk[..], cs[..], mut ow[..], mut os[..], nd[f].d);
+            }
+            o_pop(mut sy[..], ow[..], mut os[..], 0);
+            if os[0].err == capacity_code() { return 0 - 1; }
+            if o_failed(os[..]) {
+                diag_push(mut diags[..], mut dcount[..], mut overflow[..], os[0].err, os[0].err_pos, 0 - 1);
+                os[0].err = 0;
+                os[0].err_pos = 0;
+            }
+        }
+        f = nd[f].next;
+    }
+    return 0;
+}

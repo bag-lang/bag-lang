@@ -1,0 +1,12 @@
+// case: b10-general-size-literal-past-representation
+// expect: resource
+// profile: general
+// size-bits: 64
+// exact: return 7
+// spec: proposed ADR-0026; docs/spec/B10-GENERAL.md
+// why: a literal past the 64-bit cell exists abstractly: host failure, not T008.
+// ---
+fn main() -> i64 {
+    let a: size = 18446744073709551623;
+    return (a - 18446744073709551616) as i64;
+}

@@ -1,0 +1,15 @@
+// case: b302-058
+// expect: reject T022
+// spec: B3-02 §5.6
+// why: x is viewed by f's first argument and moved by g in the second
+// ---
+fn g(p: own []u8) -> i64 {
+    return len(p);
+}
+fn f(s: []u8, k: i64) -> i64 {
+    return k;
+}
+fn main() -> i64 {
+    let x: own []u8 = alloc [1; 2] else e { return 99; }
+    return f(x[..], g(x));
+}

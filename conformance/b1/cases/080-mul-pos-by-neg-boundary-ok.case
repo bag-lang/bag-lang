@@ -1,0 +1,8 @@
+// case: b1-080
+// expect: return -9223372036854775808
+// spec: §7.3
+// ---
+// 2 * -2^62 = -2^63 exactly: representable, no trap
+fn main() -> i64 {
+    return 2 * -4611686018427387904;
+}

@@ -1,0 +1,1156 @@
+// B9 native backend (WP A2.3, PROPOSED): direct ELF64 (ET_REL) and COFF AMD64
+// relocatable object writers with compiler-recorded explicit relocations and
+// unwind metadata (.eh_frame / .pdata + .xdata).
+//
+// Zero external assembler, linker, or C compiler is invoked; zero differential
+// probing is performed. Ordinary standalone executables do not enter this file.
+
+// ---- signed/unsigned little-endian writers ----
+
+fn nx_ws32(v: i64) -> i64 {
+    let mut u: i64 = v;
+    if u < 0 { u = u + 4294967296; }
+    return nx_wn(u, 4);
+}
+
+fn nx_ws64(v: i64) -> i64 {
+    let lo: i64 = ((v % 4294967296) + 4294967296) % 4294967296;
+    let mut hi: i64 = (v - lo) / 4294967296;
+    if hi < 0 { hi = hi + 4294967296; }
+    nx_wn(lo, 4);
+    return nx_wn(hi, 4);
+}
+
+fn nx_w_cstr(s: []u8) -> i64 {
+    write_stdout(s[..]);
+    return nx_w(0);
+}
+
+// ---- byte-buffer helpers ----
+
+fn nx_copy_bytes(dst: []mut u8, at: i64, src: []u8) -> i64 {
+    let mut k: i64 = 0;
+    while k < len(src) {
+        dst[at + k] = src[k];
+        k = k + 1;
+    }
+    return len(src);
+}
+
+fn nx_get_u32(buf: []u8, at: i64) -> i64 {
+    return (buf[at] as i64) + 256 * (buf[at + 1] as i64)
+         + 65536 * (buf[at + 2] as i64) + 16777216 * (buf[at + 3] as i64);
+}
+
+// ---- Windows IAT lookup & symbol names ----
+
+// Reverse-maps an IAT virtual address produced by nx_iat(g, id) back to its import id (0..40), or -1.
+fn nx_imp_from_iat(g: []NG, target: i64) -> i64 {
+    let sys: i64 = nx_import_sys(g[..]);
+    let base: i64 = g[0].idata_va + nx_iat_off(sys);
+    if target < base { return 0 - 1; }
+    let diff: i64 = target - base;
+    if diff % 8 != 0 { return 0 - 1; }
+    let slot: i64 = diff / 8;
+    let mut id: i64 = 0;
+    while id < nx_imp_ids() {
+        if nx_imp_used(sys, id) && nx_imp_slot(sys, id) == slot {
+            return id;
+        }
+        id = id + 1;
+    }
+    return 0 - 1;
+}
+
+fn nx_imp_raw_copy(id: i64, dst: []mut u8, at: i64) -> i64 {
+    match id {
+        0 => { return nx_copy_bytes(mut dst[..], at, "GetStdHandle"); }
+        1 => { return nx_copy_bytes(mut dst[..], at, "WriteFile"); }
+        2 => { return nx_copy_bytes(mut dst[..], at, "ReadFile"); }
+        3 => { return nx_copy_bytes(mut dst[..], at, "ExitProcess"); }
+        4 => { return nx_copy_bytes(mut dst[..], at, "VirtualAlloc"); }
+        5 => { return nx_copy_bytes(mut dst[..], at, "GetLastError"); }
+        6 => { return nx_copy_bytes(mut dst[..], at, "CreateFileW"); }
+        7 => { return nx_copy_bytes(mut dst[..], at, "CloseHandle"); }
+        8 => { return nx_copy_bytes(mut dst[..], at, "SetFilePointerEx"); }
+        9 => { return nx_copy_bytes(mut dst[..], at, "GetFileAttributesExW"); }
+        10 => { return nx_copy_bytes(mut dst[..], at, "GetFileAttributesW"); }
+        11 => { return nx_copy_bytes(mut dst[..], at, "MultiByteToWideChar"); }
+        12 => { return nx_copy_bytes(mut dst[..], at, "QueryPerformanceCounter"); }
+        13 => { return nx_copy_bytes(mut dst[..], at, "QueryPerformanceFrequency"); }
+        14 => { return nx_copy_bytes(mut dst[..], at, "Sleep"); }
+        15 => { return nx_copy_bytes(mut dst[..], at, "GetConsoleMode"); }
+        16 => { return nx_copy_bytes(mut dst[..], at, "SetConsoleMode"); }
+        17 => { return nx_copy_bytes(mut dst[..], at, "GetNumberOfConsoleInputEvents"); }
+        18 => { return nx_copy_bytes(mut dst[..], at, "ReadConsoleInputW"); }
+        19 => { return nx_copy_bytes(mut dst[..], at, "GetFileType"); }
+        20 => { return nx_copy_bytes(mut dst[..], at, "PeekNamedPipe"); }
+        21 => { return nx_copy_bytes(mut dst[..], at, "GetModuleHandleW"); }
+        22 => { return nx_copy_bytes(mut dst[..], at, "RegisterClassExW"); }
+        23 => { return nx_copy_bytes(mut dst[..], at, "CreateWindowExW"); }
+        24 => { return nx_copy_bytes(mut dst[..], at, "DefWindowProcW"); }
+        25 => { return nx_copy_bytes(mut dst[..], at, "PeekMessageW"); }
+        26 => { return nx_copy_bytes(mut dst[..], at, "DispatchMessageW"); }
+        27 => { return nx_copy_bytes(mut dst[..], at, "DestroyWindow"); }
+        28 => { return nx_copy_bytes(mut dst[..], at, "AdjustWindowRect"); }
+        29 => { return nx_copy_bytes(mut dst[..], at, "GetDC"); }
+        30 => { return nx_copy_bytes(mut dst[..], at, "ReleaseDC"); }
+        31 => { return nx_copy_bytes(mut dst[..], at, "LoadCursorW"); }
+        32 => { return nx_copy_bytes(mut dst[..], at, "GetClientRect"); }
+        33 => { return nx_copy_bytes(mut dst[..], at, "StretchDIBits"); }
+        35 => { return nx_copy_bytes(mut dst[..], at, "ConvertThreadToFiber"); }
+        36 => { return nx_copy_bytes(mut dst[..], at, "CreateFiber"); }
+        37 => { return nx_copy_bytes(mut dst[..], at, "SwitchToFiber"); }
+        38 => { return nx_copy_bytes(mut dst[..], at, "SetTimer"); }
+        39 => { return nx_copy_bytes(mut dst[..], at, "SystemParametersInfoW"); }
+        40 => { return nx_copy_bytes(mut dst[..], at, "GetFullPathNameW"); }
+        else => { return nx_copy_bytes(mut dst[..], at, "VirtualFree"); }
+    }
+}
+
+fn nx_imp_sym_copy(id: i64, dst: []mut u8, at: i64) -> i64 {
+    let n1: i64 = nx_copy_bytes(mut dst[..], at, "__imp_");
+    let n2: i64 = nx_imp_raw_copy(id, mut dst[..], at + n1);
+    return n1 + n2;
+}
+
+// ---- read-only data buffer ----
+
+fn nx_msg_copy(id: i64, dst: []mut u8, at: i64) -> i64 {
+    match id {
+        0 => { return nx_copy_bytes(mut dst[..], at, "trap OVERFLOW\n"); }
+        1 => { return nx_copy_bytes(mut dst[..], at, "trap DIV_ZERO\n"); }
+        2 => { return nx_copy_bytes(mut dst[..], at, "trap BOUNDS\n"); }
+        3 => { return nx_copy_bytes(mut dst[..], at, "trap STACK_LIMIT\n"); }
+        4 => { return nx_copy_bytes(mut dst[..], at, "return "); }
+        5 => { return nx_copy_bytes(mut dst[..], at, "\n"); }
+        6 => { return nx_copy_bytes(mut dst[..], at, "bag runtime: out of memory for a call frame\n"); }
+        7 => { return nx_copy_bytes(mut dst[..], at, "bag runtime: the host could not supply memory for an owned buffer\n"); }
+        8 => { return nx_copy_bytes(mut dst[..], at, "bag runtime: cannot write output\n"); }
+        10 => { return nx_copy_bytes(mut dst[..], at, "bag runtime: a size value exceeds this implementation's 64-bit representation\n"); }
+        11 => { return nx_copy_bytes(mut dst[..], at, "trap INVALID_FOREIGN_VALUE\n"); }
+        else => { return nx_copy_bytes(mut dst[..], at, "bag runtime: cannot read standard input\n"); }
+    }
+}
+
+fn nx_fill_rdata(source: []u8, ek: []i64, es: []EState, g: []NG, dst: []mut u8) -> i64 {
+    let mut at: i64 = 0;
+    let mut m: i64 = 0;
+    while m < nx_msgs(g[..]) {
+        at = at + nx_msg_copy(m, mut dst[..], at);
+        m = m + 1;
+    }
+    let mut n: i64 = 0;
+    while n < es[0].nstrings {
+        let mut k: i64 = ek[es[0].l0 + n] + 1;
+        while source[k] != '"' {
+            let x: Escape = str_byte(source[..], k);
+            dst[at] = x.value;
+            at = at + 1;
+            k = x.next;
+        }
+        n = n + 1;
+    }
+    return at;
+}
+
+// ---- relocation extraction from cb tail ----
+
+fn nx_extract_rels(cb: []u8, g: []NG, unit_off: i64, rels: []mut i64, rcount: []mut i64) -> i64 {
+    let mut k: i64 = 0;
+    while k < g[0].nrel {
+        let slot: i64 = len(cb) - (k + 1) * 16;
+        let off: i64 = unit_off + nx_get_u32(cb[..], slot);
+        let kind: i64 = nx_get_u32(cb[..], slot + 4);
+        let mut sym: i64 = nx_get_u32(cb[..], slot + 8);
+        if kind >= 6 { sym = sym + unit_off; }
+        let addend: i64 = nx_get_u32(cb[..], slot + 12);
+        let c: i64 = rcount[0];
+        rels[4 * c] = off;
+        rels[4 * c + 1] = kind;
+        rels[4 * c + 2] = sym;
+        rels[4 * c + 3] = addend;
+        rcount[0] = c + 1;
+        k = k + 1;
+    }
+    return 0;
+}
+
+fn nx_count_unwind(recs: []i64, count: i64) -> i64 {
+    let mut n: i64 = 0;
+    let mut k: i64 = 0;
+    while k < count {
+        if recs[4 * k + 1] >= 6 { n = n + 1; }
+        k = k + 1;
+    }
+    return n;
+}
+
+// Keep relocations in encoder order and copy unwind extents into their own table.
+fn nx_split_unwind(recs: []mut i64, count: i64, units: []mut i64) -> i64 {
+    let mut n: i64 = 0;
+    let mut k: i64 = 0;
+    let mut u: i64 = 0;
+    while k < count {
+        let at: i64 = 4 * k;
+        if recs[at + 1] >= 6 {
+            units[4 * u] = recs[at];
+            units[4 * u + 1] = recs[at + 2];
+            units[4 * u + 2] = recs[at + 3];
+            units[4 * u + 3] = recs[at + 1];
+            u = u + 1;
+        } else {
+            recs[4 * n] = recs[at];
+            recs[4 * n + 1] = recs[at + 1];
+            recs[4 * n + 2] = recs[at + 2];
+            recs[4 * n + 3] = recs[at + 3];
+            n = n + 1;
+        }
+        k = k + 1;
+    }
+    return n;
+}
+
+// ---- C symbol name extraction for extern "C" fn ----
+
+// Copies the unescaped C link name for function node f (from `as "cname"` if present, else its Bag identifier).
+fn nx_fn_cname_len(source: []u8, nd: []Node, f: i64) -> i64 {
+    if nd[f].ty > 0 && nd[f].ty < len(source) && source[nd[f].ty] == '"' {
+        return str_len(source[..], nd[f].ty);
+    }
+    return token_end(source[..], nd[f].pos) - nd[f].pos;
+}
+
+fn nx_fn_cname_copy(source: []u8, nd: []Node, f: i64, dst: []mut u8, at: i64) -> i64 {
+    if nd[f].ty > 0 && nd[f].ty < len(source) && source[nd[f].ty] == '"' {
+        let mut p: i64 = at;
+        let mut k: i64 = nd[f].ty + 1;
+        while source[k] != '"' {
+            let x: Escape = str_byte(source[..], k);
+            dst[p] = x.value;
+            p = p + 1;
+            k = x.next;
+        }
+        return p - at;
+    }
+    let e: i64 = token_end(source[..], nd[f].pos);
+    return nx_copy_bytes(mut dst[..], at, source[nd[f].pos..e]);
+}
+
+// ---- ELF64 ET_REL object writer ----
+
+fn nx_elf_shdr(name: i64, typ: i64, flags: i64, off: i64, size: i64, link: i64, info: i64, align: i64, entsize: i64) -> i64 {
+    nx_wn(name, 4);
+    nx_wn(typ, 4);
+    nx_wn(flags, 8);
+    nx_wn(0, 8);
+    nx_wn(off, 8);
+    nx_wn(size, 8);
+    nx_wn(link, 4);
+    nx_wn(info, 4);
+    nx_wn(align, 8);
+    nx_wn(entsize, 8);
+    return 0;
+}
+
+fn nx_elf_sym(name: i64, info: i64, shndx: i64, val: i64, size: i64) -> i64 {
+    nx_wn(name, 4);
+    nx_w(info);
+    nx_w(0);
+    nx_wn(shndx, 2);
+    nx_wn(val, 8);
+    nx_wn(size, 8);
+    return 0;
+}
+
+fn nx_elf_rela(off: i64, sym: i64, typ: i64, addend: i64) -> i64 {
+    nx_wn(off, 8);
+    nx_wn(typ, 4);
+    nx_wn(sym, 4);
+    return nx_ws64(addend);
+}
+
+fn nx_elf_eh_frame(seg: []i64, nseg: i64) -> i64 {
+    // 24-byte standard x86-64 CIE: version=1, aug="zR", code_align=1, data_align=-8, ra=16,
+    // aug_len=1, fde_enc=0x1b (pcrel|sdata4), DW_CFA_def_cfa rsp+8, DW_CFA_offset rip@-8, 2x nop.
+    nx_wn(20, 4);
+    nx_wn(0, 4);
+    nx_w(1);
+    nx_w(122);  // 'z'
+    nx_w(82);   // 'R'
+    nx_w(0);
+    nx_w(1);
+    nx_w(120);  // -8 sleb128
+    nx_w(16);   // rip
+    nx_w(1);
+    nx_w(27);   // 0x1b DW_EH_PE_pcrel | DW_EH_PE_sdata4
+    nx_w(12);   // DW_CFA_def_cfa
+    nx_w(7);    // rsp
+    nx_w(8);    // offset 8
+    nx_w(144);  // DW_CFA_offset | 16
+    nx_w(1);    // factored offset 1 (-8)
+    nx_w(0);
+    nx_w(0);
+    let mut fde_off: i64 = 24;
+    let mut k: i64 = 0;
+    while k < nseg {
+        let t: i64 = seg[5 * k + 2];
+        if t != 6 {
+            let size: i64 = nx_fde_size(seg[..], k);
+            let span: i64 = seg[5 * k + 1] - seg[5 * k];
+            nx_wn(size - 4, 4);
+            nx_wn(fde_off + 4, 4);  // CIE pointer back to offset 0
+            nx_wn(0, 4);            // pc_begin (relocated via .rela.eh_frame R_X86_64_PC32)
+            nx_wn(span, 4);         // pc_range
+            nx_w(0);                // aug_len = 0
+            if t == 1 {
+                nx_elf_thunk_cfi(span, seg[5 * k + 3]);
+            } else {
+                let used: i64 = nx_cfi(seg[..], k, true);
+                nx_fill_bytes(size - 17 - used, 0);  // DW_CFA_nop
+            }
+            fde_off = fde_off + size;
+        }
+        k = k + 1;
+    }
+    return 0;
+}
+
+// An import thunk's 23 instruction bytes (A2.3). Its frame pointer remains stable through
+// stack alignment and the foreign call, until the epilogue pops rbp.
+fn nx_elf_thunk_cfi(span: i64, info: i64) -> i64 {
+    let prologue: i64 = info % 256;
+    let area: i64 = info / 256;
+    nx_w(65);              // after push rbp
+    nx_w(14); nx_w(16);    // DW_CFA_def_cfa_offset 16
+    nx_w(134); nx_w(2);    // rbp saved at CFA - 16
+    if area != 0 {
+        nx_w(71);          // after sub rsp, imm32
+        nx_w(14); nx_w(16 + area);
+        nx_w(64 + prologue - 8);
+    } else {
+        nx_w(64 + prologue - 1);
+        nx_fill_bytes(3, 0);
+    }
+    nx_w(13); nx_w(6);     // DW_CFA_def_cfa_register rbp
+    nx_w(4); nx_wn(span - 1 - prologue, 4); // DW_CFA_advance_loc4 to ret
+    nx_w(198);             // DW_CFA_restore rbp
+    nx_w(12); nx_w(7); nx_w(8);  // DW_CFA_def_cfa rsp, 8
+    nx_fill_bytes(3, 0);
+    return 0;
+}
+
+// ---- unwind segments (A2.3 import thunks; A2.6b embedded libraries) ----
+//
+// The encoder records extents (60-x64.bag x_rec_rel, kinds 6 and up); nx_split_unwind
+// keeps them as units of four words: start, end, info, kind. nx_unwind_segments turns them
+// into address-ordered segments of five words: start, end, type, a, b. Each segment has one
+// stack shape throughout, apart from transitions the writers describe exactly:
+//   1 thunk     (kind 6)  a: 256 * fixed area + prologue length
+//   2 head      (kind 7)  a: prologue length (rbx pushed after a bytes); b: offset of the
+//                         epilogue's `ret` when in this segment (after `pop rbx`), else -1
+//   3 body      (kind 7)  rbx pushed from the start; b as for a head
+//   4 leaf      (kinds 7 and 10) no stack change of its own: return address at [rsp]
+//   5 boundary  (kind 9)  a: prologue length; b: epilogue offset (67-nembed.bag ne_enter)
+//   6 frame     (kind 11, Win64 only) a: offset of nx_wpro's push rbp
+// An embedded function's import thunks lie inside it: the function's extent is split around them.
+fn sg_w() -> i64 { return 5; }
+
+fn nx_seg_put(seg: []mut i64, n: i64, start: i64, end: i64, t: i64, a: i64, b: i64) -> i64 {
+    if end <= start { return n; }
+    seg[5 * n] = start;
+    seg[5 * n + 1] = end;
+    seg[5 * n + 2] = t;
+    seg[5 * n + 3] = a;
+    seg[5 * n + 4] = b;
+    return n + 1;
+}
+
+fn nx_unwind_segments(units: []i64, nunits: i64, seg: []mut i64) -> i64 {
+    let mut n: i64 = 0;
+    let mut pend: i64 = 0;
+    let mut k: i64 = 0;
+    while k < nunits {
+        let kind: i64 = units[4 * k + 3];
+        if kind == 6 {
+            k = k + 1;
+            continue;
+        }
+        let s: i64 = units[4 * k];
+        let e: i64 = units[4 * k + 1];
+        let info: i64 = units[4 * k + 2];
+        if kind == 7 {
+            let p: i64 = info % 256;
+            let r: i64 = s + info / 256;  // the epilogue's ret
+            let mut cur: i64 = s;
+            let mut first: bool = true;
+            let mut t: i64 = pend;
+            while t < k {
+                let ts: i64 = units[4 * t];
+                let te: i64 = units[4 * t + 1];
+                if ts < s || te > r {  // not one of this function's thunks: an independent extent
+                    n = nx_seg_put(mut seg[..], n, ts, te, 1, units[4 * t + 2], 0);
+                } else {
+                    if first {
+                        n = nx_seg_put(mut seg[..], n, cur, ts, 2, p, 0 - 1);
+                    } else {
+                        n = nx_seg_put(mut seg[..], n, cur, ts, 3, 0, 0 - 1);
+                    }
+                    n = nx_seg_put(mut seg[..], n, ts, te, 1, units[4 * t + 2], 0);
+                    cur = te;
+                    first = false;
+                }
+                t = t + 1;
+            }
+            if first {
+                n = nx_seg_put(mut seg[..], n, cur, r + 1, 2, p, r - cur);
+            } else {
+                n = nx_seg_put(mut seg[..], n, cur, r + 1, 3, 0, r - cur);
+            }
+            n = nx_seg_put(mut seg[..], n, r + 1, e, 4, 0, 0);
+        } else {
+            let mut t2: i64 = pend;
+            while t2 < k {
+                n = nx_seg_put(mut seg[..], n, units[4 * t2], units[4 * t2 + 1], 1, units[4 * t2 + 2], 0);
+                t2 = t2 + 1;
+            }
+            if kind == 9 { n = nx_seg_put(mut seg[..], n, s, e, 5, info % 256, info / 256); }
+            if kind == 10 { n = nx_seg_put(mut seg[..], n, s, e, 4, 0, 0); }
+            if kind == 11 { n = nx_seg_put(mut seg[..], n, s, e, 6, info, 0); }
+        }
+        pend = k + 1;
+        k = k + 1;
+    }
+    let mut t3: i64 = pend;
+    while t3 < nunits {
+        n = nx_seg_put(mut seg[..], n, units[4 * t3], units[4 * t3 + 1], 1, units[4 * t3 + 2], 0);
+        t3 = t3 + 1;
+    }
+    return n;
+}
+
+// The boundary frame's saved registers (67-nembed.bag ne_cs) and their encoded lengths.
+fn nx_push_len(r: i64) -> i64 { if r >= 8 { return 2; } return 1; }
+
+// DWARF numbers of the x86-64 registers saved at the boundary.
+fn nx_dwarf_reg(r: i64) -> i64 {
+    if r == 6 { return 4; }  // rsi
+    if r == 7 { return 5; }  // rdi
+    if r == 5 { return 6; }  // rbp
+    return r;                // rbx 3, r12..r15
+}
+
+// ---- .eh_frame call frame instructions ----
+// Each writes when `wr`, and returns its byte count either way.
+
+fn nx_cfi_b(wr: bool, v: i64) -> i64 {
+    if wr { nx_w(v); }
+    return 1;
+}
+
+fn nx_cfi_adv(wr: bool, d: i64) -> i64 {
+    if d <= 0 { return 0; }
+    if d < 64 { return nx_cfi_b(wr, 64 + d); }
+    if d < 256 {
+        nx_cfi_b(wr, 2);
+        return 1 + nx_cfi_b(wr, d);
+    }
+    if d < 65536 {
+        nx_cfi_b(wr, 3);
+        if wr { nx_wn(d, 2); }
+        return 3;
+    }
+    nx_cfi_b(wr, 4);
+    if wr { nx_wn(d, 4); }
+    return 5;
+}
+
+fn nx_cfi_off(wr: bool, cfa: i64) -> i64 {  // DW_CFA_def_cfa_offset (uleb128 below 16384)
+    nx_cfi_b(wr, 14);
+    if cfa < 128 { return 1 + nx_cfi_b(wr, cfa); }
+    nx_cfi_b(wr, 128 + cfa % 128);
+    return 2 + nx_cfi_b(wr, cfa / 128);
+}
+
+// The instructions of segment k (thunks use nx_elf_thunk_fde).
+fn nx_cfi(seg: []i64, k: i64, wr: bool) -> i64 {
+    let t: i64 = seg[5 * k + 2];
+    let a: i64 = seg[5 * k + 3];
+    let b: i64 = seg[5 * k + 4];
+    let mut n: i64 = 0;
+    if t == 2 || t == 3 {
+        let mut at: i64 = 0;
+        if t == 2 {
+            n = n + nx_cfi_adv(wr, a);
+            at = a;
+        }
+        n = n + nx_cfi_off(wr, 16);
+        n = n + nx_cfi_b(wr, 131);  // DW_CFA_offset rbx
+        n = n + nx_cfi_b(wr, 2);    // at CFA - 16
+        if b >= 0 {
+            n = n + nx_cfi_adv(wr, b - at);
+            n = n + nx_cfi_off(wr, 8);
+            n = n + nx_cfi_b(wr, 195);  // DW_CFA_restore rbx
+        }
+        return n;
+    }
+    if t == 5 {  // System V boundary frame: push rbp; mov rbp, rsp; 5 pushes; sub rsp, L
+        let regs: [5]i64 = [3, 12, 13, 14, 15];
+        let mut at2: i64 = 1;
+        n = n + nx_cfi_adv(wr, 1);
+        n = n + nx_cfi_off(wr, 16);
+        n = n + nx_cfi_b(wr, 134);  // DW_CFA_offset rbp
+        n = n + nx_cfi_b(wr, 2);
+        let mut loc: i64 = 4;         // after mov rbp, rsp
+        let mut q: i64 = 0;
+        while q < 5 {
+            loc = loc + nx_push_len(regs[q]);
+            n = n + nx_cfi_adv(wr, loc - at2);
+            at2 = loc;
+            n = n + nx_cfi_off(wr, 24 + 8 * q);
+            n = n + nx_cfi_b(wr, 128 + nx_dwarf_reg(regs[q]));
+            n = n + nx_cfi_b(wr, 3 + q);
+            q = q + 1;
+        }
+        loc = loc + 7;                // sub rsp, imm32
+        n = n + nx_cfi_adv(wr, loc - at2);
+        at2 = loc;
+        n = n + nx_cfi_off(wr, 56 + ne_locals());
+        let mut e: i64 = b + 7;       // after add rsp, imm32
+        n = n + nx_cfi_adv(wr, e - at2);
+        at2 = e;
+        n = n + nx_cfi_off(wr, 56);
+        let mut q2: i64 = 4;
+        while q2 >= 0 {
+            e = e + nx_push_len(regs[q2]);
+            n = n + nx_cfi_adv(wr, e - at2);
+            at2 = e;
+            n = n + nx_cfi_off(wr, 16 + 8 * q2);
+            n = n + nx_cfi_b(wr, 192 + nx_dwarf_reg(regs[q2]));  // DW_CFA_restore
+            q2 = q2 - 1;
+        }
+        e = e + 1;                    // pop rbp
+        n = n + nx_cfi_adv(wr, e - at2);
+        n = n + nx_cfi_off(wr, 8);
+        n = n + nx_cfi_b(wr, 198);  // DW_CFA_restore rbp
+        if a != loc { return 0 - 1000000; }  // the recorded prologue is not this frame
+        return n;
+    }
+    return 0;  // leaf: the CIE's initial rule (CFA = rsp + 8, return address at CFA - 8)
+}
+
+// An FDE's total size: length, CIE pointer, pc_begin, pc_range, augmentation length, then
+// the instructions, padded with DW_CFA_nop to a multiple of 8. Thunks: 40 (A2.3).
+fn nx_fde_size(seg: []i64, k: i64) -> i64 {
+    if seg[5 * k + 2] == 1 { return 40; }
+    return nx_round(17 + nx_cfi(seg[..], k, false), 8);
+}
+
+fn nx_elf_fdes(seg: []i64, nseg: i64) -> i64 {
+    let mut n: i64 = 0;
+    let mut k: i64 = 0;
+    while k < nseg {
+        if seg[5 * k + 2] != 6 { n = n + 1; }
+        k = k + 1;
+    }
+    return n;
+}
+
+fn nx_elf_eh_size(seg: []i64, nseg: i64) -> i64 {
+    if nx_elf_fdes(seg[..], nseg) == 0 { return 0; }
+    let mut n: i64 = 24;
+    let mut k: i64 = 0;
+    while k < nseg {
+        if seg[5 * k + 2] != 6 {
+            if nx_cfi(seg[..], k, false) < 0 { return 0 - 1; }
+            n = n + nx_fde_size(seg[..], k);
+        }
+        k = k + 1;
+    }
+    return n;
+}
+
+// ---- Win64 .pdata / .xdata ----
+
+fn nx_coff_has_pdata(seg: []i64, k: i64) -> bool { return seg[5 * k + 2] != 4; }
+
+fn nx_xdata_size(seg: []i64, k: i64) -> i64 {
+    let t: i64 = seg[5 * k + 2];
+    if t == 1 { return 12; }
+    if t == 5 { return 24; }  // 9 codes, padded to 10
+    return 8;                 // head, body, frame: 2 slots
+}
+
+fn nx_coff_pdata_count(seg: []i64, nseg: i64) -> i64 {
+    let mut n: i64 = 0;
+    let mut k: i64 = 0;
+    while k < nseg {
+        if nx_coff_has_pdata(seg[..], k) { n = n + 1; }
+        k = k + 1;
+    }
+    return n;
+}
+
+fn nx_coff_xdata_total(seg: []i64, nseg: i64) -> i64 {
+    let mut n: i64 = 0;
+    let mut k: i64 = 0;
+    while k < nseg {
+        if nx_coff_has_pdata(seg[..], k) { n = n + nx_xdata_size(seg[..], k); }
+        k = k + 1;
+    }
+    return n;
+}
+
+// One UNWIND_INFO. Returns 0, or 1 when a recorded prologue disagrees with the frame shape.
+fn nx_coff_xdata(seg: []i64, k: i64) -> i64 {
+    let t: i64 = seg[5 * k + 2];
+    let a: i64 = seg[5 * k + 3];
+    if t == 1 {  // import thunk: push rbp; sub rsp, area; mov rbp, rsp (A2.3)
+        let prologue: i64 = a % 256;
+        let area: i64 = a / 256;
+        nx_w(1);
+        nx_w(prologue);
+        if area > 128 {  // R3-F01: UWOP_ALLOC_LARGE
+            nx_w(4);
+            nx_w(5);
+            nx_w(prologue); nx_w(3);
+            nx_w(8); nx_w(1);
+            nx_w((area / 8) % 256); nx_w((area / 8) / 256);
+            nx_w(1); nx_w(80);
+            return 0;
+        }
+        nx_w(3);
+        nx_w(5);
+        nx_w(prologue); nx_w(3);
+        nx_w(8); nx_w(2 + 16 * (area / 8 - 1));
+        nx_w(1); nx_w(80);
+        nx_fill_bytes(2, 0);
+        return 0;
+    }
+    if t == 2 || t == 3 {  // push rbx after `a` bytes (head), or already pushed (body: no prologue)
+        let mut at: i64 = 0;
+        if t == 2 { at = a; }
+        nx_w(1);
+        nx_w(at);
+        nx_w(1);
+        nx_w(0);
+        nx_w(at); nx_w(48);    // UWOP_PUSH_NONVOL rbx
+        nx_fill_bytes(2, 0);
+        return 0;
+    }
+    if t == 6 {  // nx_wpro: push rbp at a, mov rbp, rsp; rsp is then realigned (frame register rbp)
+        nx_w(1);
+        nx_w(a + 4);
+        nx_w(2);
+        nx_w(5);               // frame register rbp, offset 0
+        nx_w(a + 4); nx_w(3);  // UWOP_SET_FPREG
+        nx_w(a + 1); nx_w(80); // UWOP_PUSH_NONVOL rbp
+        return 0;
+    }
+    // Boundary frame: push rbp; mov rbp, rsp; push rbx, r12..r15, rdi, rsi; sub rsp, L.
+    let regs: [7]i64 = [3, 12, 13, 14, 15, 7, 6];
+    let mut after: [7]i64 = [0; 7];
+    let mut loc: i64 = 4;
+    let mut q: i64 = 0;
+    while q < 7 {
+        loc = loc + nx_push_len(regs[q]);
+        after[q] = loc;
+        q = q + 1;
+    }
+    loc = loc + 7;
+    if loc != a { return 1; }
+    nx_w(1);
+    nx_w(loc);
+    nx_w(9);
+    nx_w(0);
+    nx_w(loc); nx_w(2 + 16 * (ne_locals() / 8 - 1));  // UWOP_ALLOC_SMALL
+    let mut q2: i64 = 6;
+    while q2 >= 0 {
+        nx_w(after[q2]); nx_w(16 * regs[q2]);            // UWOP_PUSH_NONVOL
+        q2 = q2 - 1;
+    }
+    nx_w(1); nx_w(80);                                   // UWOP_PUSH_NONVOL rbp
+    nx_fill_bytes(2, 0);
+    return 0;
+}
+
+fn nx_write_elf_obj(text: []u8, rdata: []u8, bss_size: i64,
+                    rels: []i64, nrels: i64, seg: []i64, nseg: i64,
+                    exp_buf: []u8, exp_meta: []i64, nexp: i64,
+                    ext_buf: []u8, ext_meta: []i64, nfn: i64) -> i64 {
+    // Identify referenced external C symbols (kind == 5) in deterministic fn-index order.
+    let mut ext_used: own []i64 = alloc [0; nfn + 1] else e1 { return 2; }
+    let mut k: i64 = 0;
+    while k < nrels {
+        if rels[4 * k + 1] == 5 {
+            let fn_idx: i64 = rels[4 * k + 2];
+            if fn_idx >= 0 && fn_idx < nfn { ext_used[fn_idx] = 1; }
+        }
+        k = k + 1;
+    }
+    let first_global: i64 = 4;  // 0 null, 1 .text, 2 .rodata, 3 .bss
+    let mut ext_sym: own []i64 = alloc [0 - 1; nfn + 1] else e2 { return 2; }
+    let mut nundef: i64 = 0;
+    let mut fi: i64 = 0;
+    while fi < nfn {
+        if ext_used[fi] != 0 {
+            ext_sym[fi] = first_global + nexp + nundef;
+            nundef = nundef + 1;
+        }
+        fi = fi + 1;
+    }
+    let nsyms: i64 = first_global + nexp + nundef;
+    // Compute .strtab size (leading NUL + export names + referenced external names).
+    let mut strtab_size: i64 = 1;
+    let mut ei: i64 = 0;
+    while ei < nexp {
+        strtab_size = strtab_size + exp_meta[4 * ei + 1] + 1;
+        ei = ei + 1;
+    }
+    let mut fi2: i64 = 0;
+    while fi2 < nfn {
+        if ext_sym[fi2] >= 0 {
+            strtab_size = strtab_size + ext_meta[2 * fi2 + 1] + 1;
+        }
+        fi2 = fi2 + 1;
+    }
+    // Fixed .shstrtab layout:
+    // 0:"" 1:".text" 7:".rodata" 15:".bss" 20:".eh_frame" 30:".note.GNU-stack"
+    // 46:".rela.text" 57:".rela.eh_frame" 72:".symtab" 80:".strtab" 88:".shstrtab" (len 98)
+    let shstr_size: i64 = 98;
+    let eh_size: i64 = nx_elf_eh_size(seg[..], nseg);
+    if eh_size < 0 { return 5; }
+    let rela_text_size: i64 = 24 * nrels;
+    let rela_eh_size: i64 = 24 * nx_elf_fdes(seg[..], nseg);
+    let symtab_size: i64 = 24 * nsyms;
+
+    let text_off: i64 = 64;
+    let rodata_off: i64 = nx_round(text_off + len(text), 16);
+    let eh_off: i64 = nx_round(rodata_off + len(rdata), 8);
+    let rela_text_off: i64 = nx_round(eh_off + eh_size, 8);
+    let rela_eh_off: i64 = nx_round(rela_text_off + rela_text_size, 8);
+    let symtab_off: i64 = nx_round(rela_eh_off + rela_eh_size, 8);
+    let strtab_off: i64 = symtab_off + symtab_size;
+    let shstr_off: i64 = strtab_off + strtab_size;
+    let shoff: i64 = nx_round(shstr_off + shstr_size, 8);
+
+    // ELF64 header (64 bytes).
+    nx_w(127);
+    write_stdout("ELF");
+    nx_w(2);    // ELFCLASS64
+    nx_w(1);    // ELFDATA2LSB
+    nx_w(1);    // EV_CURRENT
+    nx_fill_bytes(9, 0);
+    nx_wn(1, 2);      // ET_REL
+    nx_wn(62, 2);     // EM_X86_64
+    nx_wn(1, 4);      // EV_CURRENT
+    nx_wn(0, 8);      // e_entry
+    nx_wn(0, 8);      // e_phoff
+    nx_wn(shoff, 8);  // e_shoff
+    nx_wn(0, 4);      // e_flags
+    nx_wn(64, 2);     // e_ehsize
+    nx_wn(0, 2);      // e_phentsize
+    nx_wn(0, 2);      // e_phnum
+    nx_wn(64, 2);     // e_shentsize
+    nx_wn(11, 2);     // e_shnum
+    nx_wn(10, 2);     // e_shstrndx
+
+    // Section bodies.
+    write_stdout(text[..]);
+    nx_fill_bytes(rodata_off - (text_off + len(text)), 0);
+    if len(rdata) > 0 { write_stdout(rdata[..]); }
+    nx_fill_bytes(eh_off - (rodata_off + len(rdata)), 0);
+    if eh_size > 0 { nx_elf_eh_frame(seg[..], nseg); }
+    nx_fill_bytes(rela_text_off - (eh_off + eh_size), 0);
+
+    // .rela.text
+    let mut rk: i64 = 0;
+    while rk < nrels {
+        let roff: i64 = rels[4 * rk];
+        let rkind: i64 = rels[4 * rk + 1];
+        let rsym: i64 = rels[4 * rk + 2];
+        let radd: i64 = rels[4 * rk + 3];
+        if rkind == 1 {
+            nx_elf_rela(roff, 3, 2, radd - 4);          // .bss, R_X86_64_PC32
+        } else if rkind == 2 {
+            nx_elf_rela(roff, 3, 2, radd - 8);          // .bss + imm32, R_X86_64_PC32
+        } else if rkind == 3 {
+            nx_elf_rela(roff, 2, 2, radd - 4);          // .rodata, R_X86_64_PC32
+        } else {
+            nx_elf_rela(roff, ext_sym[rsym], 4, 0 - 4); // external C call, R_X86_64_PLT32
+        }
+        rk = rk + 1;
+    }
+    nx_fill_bytes(rela_eh_off - (rela_text_off + rela_text_size), 0);
+
+    // .rela.eh_frame
+    let mut uk: i64 = 0;
+    let mut fde_at: i64 = 24;
+    while uk < nseg {
+        if seg[5 * uk + 2] != 6 {
+            nx_elf_rela(fde_at + 8, 1, 2, seg[5 * uk]);  // .text, R_X86_64_PC32
+            fde_at = fde_at + nx_fde_size(seg[..], uk);
+        }
+        uk = uk + 1;
+    }
+    nx_fill_bytes(symtab_off - (rela_eh_off + rela_eh_size), 0);
+
+    // .symtab
+    nx_elf_sym(0, 0, 0, 0, 0);  // STN_UNDEF
+    nx_elf_sym(0, 3, 1, 0, 0);  // .text STT_SECTION
+    nx_elf_sym(0, 3, 2, 0, 0);  // .rodata STT_SECTION
+    nx_elf_sym(0, 3, 3, 0, 0);  // .bss STT_SECTION
+    let mut so: i64 = 1;
+    let mut ei2: i64 = 0;
+    while ei2 < nexp {
+        nx_elf_sym(so, 18, 1, exp_meta[4 * ei2 + 2], exp_meta[4 * ei2 + 3]);  // STB_GLOBAL | STT_FUNC
+        so = so + exp_meta[4 * ei2 + 1] + 1;
+        ei2 = ei2 + 1;
+    }
+    let mut fi3: i64 = 0;
+    while fi3 < nfn {
+        if ext_sym[fi3] >= 0 {
+            nx_elf_sym(so, 16, 0, 0, 0);  // STB_GLOBAL | STT_NOTYPE, SHN_UNDEF
+            so = so + ext_meta[2 * fi3 + 1] + 1;
+        }
+        fi3 = fi3 + 1;
+    }
+
+    // .strtab
+    nx_w(0);
+    let mut ei3: i64 = 0;
+    while ei3 < nexp {
+        let no: i64 = exp_meta[4 * ei3];
+        let nl: i64 = exp_meta[4 * ei3 + 1];
+        write_stdout(exp_buf[no..no + nl]);
+        nx_w(0);
+        ei3 = ei3 + 1;
+    }
+    let mut fi4: i64 = 0;
+    while fi4 < nfn {
+        if ext_sym[fi4] >= 0 {
+            let no2: i64 = ext_meta[2 * fi4];
+            let nl2: i64 = ext_meta[2 * fi4 + 1];
+            write_stdout(ext_buf[no2..no2 + nl2]);
+            nx_w(0);
+        }
+        fi4 = fi4 + 1;
+    }
+
+    // .shstrtab
+    nx_w(0);
+    nx_w_cstr(".text");
+    nx_w_cstr(".rodata");
+    nx_w_cstr(".bss");
+    nx_w_cstr(".eh_frame");
+    nx_w_cstr(".note.GNU-stack");
+    nx_w_cstr(".rela.text");
+    nx_w_cstr(".rela.eh_frame");
+    nx_w_cstr(".symtab");
+    nx_w_cstr(".strtab");
+    nx_w_cstr(".shstrtab");
+    nx_fill_bytes(shoff - (shstr_off + shstr_size), 0);
+
+    // 11 Section Headers.
+    nx_elf_shdr(0, 0, 0, 0, 0, 0, 0, 0, 0);
+    nx_elf_shdr(1, 1, 6, text_off, len(text), 0, 0, 16, 0);
+    nx_elf_shdr(7, 1, 2, rodata_off, len(rdata), 0, 0, 16, 0);
+    nx_elf_shdr(15, 8, 3, rodata_off + len(rdata), bss_size, 0, 0, 16, 0);
+    nx_elf_shdr(20, 1, 2, eh_off, eh_size, 0, 0, 8, 0);
+    nx_elf_shdr(30, 1, 0, eh_off, 0, 0, 0, 1, 0);
+    nx_elf_shdr(46, 4, 64, rela_text_off, rela_text_size, 8, 1, 8, 24);
+    nx_elf_shdr(57, 4, 64, rela_eh_off, rela_eh_size, 8, 4, 8, 24);
+    nx_elf_shdr(72, 2, 0, symtab_off, symtab_size, 9, first_global, 8, 24);
+    nx_elf_shdr(80, 3, 0, strtab_off, strtab_size, 0, 0, 1, 0);
+    nx_elf_shdr(88, 3, 0, shstr_off, shstr_size, 0, 0, 1, 0);
+    return 0;
+}
+
+// ---- COFF AMD64 object writer ----
+
+fn nx_coff_shdr(name: []u8, raw_size: i64, raw_ptr: i64, rel_ptr: i64, nrel: i64, flags: i64) -> i64 {
+    write_stdout(name[..]);
+    nx_fill_bytes(8 - len(name), 0);
+    nx_wn(0, 4);         // VirtualSize (0 in COFF object)
+    nx_wn(0, 4);         // VirtualAddress (0 in COFF object)
+    nx_wn(raw_size, 4);
+    nx_wn(raw_ptr, 4);
+    nx_wn(rel_ptr, 4);
+    nx_wn(0, 4);         // PointerToLinenumbers
+    if nrel > 65535 {
+        nx_wn(65535, 2);
+        nx_wn(0, 2);
+        nx_wn(flags + 16777216, 4);  // + IMAGE_SCN_LNK_NRELOC_OVFL
+    } else {
+        nx_wn(nrel, 2);
+        nx_wn(0, 2);
+        nx_wn(flags, 4);
+    }
+    return 0;
+}
+
+fn nx_coff_sym_name(name: []u8, str_off: []mut i64) -> i64 {
+    if len(name) <= 8 {
+        write_stdout(name[..]);
+        nx_fill_bytes(8 - len(name), 0);
+    } else {
+        nx_wn(0, 4);
+        nx_wn(str_off[0], 4);
+        str_off[0] = str_off[0] + len(name) + 1;
+    }
+    return 0;
+}
+
+fn nx_coff_sec_sym(name: []u8, sect: i64, raw_size: i64, nrel: i64) -> i64 {
+    write_stdout(name[..]);
+    nx_fill_bytes(8 - len(name), 0);
+    nx_wn(0, 4);      // Value
+    nx_wn(sect, 2);   // SectionNumber (1-based)
+    nx_wn(0, 2);      // Type
+    nx_w(3);          // IMAGE_SYM_CLASS_STATIC
+    nx_w(1);          // NumberOfAuxSymbols = 1
+    // Auxiliary Section Definition (18 bytes).
+    nx_wn(raw_size, 4);
+    let mut nr: i64 = nrel;
+    if nr > 65535 { nr = 65535; }
+    nx_wn(nr, 2);
+    nx_wn(0, 2);      // NumberOfLinenumbers
+    nx_wn(0, 4);      // CheckSum
+    nx_wn(0, 2);      // Number
+    nx_w(0);          // Selection
+    nx_fill_bytes(3, 0);
+    return 0;
+}
+
+fn nx_coff_reloc(va: i64, sym: i64, typ: i64) -> i64 {
+    nx_wn(va, 4);
+    nx_wn(sym, 4);
+    return nx_wn(typ, 2);
+}
+
+fn nx_write_coff_obj(text: []u8, rdata: []u8, bss_size: i64,
+                     rels: []i64, nrels: i64, seg: []i64, nseg: i64,
+                     exp_buf: []u8, exp_meta: []i64, nexp: i64,
+                     ext_buf: []u8, ext_meta: []i64, nfn: i64) -> i64 {
+    // Deduplicate referenced Win32 IAT imports (kind == 4) and external C calls (kind == 5).
+    let mut iat_used: [41]i64 = [0; 41];
+    let mut ext_used: own []i64 = alloc [0; nfn + 1] else e1 { return 2; }
+    let mut k: i64 = 0;
+    while k < nrels {
+        let rk: i64 = rels[4 * k + 1];
+        let rs: i64 = rels[4 * k + 2];
+        if rk == 4 && rs >= 0 && rs < 41 { iat_used[rs] = 1; }
+        if rk == 5 && rs >= 0 && rs < nfn { ext_used[rs] = 1; }
+        k = k + 1;
+    }
+    // Symbol indices: 0..1 .text, 2..3 .rdata, 4..5 .bss, 6..7 .pdata, 8..9 .xdata
+    // 10 .. 10+nexp-1: defined globals; then __imp_*; then external C calls.
+    let mut sym_next: i64 = 10 + nexp;
+    let mut iat_sym: [41]i64 = [0 - 1; 41];
+    let mut ii: i64 = 0;
+    while ii < 41 {
+        if iat_used[ii] != 0 {
+            iat_sym[ii] = sym_next;
+            sym_next = sym_next + 1;
+        }
+        ii = ii + 1;
+    }
+    let mut ext_sym: own []i64 = alloc [0 - 1; nfn + 1] else e2 { return 2; }
+    let mut fi: i64 = 0;
+    while fi < nfn {
+        if ext_used[fi] != 0 {
+            ext_sym[fi] = sym_next;
+            sym_next = sym_next + 1;
+        }
+        fi = fi + 1;
+    }
+    let nsyms: i64 = sym_next;
+
+    let text_ovfl: bool = nrels > 65535;
+    let mut text_rel_entries: i64 = nrels;
+    if text_ovfl { text_rel_entries = nrels + 1; }
+    let text_rel_bytes: i64 = 10 * text_rel_entries;
+
+    let npd: i64 = nx_coff_pdata_count(seg[..], nseg);
+    let pdata_size: i64 = 12 * npd;
+    let pdata_nrel: i64 = 3 * npd;
+    let pdata_ovfl: bool = pdata_nrel > 65535;
+    let mut pdata_rel_entries: i64 = pdata_nrel;
+    if pdata_ovfl { pdata_rel_entries = pdata_nrel + 1; }
+    let pdata_rel_bytes: i64 = 10 * pdata_rel_entries;
+    let xdata_size: i64 = nx_coff_xdata_total(seg[..], nseg);
+
+    let text_ptr: i64 = 20 + 5 * 40;
+    let mut text_rel_ptr: i64 = text_ptr + len(text);
+    if nrels == 0 { text_rel_ptr = 0; }
+    let mut rdata_ptr: i64 = text_ptr + len(text) + text_rel_bytes;
+    let rdata_raw_end: i64 = rdata_ptr + len(rdata);
+    if len(rdata) == 0 { rdata_ptr = 0; }
+    let mut pdata_ptr: i64 = rdata_raw_end;
+    let mut pdata_rel_ptr: i64 = pdata_ptr + pdata_size;
+    if npd == 0 {
+        pdata_ptr = 0;
+        pdata_rel_ptr = 0;
+    }
+    let xdata_ptr: i64 = rdata_raw_end + pdata_size + pdata_rel_bytes;
+    let mut xdata_raw_ptr: i64 = xdata_ptr;
+    if xdata_size == 0 { xdata_raw_ptr = 0; }
+    let sym_ptr: i64 = xdata_ptr + xdata_size;
+
+    // COFF File Header (20 bytes).
+    nx_wn(34404, 2);    // IMAGE_FILE_MACHINE_AMD64 (0x8664)
+    nx_wn(5, 2);        // NumberOfSections: .text, .rdata, .bss, .pdata, .xdata
+    nx_wn(0, 4);        // TimeDateStamp = 0 (deterministic)
+    nx_wn(sym_ptr, 4);
+    nx_wn(nsyms, 4);
+    nx_wn(0, 2);        // SizeOfOptionalHeader
+    nx_wn(0, 2);        // Characteristics
+
+    // 5 Section Headers (40 bytes each).
+    nx_coff_shdr(".text", len(text), text_ptr, text_rel_ptr, nrels, 1615855648);    // 0x60500020
+    nx_coff_shdr(".rdata", len(rdata), rdata_ptr, 0, 0, 1078984768);                // 0x40500040
+    nx_coff_shdr(".bss", bss_size, 0, 0, 0, 3226468480);                            // 0xC0500080
+    nx_coff_shdr(".pdata", pdata_size, pdata_ptr, pdata_rel_ptr, pdata_nrel, 1076887616);  // 0x40300040
+    nx_coff_shdr(".xdata", xdata_size, xdata_raw_ptr, 0, 0, 1076887616);            // 0x40300040
+
+    // .text raw data + relocations.
+    write_stdout(text[..]);
+    if text_ovfl { nx_coff_reloc(nrels + 1, 0, 0); }
+    let mut rk2: i64 = 0;
+    while rk2 < nrels {
+        let roff: i64 = rels[4 * rk2];
+        let rkind: i64 = rels[4 * rk2 + 1];
+        let rsym: i64 = rels[4 * rk2 + 2];
+        if rkind == 1 {
+            nx_coff_reloc(roff, 4, 4);              // .bss, IMAGE_REL_AMD64_REL32
+        } else if rkind == 2 {
+            nx_coff_reloc(roff, 4, 8);              // .bss + imm32, IMAGE_REL_AMD64_REL32_4
+        } else if rkind == 3 {
+            nx_coff_reloc(roff, 2, 4);              // .rdata, IMAGE_REL_AMD64_REL32
+        } else if rkind == 4 {
+            nx_coff_reloc(roff, iat_sym[rsym], 4);  // __imp_*, IMAGE_REL_AMD64_REL32
+        } else {
+            nx_coff_reloc(roff, ext_sym[rsym], 4);  // external C call, IMAGE_REL_AMD64_REL32
+        }
+        rk2 = rk2 + 1;
+    }
+
+    // .rdata raw data.
+    if len(rdata) > 0 { write_stdout(rdata[..]); }
+
+    // .pdata raw data + relocations (IMAGE_REL_AMD64_ADDR32NB = 3).
+    let mut uk: i64 = 0;
+    let mut xd_at: i64 = 0;
+    while uk < nseg {
+        if nx_coff_has_pdata(seg[..], uk) {
+            nx_wn(seg[5 * uk], 4);      // BeginAddress (offset in .text)
+            nx_wn(seg[5 * uk + 1], 4);  // EndAddress (offset in .text)
+            nx_wn(xd_at, 4);            // UnwindInfoAddress (offset in .xdata)
+            xd_at = xd_at + nx_xdata_size(seg[..], uk);
+        }
+        uk = uk + 1;
+    }
+    if pdata_ovfl { nx_coff_reloc(pdata_nrel + 1, 0, 0); }
+    let mut uk2: i64 = 0;
+    while uk2 < npd {
+        nx_coff_reloc(12 * uk2, 0, 3);      // BeginAddress -> .text
+        nx_coff_reloc(12 * uk2 + 4, 0, 3);  // EndAddress -> .text
+        nx_coff_reloc(12 * uk2 + 8, 8, 3);  // UnwindInfoAddress -> .xdata
+        uk2 = uk2 + 1;
+    }
+
+    // UNWIND_INFO per segment with a .pdata entry (nx_coff_xdata).
+    let mut ux: i64 = 0;
+    while ux < nseg {
+        if nx_coff_has_pdata(seg[..], ux) {
+            if nx_coff_xdata(seg[..], ux) != 0 { return 5; }
+        }
+        ux = ux + 1;
+    }
+
+    // Symbol Table.
+    nx_coff_sec_sym(".text", 1, len(text), nrels);
+    nx_coff_sec_sym(".rdata", 2, len(rdata), 0);
+    nx_coff_sec_sym(".bss", 3, bss_size, 0);
+    nx_coff_sec_sym(".pdata", 4, pdata_size, pdata_nrel);
+    nx_coff_sec_sym(".xdata", 5, xdata_size, 0);
+
+    let mut str_off: [1]i64 = [4];
+    let mut ei: i64 = 0;
+    while ei < nexp {
+        let no: i64 = exp_meta[4 * ei];
+        let nl: i64 = exp_meta[4 * ei + 1];
+        nx_coff_sym_name(exp_buf[no..no + nl], mut str_off[..]);
+        nx_wn(exp_meta[4 * ei + 2], 4);  // Value (text offset)
+        nx_wn(1, 2);                     // Section 1 (.text)
+        nx_wn(32, 2);                    // Type 0x20 (function)
+        nx_w(2);                         // IMAGE_SYM_CLASS_EXTERNAL
+        nx_w(0);                         // NumberOfAuxSymbols
+        ei = ei + 1;
+    }
+    let mut tmp_name: [64]u8 = [0; 64];
+    let mut ii2: i64 = 0;
+    while ii2 < 41 {
+        if iat_sym[ii2] >= 0 {
+            let nl2: i64 = nx_imp_sym_copy(ii2, mut tmp_name[..], 0);
+            nx_coff_sym_name(tmp_name[0..nl2], mut str_off[..]);
+            nx_wn(0, 4);
+            nx_wn(0, 2);  // IMAGE_SYM_UNDEFINED
+            nx_wn(0, 2);  // data pointer (__imp_*)
+            nx_w(2);      // IMAGE_SYM_CLASS_EXTERNAL
+            nx_w(0);
+        }
+        ii2 = ii2 + 1;
+    }
+    let mut fi2: i64 = 0;
+    while fi2 < nfn {
+        if ext_sym[fi2] >= 0 {
+            let no3: i64 = ext_meta[2 * fi2];
+            let nl3: i64 = ext_meta[2 * fi2 + 1];
+            nx_coff_sym_name(ext_buf[no3..no3 + nl3], mut str_off[..]);
+            nx_wn(0, 4);
+            nx_wn(0, 2);   // IMAGE_SYM_UNDEFINED
+            nx_wn(32, 2);  // function
+            nx_w(2);       // IMAGE_SYM_CLASS_EXTERNAL
+            nx_w(0);
+        }
+        fi2 = fi2 + 1;
+    }
+
+    // String Table (4-byte total length including the 4-byte header, followed by NUL-terminated names > 8 bytes).
+    nx_wn(str_off[0], 4);
+    let mut ei2: i64 = 0;
+    while ei2 < nexp {
+        let no4: i64 = exp_meta[4 * ei2];
+        let nl4: i64 = exp_meta[4 * ei2 + 1];
+        if nl4 > 8 {
+            write_stdout(exp_buf[no4..no4 + nl4]);
+            nx_w(0);
+        }
+        ei2 = ei2 + 1;
+    }
+    let mut ii3: i64 = 0;
+    while ii3 < 41 {
+        if iat_sym[ii3] >= 0 {
+            let nl5: i64 = nx_imp_sym_copy(ii3, mut tmp_name[..], 0);
+            if nl5 > 8 {
+                write_stdout(tmp_name[0..nl5]);
+                nx_w(0);
+            }
+        }
+        ii3 = ii3 + 1;
+    }
+    let mut fi3: i64 = 0;
+    while fi3 < nfn {
+        if ext_sym[fi3] >= 0 {
+            let no5: i64 = ext_meta[2 * fi3];
+            let nl6: i64 = ext_meta[2 * fi3 + 1];
+            if nl6 > 8 {
+                write_stdout(ext_buf[no5..no5 + nl6]);
+                nx_w(0);
+            }
+        }
+        fi3 = fi3 + 1;
+    }
+    return 0;
+}

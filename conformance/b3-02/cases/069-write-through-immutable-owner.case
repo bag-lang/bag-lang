@@ -1,0 +1,10 @@
+// case: b302-069
+// expect: reject T004
+// spec: B3-02 §4.6
+// why: element assignment requires let mut
+// ---
+fn main() -> i64 {
+    let x: own []u8 = alloc [1; 2] else e { return 99; }
+    x[0] = 5;
+    return 0;
+}

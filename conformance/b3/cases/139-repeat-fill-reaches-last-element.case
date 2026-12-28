@@ -1,0 +1,5 @@
+// case: b3-139
+// expect: return 9
+// spec: B3-CORE §4.5, §7.2: every element of [9; 4] is 9
+// ---
+fn main() -> i64 { let a: [4]u8 = [9; 4]; return a[3] as i64; }

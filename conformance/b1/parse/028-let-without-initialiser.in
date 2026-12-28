@@ -1,0 +1,4 @@
+fn f() -> i64 {
+    let x;
+    return 0;
+}

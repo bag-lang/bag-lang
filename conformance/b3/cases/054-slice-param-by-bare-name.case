@@ -1,0 +1,7 @@
+// case: b3-054
+// expect: reject T003
+// spec: B3-CORE §4.2: a slice argument must be a slice expression
+// ---
+fn f(s: []i64) -> i64 { return len(s); }
+fn g(s: []i64) -> i64 { return f(s); }
+fn main() -> i64 { let a = [1, 2]; return g(a[..]); }

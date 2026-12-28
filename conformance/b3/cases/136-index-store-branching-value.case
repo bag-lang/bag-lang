@@ -1,0 +1,6 @@
+// case: b3-136
+// expect: return 4
+// spec: B3-CORE §7.2: index, then value, then bounds
+// ---
+fn g(b: bool) -> i64 { if b { return 4; } return 0; }
+fn main() -> i64 { let mut a = [0, 0]; let t = true; a[1] = g(t && t); return a[1]; }

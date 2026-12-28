@@ -1,0 +1,19 @@
+// case: b302-039
+// expect: return 2
+// spec: B3-02 §5.4
+// why: dead on both paths joins to dead; assignment is then valid
+// ---
+fn consume(p: own []u8) -> i64 {
+    return len(p);
+}
+fn body(flag: bool) -> i64 ! Alloc {
+    let mut x: own []u8 = try alloc [0; 4];
+    let mut r = 0;
+    if flag { r = consume(x); } else { drop x; }
+    x = try alloc [0; 2];
+    return len(x);
+}
+fn main() -> i64 {
+    let r = body(true) else e { return 0 - 1; }
+    return r;
+}

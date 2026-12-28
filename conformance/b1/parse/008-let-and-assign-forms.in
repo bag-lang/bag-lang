@@ -1,0 +1,7 @@
+fn main() -> i64 {
+    let x = 1;
+    let mut y: i64 = 2;
+    let z: bool = true;
+    y = y + x;
+    return y;
+}

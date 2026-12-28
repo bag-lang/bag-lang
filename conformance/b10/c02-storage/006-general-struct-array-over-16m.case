@@ -1,0 +1,13 @@
+// case: b10-c02-general-struct-array-over-16m
+// expect: return 9
+// spec: proposed ADR-0026 §6; B8-CORE §4.3; B3-02-OWNERSHIP §6.1
+// why: exercise C record-size checks and native indexed storage above the bounded abstract heap capacity.
+// ---
+struct Pair { left: i64, right: i64 }
+fn main() -> i64 {
+    let mut items = alloc [Pair { left: 0, right: 0 }; 1100000] else e {
+        match e { Alloc.EXHAUSTED => { return 42; } }
+    }
+    items[1099999].right = 9;
+    return items[1099999].right;
+}

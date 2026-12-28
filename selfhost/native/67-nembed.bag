@@ -1,0 +1,1238 @@
+// A2.6b: the embedded library runtime and its C boundary (B5-C-ABI §5, §7-§9,
+// PROPOSED; ADR-0030 PROPOSED). Production port of the A2.6a prototype
+// (tools/b5/derisk/derisk-driver.bag, Review R1 GO). An embedded library never
+// owns the process: it has no entry point, no ExitProcess, exit_group or
+// rt_sigaction, and it reports every trap and resource failure to its foreign
+// caller as a status. Ordinary executables never reach this file.
+//
+// Runtime entries (labels of nx_embed_runtime, copied into nm[rt0 + id]):
+//   5 frame grow (rax = new ftop -> rax 0, or 1 when the host cannot commit)
+//   6 alloc (rdi = n, rsi = element size -> rax buffer or 0; status 4 for n < 0, 1 for host failure)
+//   7 free (rdi = buffer or 0)
+//   11 init core (-> rax 0, or 1 after rolling back every partial reservation)
+//   12 shutdown core (releases both arenas)
+//   13 reserve (rsi = bytes -> rax base or 0), 14 commit (rdi, rsi -> rax != 0),
+//   15 release (rdi, rsi), 16 map (rsi -> general buffer mapping or 0)
+
+fn ne_init() -> i64 { return 11; }
+fn ne_shutdown() -> i64 { return 12; }
+fn ne_reserve() -> i64 { return 13; }
+fn ne_commit() -> i64 { return 14; }
+fn ne_release() -> i64 { return 15; }
+fn ne_map() -> i64 { return 16; }
+fn ne_count() -> i64 { return 17; }
+
+// A2.6b-REQ-1: the general profile's active-call ceiling inside a foreign host. Every
+// active call holds one 8-byte return address on the machine stack and, under CET, on
+// the shadow stack: 16,384 calls use 128 KiB of the Windows 1 MiB default shadow stack.
+fn nx_embed_call_ceiling() -> i64 { return 16384; }
+
+// R3-F02 / D-A: callback-nesting caps, default host-stack byte budget (320 KiB), and
+// Windows TEB.DeallocationStack guard margin (24 KiB for guard pages + VirtualAlloc/Free).
+fn ne_cb_cap(g: []NG) -> i64 { if g[0].general { return 1024; } return 128; }
+fn ne_stack_budget_default() -> i64 { return 327680; }
+fn ne_win_stack_guard() -> i64 { return 24576; }
+
+// The B5 experimental ABI version (ABI-D15): 0x000100A2.
+fn nx_embed_abi_version() -> i64 { return 65698; }
+
+// State after the ordinary bss (nx_ds; ds_trap_status is 61-ncode.bag's).
+fn ds_inited() -> i64 { return 0; }
+fn ds_owner_tid() -> i64 { return 8; }
+fn ds_active() -> i64 { return 16; }
+fn ds_frame_base() -> i64 { return 32; }
+fn ds_frame_size() -> i64 { return 40; }
+fn ds_heap_base() -> i64 { return 48; }
+fn ds_heap_size() -> i64 { return 56; }
+fn ds_traps() -> i64 { return 64; }
+fn ds_last_trap() -> i64 { return 72; }
+fn ds_fault_kind() -> i64 { return 80; }  // instrumented test builds only: 1..5
+fn ds_guard() -> i64 { return 128; }      // 8 guard words
+fn ds_scratch(k: i64) -> i64 { return 192 + 8 * k; }  // runtime scratch 0..7 (helpers stay leaf-shaped)
+// A2.7: the active borrow table. Each entry: pointer, then length with bit 63 set for []mut u8.
+fn ds_borrow_count() -> i64 { return 88; }
+fn ds_borrows() -> i64 { return 256; }
+fn ne_borrow_cap() -> i64 { return 64; }
+fn ds_size() -> i64 { return 256 + 16 * 64; }
+fn ds_guard_word() -> i64 { return 7640891576956012808; }  // 0x6A09E667F3BCC908
+
+// Every Windows library imports VirtualFree: shutdown releases its address space.
+fn ne_iat(g: []NG, id: i64) -> i64 { return nx_iat(g[..], id); }
+
+fn ne_win(g: []NG) -> bool { return g[0].target == 1; }
+
+// cmp qword [rip + t], r
+fn ne_cmp_rip_r(cb: []mut u8, g: []mut NG, t: i64, r: i64) -> i64 {
+    return x_rip(mut cb[..], mut g[..], true, 57, r, t, 0);
+}
+
+// lock cmpxchg qword [rip + t], rdx (compares with rax)
+fn ne_lock_cmpxchg(cb: []mut u8, g: []mut NG, t: i64) -> i64 {
+    x_b(mut cb[..], mut g[..], 240);
+    return x_rip(mut cb[..], mut g[..], true, 4017, 2, t, 0);
+}
+
+// rdx = a nonzero identifier of the current OS thread. Clobbers rax, rcx, r11.
+fn ne_thread_id(cb: []mut u8, g: []mut NG, fx: []mut i64) -> i64 {
+    if ne_win(g[..]) {  // mov rdx, gs:[0x48] (TEB ClientId.UniqueThread)
+        x_b(mut cb[..], mut g[..], 101);
+        x_b(mut cb[..], mut g[..], 72);
+        x_b(mut cb[..], mut g[..], 139);
+        x_b(mut cb[..], mut g[..], 20);
+        x_b(mut cb[..], mut g[..], 37);
+        return x_d(mut cb[..], mut g[..], 72);
+    }
+    // gettid (R3-F05): the kernel's id of this thread. The TCB self pointer (fs:[0]) is not an
+    // OS thread identity: a thread made by clone without CLONE_SETTLS shares its creator's.
+    x_imm(mut cb[..], mut g[..], 0, 186);
+    x_syscall(mut cb[..], mut g[..]);
+    x_mov(mut cb[..], mut g[..], 2, 0);
+    return 0;
+}
+
+// The foreign boundary saves every callee-saved register of the platform ABI.
+fn ne_ncs(g: []NG) -> i64 { if ne_win(g[..]) { return 7; } return 5; }
+fn ne_cs(k: i64) -> i64 {
+    if k == 0 { return 3; }
+    if k < 5 { return 11 + k; }
+    if k == 5 { return 7; }
+    return 6;
+}
+fn ne_locals() -> i64 { return 120; }  // keeps rsp 16-byte aligned after the saves (Win64 UWOP_ALLOC_SMALL)
+fn ne_home(g: []NG, r: i64) -> i64 { return 0 - 8 * ne_ncs(g[..]) - ne_locals() + 8 + 8 * r; }
+
+// A boundary function's frame: push rbp; mov rbp, rsp; push each saved register; sub rsp, L.
+// Its one epilogue, at its end, is the canonical add rsp, L; pop ...; pop rbp; ret.
+// Returns the prologue's length.
+fn ne_enter(cb: []mut u8, g: []mut NG) -> i64 {
+    let start: i64 = g[0].pos;
+    x_push(mut cb[..], mut g[..], 5);
+    x_mov(mut cb[..], mut g[..], 5, 4);
+    let mut k: i64 = 0;
+    while k < ne_ncs(g[..]) {
+        x_push(mut cb[..], mut g[..], ne_cs(k));
+        k = k + 1;
+    }
+    x_alui(mut cb[..], mut g[..], 5, 4, ne_locals());
+    return g[0].pos - start;
+}
+
+// The epilogue of the boundary function that began at `start`, and its unwind extent (kind 9:
+// start, end, (epilogue - start) * 256 + prologue length) in object mode.
+fn ne_leave(cb: []mut u8, g: []mut NG, start: i64, prologue: i64) -> i64 {
+    let epi: i64 = g[0].pos;
+    x_alui(mut cb[..], mut g[..], 0, 4, ne_locals());
+    let mut k: i64 = ne_ncs(g[..]) - 1;
+    while k >= 0 {
+        x_pop(mut cb[..], mut g[..], ne_cs(k));
+        k = k - 1;
+    }
+    x_pop(mut cb[..], mut g[..], 5);
+    x_ret(mut cb[..], mut g[..]);
+    if g[0].rec_rel {
+        if epi - start >= 8388608 || prologue > 255 { g[0].obj_err = true; }
+        x_rec_rel(mut cb[..], mut g[..], start, 9, g[0].pos, 256 * (epi - start) + prologue);
+    }
+    return 0;
+}
+
+// Thread confinement: owner = this thread, then active += 1; else jump to `busy`.
+fn ne_lock_enter(cb: []mut u8, g: []mut NG, fx: []mut i64, busy: i64) -> i64 {
+    let owned: i64 = x_new_label(mut g[..], mut fx[..]);
+    ne_thread_id(mut cb[..], mut g[..], mut fx[..]);
+    ne_cmp_rip_r(mut cb[..], mut g[..], nx_ds(g[..], ds_owner_tid()), 2);
+    x_jcc(mut cb[..], mut g[..], mut fx[..], 4, owned);
+    x_xor_eax(mut cb[..], mut g[..]);
+    ne_lock_cmpxchg(mut cb[..], mut g[..], nx_ds(g[..], ds_owner_tid()));
+    x_jcc(mut cb[..], mut g[..], mut fx[..], 5, busy);
+    x_place(g[..], mut fx[..], owned);
+    return x_ripinc(mut cb[..], mut g[..], 0, nx_ds(g[..], ds_active()));
+}
+
+// active -= 1; the outermost exit releases the owner (an x86-64 release store). Keeps rax.
+fn ne_lock_exit(cb: []mut u8, g: []mut NG, fx: []mut i64) -> i64 {
+    let nested: i64 = x_new_label(mut g[..], mut fx[..]);
+    x_ripinc(mut cb[..], mut g[..], 1, nx_ds(g[..], ds_active()));
+    x_jcc(mut cb[..], mut g[..], mut fx[..], 5, nested);
+    nx_rip_st_imm(mut cb[..], mut g[..], nx_ds(g[..], ds_owner_tid()), 0);
+    return x_place(g[..], mut fx[..], nested);
+}
+
+// R3-F02 / D-A: record and check the host-stack floor on export entry (after lock).
+// Outermost entry (active == 1): floor = max(rsp - budget, Win64 TEB.DeallocationStack + 24 KiB).
+// Nested callback entry (active > 1): also enforces ne_cb_cap (128 bounded, 1024 general).
+// Jumps to `stack_lim` (BAG_E_STACK_LIMIT) if rsp <= floor or callback depth exceeds cap.
+fn ne_stack_check(cb: []mut u8, g: []mut NG, fx: []mut i64, stack_lim: i64) -> i64 {
+    let nested: i64 = x_new_label(mut g[..], mut fx[..]);
+    let chk: i64 = x_new_label(mut g[..], mut fx[..]);
+    let ok_sub: i64 = x_new_label(mut g[..], mut fx[..]);
+    x_ripalui(mut cb[..], mut g[..], 7, nx_ds(g[..], ds_active()), 1);
+    x_jcc(mut cb[..], mut g[..], mut fx[..], 5, nested);
+    // Outermost entry: compute saturating floor = max(0, rsp - budget).
+    let mut budget: i64 = ne_stack_budget_default();
+    if g[0].stack_budget > 0 { budget = g[0].stack_budget; }
+    x_mov(mut cb[..], mut g[..], 0, 4);
+    x_imm64(mut cb[..], mut g[..], 1, budget);
+    x_alurr(mut cb[..], mut g[..], 41, 0, 1);  // sub rax, rcx
+    x_jcc(mut cb[..], mut g[..], mut fx[..], 3, ok_sub);  // jae: no borrow
+    x_xor_eax(mut cb[..], mut g[..]);
+    x_place(g[..], mut fx[..], ok_sub);
+    if ne_win(g[..]) {
+        // mov rdx, gs:[0x1478] (Win64 TEB.DeallocationStack = AllocationBase of thread stack).
+        let teb_skip: i64 = x_new_label(mut g[..], mut fx[..]);
+        x_b(mut cb[..], mut g[..], 101);
+        x_b(mut cb[..], mut g[..], 72);
+        x_b(mut cb[..], mut g[..], 139);
+        x_b(mut cb[..], mut g[..], 20);
+        x_b(mut cb[..], mut g[..], 37);
+        x_d(mut cb[..], mut g[..], 5240);
+        x_alurr(mut cb[..], mut g[..], 133, 2, 2);
+        x_jcc(mut cb[..], mut g[..], mut fx[..], 4, teb_skip);
+        x_alurr(mut cb[..], mut g[..], 57, 2, 4);  // cmp rdx, rsp
+        x_jcc(mut cb[..], mut g[..], mut fx[..], 3, teb_skip);  // jae: not below rsp
+        x_alui(mut cb[..], mut g[..], 0, 2, ne_win_stack_guard());
+        x_jcc(mut cb[..], mut g[..], mut fx[..], 2, teb_skip);  // jb: wrap
+        x_alurr(mut cb[..], mut g[..], 57, 2, 0);  // cmp rdx, rax
+        x_jcc(mut cb[..], mut g[..], mut fx[..], 6, teb_skip);  // jbe: budget floor already higher
+        x_mov(mut cb[..], mut g[..], 0, 2);
+        x_place(g[..], mut fx[..], teb_skip);
+    }
+    x_ripst(mut cb[..], mut g[..], nx_ds(g[..], ds_stack_floor()), 0);
+    x_jmp(mut cb[..], mut g[..], mut fx[..], chk);
+    x_place(g[..], mut fx[..], nested);
+    x_ripalui(mut cb[..], mut g[..], 7, nx_ds(g[..], ds_active()), ne_cb_cap(g[..]));
+    x_jcc(mut cb[..], mut g[..], mut fx[..], 15, stack_lim);
+    x_place(g[..], mut fx[..], chk);
+    x_rip(mut cb[..], mut g[..], true, 59, 4, nx_ds(g[..], ds_stack_floor()), 0);
+    return x_jcc(mut cb[..], mut g[..], mut fx[..], 6, stack_lim);
+}
+
+// Instrumented test builds: when [fault_kind] == kind, consume it and jump to `fail`.
+fn ne_fault(cb: []mut u8, g: []mut NG, fx: []mut i64, kind: i64, fail_l: i64) -> i64 {
+    if !g[0].faults { return 0; }
+    let skip: i64 = x_new_label(mut g[..], mut fx[..]);
+    x_ripalui(mut cb[..], mut g[..], 7, nx_ds(g[..], ds_fault_kind()), kind);
+    x_jcc(mut cb[..], mut g[..], mut fx[..], 5, skip);
+    nx_rip_st_imm(mut cb[..], mut g[..], nx_ds(g[..], ds_fault_kind()), 0);
+    x_jmp(mut cb[..], mut g[..], mut fx[..], fail_l);
+    return x_place(g[..], mut fx[..], skip);
+}
+
+// Unwind extents of runtime helpers in object mode. Kind 11 (Win64): a helper whose frame
+// is nx_wpro's push rbp; mov rbp, rsp at `push` bytes after its start. Kind 10: leaf-shaped
+// code (no stack change of its own) from start to the current position.
+fn ne_unit(cb: []mut u8, g: []mut NG, start: i64, kind: i64, info: i64) -> i64 {
+    if g[0].rec_rel { x_rec_rel(mut cb[..], mut g[..], start, kind, g[0].pos, info); }
+    return 0;
+}
+
+fn ne_zero(cb: []mut u8, g: []mut NG, off: i64) -> i64 {
+    return nx_rip_st_imm(mut cb[..], mut g[..], off, 0);
+}
+
+fn nx_embed_runtime(cb: []mut u8, g: []mut NG, fx: []mut i64) -> i64 {
+    x_begin(mut g[..], mut fx[..], g[0].text_va, ne_count());
+    let win: bool = ne_win(g[..]);
+
+    // 13 reserve
+    x_place(g[..], mut fx[..], ne_reserve());
+    if win {
+        let h0: i64 = g[0].pos;
+        nx_wpro(mut cb[..], mut g[..]);
+        x_imm(mut cb[..], mut g[..], 1, 0);
+        x_mov(mut cb[..], mut g[..], 2, 6);
+        x_imm(mut cb[..], mut g[..], 8, 8192);   // MEM_RESERVE
+        x_imm(mut cb[..], mut g[..], 9, 4);      // PAGE_READWRITE
+        x_call_ind(mut cb[..], mut g[..], ne_iat(g[..], imp_virtual_alloc()));
+        nx_wepi(mut cb[..], mut g[..]);
+        x_ret(mut cb[..], mut g[..]);
+        ne_unit(mut cb[..], mut g[..], h0, 11, 0);
+    } else {
+        let ok: i64 = x_new_label(mut g[..], mut fx[..]);
+        x_imm(mut cb[..], mut g[..], 0, 9);       // mmap
+        x_imm(mut cb[..], mut g[..], 7, 0);
+        x_imm(mut cb[..], mut g[..], 2, 3);       // PROT_READ | PROT_WRITE
+        x_imm(mut cb[..], mut g[..], 10, 16418);  // MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE
+        x_imm64(mut cb[..], mut g[..], 8, 0 - 1);
+        x_imm(mut cb[..], mut g[..], 9, 0);
+        x_syscall(mut cb[..], mut g[..]);
+        x_alui(mut cb[..], mut g[..], 7, 0, 0 - 4096);
+        x_jcc(mut cb[..], mut g[..], mut fx[..], 6, ok);
+        x_imm(mut cb[..], mut g[..], 0, 0);
+        x_place(g[..], mut fx[..], ok);
+        x_ret(mut cb[..], mut g[..]);
+    }
+
+    // 14 commit (Linux: the reservation commits on first touch)
+    x_place(g[..], mut fx[..], ne_commit());
+    if win {
+        let h1: i64 = g[0].pos;
+        nx_wpro(mut cb[..], mut g[..]);
+        x_mov(mut cb[..], mut g[..], 1, 7);
+        x_mov(mut cb[..], mut g[..], 2, 6);
+        x_imm(mut cb[..], mut g[..], 8, 4096);   // MEM_COMMIT
+        x_imm(mut cb[..], mut g[..], 9, 4);
+        x_call_ind(mut cb[..], mut g[..], ne_iat(g[..], imp_virtual_alloc()));
+        nx_wepi(mut cb[..], mut g[..]);
+        x_ret(mut cb[..], mut g[..]);
+        ne_unit(mut cb[..], mut g[..], h1, 11, 0);
+    } else {
+        x_imm(mut cb[..], mut g[..], 0, 1);
+        x_ret(mut cb[..], mut g[..]);
+    }
+
+    // 15 release (rdi = base or 0, rsi = bytes)
+    x_place(g[..], mut fx[..], ne_release());
+    let h2: i64 = g[0].pos;
+    let rel_done: i64 = x_new_label(mut g[..], mut fx[..]);
+    x_alurr(mut cb[..], mut g[..], 133, 7, 7);
+    x_jcc(mut cb[..], mut g[..], mut fx[..], 4, rel_done);
+    let h2_push: i64 = g[0].pos - h2;
+    if win {
+        nx_wpro(mut cb[..], mut g[..]);
+        x_mov(mut cb[..], mut g[..], 1, 7);
+        x_imm(mut cb[..], mut g[..], 2, 0);
+        x_imm(mut cb[..], mut g[..], 8, 32768);  // MEM_RELEASE
+        x_call_ind(mut cb[..], mut g[..], ne_iat(g[..], imp_virtual_free()));
+        nx_wepi(mut cb[..], mut g[..]);
+    } else {
+        x_imm(mut cb[..], mut g[..], 0, 11);      // munmap
+        x_syscall(mut cb[..], mut g[..]);
+    }
+    x_place(g[..], mut fx[..], rel_done);
+    x_ret(mut cb[..], mut g[..]);
+    if win { ne_unit(mut cb[..], mut g[..], h2, 11, h2_push); }
+
+    // 16 map (general buffers)
+    x_place(g[..], mut fx[..], ne_map());
+    let h3: i64 = g[0].pos;
+    let map_fail: i64 = x_new_label(mut g[..], mut fx[..]);
+    let map_go: i64 = x_new_label(mut g[..], mut fx[..]);
+    x_jmp(mut cb[..], mut g[..], mut fx[..], map_go);
+    x_place(g[..], mut fx[..], map_fail);  // before the frame: an injected failure leaves in entry state
+    x_imm(mut cb[..], mut g[..], 0, 0);
+    x_ret(mut cb[..], mut g[..]);
+    x_place(g[..], mut fx[..], map_go);
+    ne_fault(mut cb[..], mut g[..], mut fx[..], 5, map_fail);
+    let h3_push: i64 = g[0].pos - h3;
+    if win {
+        nx_wpro(mut cb[..], mut g[..]);
+        x_imm(mut cb[..], mut g[..], 1, 0);
+        x_mov(mut cb[..], mut g[..], 2, 6);
+        x_imm(mut cb[..], mut g[..], 8, 12288);  // MEM_RESERVE | MEM_COMMIT
+        x_imm(mut cb[..], mut g[..], 9, 4);
+        x_call_ind(mut cb[..], mut g[..], ne_iat(g[..], imp_virtual_alloc()));
+        nx_wepi(mut cb[..], mut g[..]);
+        x_ret(mut cb[..], mut g[..]);
+        ne_unit(mut cb[..], mut g[..], h3, 11, h3_push);
+    } else {
+        let mok: i64 = x_new_label(mut g[..], mut fx[..]);
+        x_imm(mut cb[..], mut g[..], 0, 9);
+        x_imm(mut cb[..], mut g[..], 7, 0);
+        x_imm(mut cb[..], mut g[..], 2, 3);
+        x_imm(mut cb[..], mut g[..], 10, 34);     // MAP_PRIVATE | MAP_ANONYMOUS
+        x_imm64(mut cb[..], mut g[..], 8, 0 - 1);
+        x_imm(mut cb[..], mut g[..], 9, 0);
+        x_syscall(mut cb[..], mut g[..]);
+        x_alui(mut cb[..], mut g[..], 7, 0, 0 - 4096);
+        x_jcc(mut cb[..], mut g[..], mut fx[..], 6, mok);
+        x_imm(mut cb[..], mut g[..], 0, 0);
+        x_place(g[..], mut fx[..], mok);
+        x_ret(mut cb[..], mut g[..]);
+    }
+
+    // 5 frame grow (rax = the new ftop). Leaf-shaped: the new commit end is kept in scratch 0.
+    x_place(g[..], mut fx[..], rt_frame_grow());
+    let fg_fail: i64 = x_new_label(mut g[..], mut fx[..]);
+    let fg_capped: i64 = x_new_label(mut g[..], mut fx[..]);
+    let fg_limit: i64 = x_new_label(mut g[..], mut fx[..]);
+    x_imm64(mut cb[..], mut g[..], 1, g[0].slack);
+    x_alurr(mut cb[..], mut g[..], 1, 1, 0);
+    x_jcc(mut cb[..], mut g[..], mut fx[..], 2, fg_fail);
+    x_rip(mut cb[..], mut g[..], true, 59, 1, nx_b(g[..], bss_freserve()), 0);
+    x_jcc(mut cb[..], mut g[..], mut fx[..], 7, fg_fail);
+    x_rip(mut cb[..], mut g[..], true, 59, 1, nx_b(g[..], bss_fcommit()), 0);
+    x_jcc(mut cb[..], mut g[..], mut fx[..], 6, fg_limit);
+    ne_fault(mut cb[..], mut g[..], mut fx[..], 3, fg_fail);
+    x_alui(mut cb[..], mut g[..], 0, 1, 1048575);
+    x_alui(mut cb[..], mut g[..], 4, 1, 0 - 1048576);
+    x_rip(mut cb[..], mut g[..], true, 59, 1, nx_b(g[..], bss_freserve()), 0);
+    x_jcc(mut cb[..], mut g[..], mut fx[..], 6, fg_capped);
+    x_ripld(mut cb[..], mut g[..], 1, nx_b(g[..], bss_freserve()));
+    x_place(g[..], mut fx[..], fg_capped);
+    x_ripst(mut cb[..], mut g[..], nx_ds(g[..], ds_scratch(0)), 1);
+    x_ripld(mut cb[..], mut g[..], 7, nx_b(g[..], bss_fcommit()));
+    x_mov(mut cb[..], mut g[..], 6, 1);
+    x_alurr(mut cb[..], mut g[..], 41, 6, 7);
+    x_call(mut cb[..], mut g[..], mut fx[..], ne_commit());
+    x_alurr(mut cb[..], mut g[..], 133, 0, 0);
+    x_jcc(mut cb[..], mut g[..], mut fx[..], 4, fg_fail);
+    x_ripld(mut cb[..], mut g[..], 1, nx_ds(g[..], ds_scratch(0)));
+    x_ripst(mut cb[..], mut g[..], nx_b(g[..], bss_fcommit()), 1);
+    x_place(g[..], mut fx[..], fg_limit);
+    x_ripld(mut cb[..], mut g[..], 1, nx_b(g[..], bss_fcommit()));
+    x_imm64(mut cb[..], mut g[..], 0, g[0].slack);
+    x_alurr(mut cb[..], mut g[..], 41, 1, 0);
+    x_ripst(mut cb[..], mut g[..], nx_b(g[..], bss_flimit()), 1);
+    x_xor_eax(mut cb[..], mut g[..]);
+    x_ret(mut cb[..], mut g[..]);
+    x_place(g[..], mut fx[..], fg_fail);
+    x_imm(mut cb[..], mut g[..], 0, 1);
+    x_ret(mut cb[..], mut g[..]);
+
+    // 6 alloc
+    x_place(g[..], mut fx[..], rt_alloc());
+    let a_bounds: i64 = x_new_label(mut g[..], mut fx[..]);
+    x_alurr(mut cb[..], mut g[..], 133, 7, 7);
+    x_jcc(mut cb[..], mut g[..], mut fx[..], 8, a_bounds);
+    if g[0].general {
+        let g_exh: i64 = x_new_label(mut g[..], mut fx[..]);
+        let g_unlim: i64 = x_new_label(mut g[..], mut fx[..]);
+        x_mov(mut cb[..], mut g[..], 0, 7);
+        x_f7(mut cb[..], mut g[..], 4, 6);
+        x_alurr(mut cb[..], mut g[..], 133, 2, 2);
+        x_jcc(mut cb[..], mut g[..], mut fx[..], 5, g_exh);
+        x_alurr(mut cb[..], mut g[..], 133, 0, 0);
+        x_jcc(mut cb[..], mut g[..], mut fx[..], 8, g_exh);
+        x_ripst(mut cb[..], mut g[..], nx_b(g[..], bss_tmp2()), 0);
+        x_alui(mut cb[..], mut g[..], 0, 0, 16);
+        x_jcc(mut cb[..], mut g[..], mut fx[..], 2, g_exh);
+        x_alurr(mut cb[..], mut g[..], 133, 0, 0);
+        x_jcc(mut cb[..], mut g[..], mut fx[..], 8, g_exh);
+        x_alui(mut cb[..], mut g[..], 0, 0, 4095);
+        x_jcc(mut cb[..], mut g[..], mut fx[..], 2, g_exh);
+        x_alurr(mut cb[..], mut g[..], 133, 0, 0);
+        x_jcc(mut cb[..], mut g[..], mut fx[..], 8, g_exh);
+        x_alui(mut cb[..], mut g[..], 4, 0, 0 - 4096);
+        x_ripst(mut cb[..], mut g[..], nx_b(g[..], bss_tmp()), 0);
+        x_ripld(mut cb[..], mut g[..], 0, nx_b(g[..], bss_budget()));
+        x_imm64(mut cb[..], mut g[..], 1, 0 - 1);
+        x_alurr(mut cb[..], mut g[..], 57, 0, 1);
+        x_jcc(mut cb[..], mut g[..], mut fx[..], 4, g_unlim);
+        x_ripld(mut cb[..], mut g[..], 1, nx_b(g[..], bss_used()));
+        x_alurr(mut cb[..], mut g[..], 57, 0, 1);
+        x_jcc(mut cb[..], mut g[..], mut fx[..], 2, g_exh);
+        x_alurr(mut cb[..], mut g[..], 41, 0, 1);
+        x_ripld(mut cb[..], mut g[..], 2, nx_b(g[..], bss_tmp2()));
+        x_alurr(mut cb[..], mut g[..], 57, 2, 0);
+        x_jcc(mut cb[..], mut g[..], mut fx[..], 7, g_exh);
+        x_place(g[..], mut fx[..], g_unlim);
+        x_ripld(mut cb[..], mut g[..], 0, nx_b(g[..], bss_used()));
+        x_ripld(mut cb[..], mut g[..], 2, nx_b(g[..], bss_tmp2()));
+        x_alurr(mut cb[..], mut g[..], 1, 0, 2);
+        x_jcc(mut cb[..], mut g[..], mut fx[..], 0, g_exh);
+        x_ripld(mut cb[..], mut g[..], 6, nx_b(g[..], bss_tmp()));
+        x_call(mut cb[..], mut g[..], mut fx[..], ne_map());
+        x_alurr(mut cb[..], mut g[..], 133, 0, 0);
+        x_jcc(mut cb[..], mut g[..], mut fx[..], 4, g_exh);
+        x_ripld(mut cb[..], mut g[..], 1, nx_b(g[..], bss_tmp()));
+        x_st(mut cb[..], mut g[..], 0, 0, 1);
+        x_ripld(mut cb[..], mut g[..], 1, nx_b(g[..], bss_tmp2()));
+        x_st(mut cb[..], mut g[..], 0, 8, 1);
+        x_ripld(mut cb[..], mut g[..], 1, nx_b(g[..], bss_used()));
+        x_ripld(mut cb[..], mut g[..], 2, nx_b(g[..], bss_tmp2()));
+        x_alurr(mut cb[..], mut g[..], 1, 1, 2);
+        x_ripst(mut cb[..], mut g[..], nx_b(g[..], bss_used()), 1);
+        x_alui(mut cb[..], mut g[..], 0, 0, 16);
+        x_ret(mut cb[..], mut g[..]);
+        x_place(g[..], mut fx[..], g_exh);  // Alloc.EXHAUSTED (an empty owner, error 1)
+        x_imm(mut cb[..], mut g[..], 0, 0);
+        x_ret(mut cb[..], mut g[..]);
+    } else {
+        let exh: i64 = x_new_label(mut g[..], mut fx[..]);
+        let cls: i64 = x_new_label(mut g[..], mut fx[..]);
+        let found: i64 = x_new_label(mut g[..], mut fx[..]);
+        let bump: i64 = x_new_label(mut g[..], mut fx[..]);
+        let hdr: i64 = x_new_label(mut g[..], mut fx[..]);
+        let nocommit: i64 = x_new_label(mut g[..], mut fx[..]);
+        let capped: i64 = x_new_label(mut g[..], mut fx[..]);
+        let hfail: i64 = x_new_label(mut g[..], mut fx[..]);
+        x_imm(mut cb[..], mut g[..], 0, heap_capacity());
+        x_rip(mut cb[..], mut g[..], true, 43, 0, nx_b(g[..], bss_used()), 0);
+        x_imm(mut cb[..], mut g[..], 2, 0);
+        x_f7(mut cb[..], mut g[..], 6, 6);
+        x_alurr(mut cb[..], mut g[..], 57, 7, 0);
+        x_jcc(mut cb[..], mut g[..], mut fx[..], 7, exh);
+        x_mov(mut cb[..], mut g[..], 0, 7);
+        x_f7(mut cb[..], mut g[..], 4, 6);
+        x_mov(mut cb[..], mut g[..], 8, 0);
+        x_lea(mut cb[..], mut g[..], 1, 0, 16);
+        x_imm(mut cb[..], mut g[..], 2, 5);
+        x_imm(mut cb[..], mut g[..], 9, 32);
+        x_place(g[..], mut fx[..], cls);
+        x_alurr(mut cb[..], mut g[..], 57, 9, 1);
+        x_jcc(mut cb[..], mut g[..], mut fx[..], 3, found);
+        x_alurr(mut cb[..], mut g[..], 1, 9, 9);
+        x_alui(mut cb[..], mut g[..], 0, 2, 1);
+        x_jmp(mut cb[..], mut g[..], mut fx[..], cls);
+        x_place(g[..], mut fx[..], found);
+        nx_free_list(mut cb[..], mut g[..]);
+        x_ld(mut cb[..], mut g[..], 0, 10, 0);
+        x_alurr(mut cb[..], mut g[..], 133, 0, 0);
+        x_jcc(mut cb[..], mut g[..], mut fx[..], 4, bump);
+        x_ld(mut cb[..], mut g[..], 1, 0, 8);
+        x_st(mut cb[..], mut g[..], 10, 0, 1);
+        x_jmp(mut cb[..], mut g[..], mut fx[..], hdr);
+        x_place(g[..], mut fx[..], bump);
+        ne_fault(mut cb[..], mut g[..], mut fx[..], 4, hfail);
+        x_ripld(mut cb[..], mut g[..], 0, nx_b(g[..], bss_hbump()));
+        x_mov(mut cb[..], mut g[..], 1, 0);
+        x_alurr(mut cb[..], mut g[..], 1, 1, 9);
+        x_jcc(mut cb[..], mut g[..], mut fx[..], 2, hfail);
+        x_rip(mut cb[..], mut g[..], true, 59, 1, nx_b(g[..], bss_hend()), 0);
+        x_jcc(mut cb[..], mut g[..], mut fx[..], 7, hfail);
+        x_rip(mut cb[..], mut g[..], true, 59, 1, nx_b(g[..], bss_hcommit()), 0);
+        x_jcc(mut cb[..], mut g[..], mut fx[..], 6, nocommit);
+        // Leaf-shaped: the live registers wait in scratch 1..5 across the commit.
+        x_ripst(mut cb[..], mut g[..], nx_ds(g[..], ds_scratch(1)), 0);
+        x_ripst(mut cb[..], mut g[..], nx_ds(g[..], ds_scratch(2)), 1);
+        x_ripst(mut cb[..], mut g[..], nx_ds(g[..], ds_scratch(3)), 2);
+        x_ripst(mut cb[..], mut g[..], nx_ds(g[..], ds_scratch(4)), 8);
+        x_ripst(mut cb[..], mut g[..], nx_ds(g[..], ds_scratch(5)), 9);
+        x_alui(mut cb[..], mut g[..], 0, 1, 1048575);
+        x_alui(mut cb[..], mut g[..], 4, 1, 0 - 1048576);
+        x_rip(mut cb[..], mut g[..], true, 59, 1, nx_b(g[..], bss_hend()), 0);
+        x_jcc(mut cb[..], mut g[..], mut fx[..], 6, capped);
+        x_ripld(mut cb[..], mut g[..], 1, nx_b(g[..], bss_hend()));
+        x_place(g[..], mut fx[..], capped);
+        x_ripst(mut cb[..], mut g[..], nx_ds(g[..], ds_scratch(0)), 1);
+        x_ripld(mut cb[..], mut g[..], 7, nx_b(g[..], bss_hcommit()));
+        x_mov(mut cb[..], mut g[..], 6, 1);
+        x_alurr(mut cb[..], mut g[..], 41, 6, 7);
+        x_call(mut cb[..], mut g[..], mut fx[..], ne_commit());
+        x_alurr(mut cb[..], mut g[..], 133, 0, 0);
+        x_jcc(mut cb[..], mut g[..], mut fx[..], 4, hfail);
+        x_ripld(mut cb[..], mut g[..], 1, nx_ds(g[..], ds_scratch(0)));
+        x_ripst(mut cb[..], mut g[..], nx_b(g[..], bss_hcommit()), 1);
+        x_ripld(mut cb[..], mut g[..], 0, nx_ds(g[..], ds_scratch(1)));
+        x_ripld(mut cb[..], mut g[..], 1, nx_ds(g[..], ds_scratch(2)));
+        x_ripld(mut cb[..], mut g[..], 2, nx_ds(g[..], ds_scratch(3)));
+        x_ripld(mut cb[..], mut g[..], 8, nx_ds(g[..], ds_scratch(4)));
+        x_ripld(mut cb[..], mut g[..], 9, nx_ds(g[..], ds_scratch(5)));
+        x_place(g[..], mut fx[..], nocommit);
+        x_ripst(mut cb[..], mut g[..], nx_b(g[..], bss_hbump()), 1);
+        x_place(g[..], mut fx[..], hdr);
+        x_st(mut cb[..], mut g[..], 0, 0, 2);
+        x_st(mut cb[..], mut g[..], 0, 8, 8);
+        x_ripld(mut cb[..], mut g[..], 1, nx_b(g[..], bss_used()));
+        x_alurr(mut cb[..], mut g[..], 1, 1, 8);
+        x_ripst(mut cb[..], mut g[..], nx_b(g[..], bss_used()), 1);
+        x_alui(mut cb[..], mut g[..], 0, 0, 16);
+        x_ret(mut cb[..], mut g[..]);
+        x_place(g[..], mut fx[..], hfail);  // the host could not commit: BAG_E_RESOURCE
+        nx_rip_st_imm(mut cb[..], mut g[..], nx_ds(g[..], ds_trap_status()), 1);
+        x_imm(mut cb[..], mut g[..], 0, 0);
+        x_ret(mut cb[..], mut g[..]);
+        x_place(g[..], mut fx[..], exh);  // the abstract heap is full: Alloc.EXHAUSTED
+        x_imm(mut cb[..], mut g[..], 0, 0);
+        x_ret(mut cb[..], mut g[..]);
+    }
+    x_place(g[..], mut fx[..], a_bounds);
+    nx_rip_st_imm(mut cb[..], mut g[..], nx_ds(g[..], ds_trap_status()), 4);
+    x_imm(mut cb[..], mut g[..], 0, 0);
+    x_ret(mut cb[..], mut g[..]);
+
+    // 7 free
+    x_place(g[..], mut fx[..], rt_free());
+    let f_done: i64 = x_new_label(mut g[..], mut fx[..]);
+    x_alurr(mut cb[..], mut g[..], 133, 7, 7);
+    x_jcc(mut cb[..], mut g[..], mut fx[..], 4, f_done);
+    if g[0].general {
+        x_alui(mut cb[..], mut g[..], 5, 7, 16);
+        x_ld(mut cb[..], mut g[..], 0, 7, 0);
+        x_ripst(mut cb[..], mut g[..], nx_b(g[..], bss_tmp()), 0);
+        x_ld(mut cb[..], mut g[..], 0, 7, 8);
+        x_ripst(mut cb[..], mut g[..], nx_b(g[..], bss_tmp2()), 0);
+        x_ripld(mut cb[..], mut g[..], 6, nx_b(g[..], bss_tmp()));
+        x_call(mut cb[..], mut g[..], mut fx[..], ne_release());
+        x_ripld(mut cb[..], mut g[..], 1, nx_b(g[..], bss_used()));
+        x_ripld(mut cb[..], mut g[..], 0, nx_b(g[..], bss_tmp2()));
+        x_alurr(mut cb[..], mut g[..], 41, 1, 0);
+        x_ripst(mut cb[..], mut g[..], nx_b(g[..], bss_used()), 1);
+    } else {
+        x_alui(mut cb[..], mut g[..], 5, 7, 16);
+        x_ld(mut cb[..], mut g[..], 0, 7, 8);
+        x_ripld(mut cb[..], mut g[..], 1, nx_b(g[..], bss_used()));
+        x_alurr(mut cb[..], mut g[..], 41, 1, 0);
+        x_ripst(mut cb[..], mut g[..], nx_b(g[..], bss_used()), 1);
+        x_ld(mut cb[..], mut g[..], 2, 7, 0);
+        nx_free_list(mut cb[..], mut g[..]);
+        x_ld(mut cb[..], mut g[..], 1, 10, 0);
+        x_st(mut cb[..], mut g[..], 7, 8, 1);
+        x_st(mut cb[..], mut g[..], 10, 0, 7);
+    }
+    x_place(g[..], mut fx[..], f_done);
+    x_ret(mut cb[..], mut g[..]);
+
+    // 11 init core: no signal disposition changes (K3), every partial reservation rolled back (K2)
+    x_place(g[..], mut fx[..], ne_init());
+    let init_fail: i64 = x_new_label(mut g[..], mut fx[..]);
+    let rb_frame: i64 = x_new_label(mut g[..], mut fx[..]);
+    let rb_both: i64 = x_new_label(mut g[..], mut fx[..]);
+    if g[0].general {
+        x_imm64(mut cb[..], mut g[..], 1, g[0].budget);
+        x_ripst(mut cb[..], mut g[..], nx_b(g[..], bss_budget()), 1);
+    }
+    ne_zero(mut cb[..], mut g[..], nx_b(g[..], bss_depth()));
+    ne_zero(mut cb[..], mut g[..], nx_b(g[..], bss_used()));
+    ne_zero(mut cb[..], mut g[..], nx_ds(g[..], ds_trap_status()));
+    ne_zero(mut cb[..], mut g[..], nx_ds(g[..], ds_borrow_count()));  // no activation is live here
+    x_riplea(mut cb[..], mut g[..], 7, nx_b(g[..], bss_free()));
+    x_imm(mut cb[..], mut g[..], 1, 208);
+    x_xor_eax(mut cb[..], mut g[..]);
+    x_rep_stosb(mut cb[..], mut g[..]);
+    ne_fault(mut cb[..], mut g[..], mut fx[..], 1, init_fail);
+    x_imm64(mut cb[..], mut g[..], 6, frame_reserve());
+    x_call(mut cb[..], mut g[..], mut fx[..], ne_reserve());
+    x_alurr(mut cb[..], mut g[..], 133, 0, 0);
+    x_jcc(mut cb[..], mut g[..], mut fx[..], 4, init_fail);
+    x_ripst(mut cb[..], mut g[..], nx_b(g[..], bss_ftop()), 0);
+    x_ripst(mut cb[..], mut g[..], nx_b(g[..], bss_fcommit()), 0);
+    x_ripst(mut cb[..], mut g[..], nx_ds(g[..], ds_frame_base()), 0);
+    x_imm64(mut cb[..], mut g[..], 1, frame_reserve());
+    x_ripst(mut cb[..], mut g[..], nx_ds(g[..], ds_frame_size()), 1);
+    x_alurr(mut cb[..], mut g[..], 1, 1, 0);
+    x_ripst(mut cb[..], mut g[..], nx_b(g[..], bss_freserve()), 1);
+    if !g[0].general {
+        ne_fault(mut cb[..], mut g[..], mut fx[..], 2, rb_frame);
+        x_imm64(mut cb[..], mut g[..], 6, heap_reserve());
+        x_call(mut cb[..], mut g[..], mut fx[..], ne_reserve());
+        x_alurr(mut cb[..], mut g[..], 133, 0, 0);
+        x_jcc(mut cb[..], mut g[..], mut fx[..], 4, rb_frame);
+        x_ripst(mut cb[..], mut g[..], nx_b(g[..], bss_hbump()), 0);
+        x_ripst(mut cb[..], mut g[..], nx_b(g[..], bss_hcommit()), 0);
+        x_ripst(mut cb[..], mut g[..], nx_ds(g[..], ds_heap_base()), 0);
+        x_imm64(mut cb[..], mut g[..], 1, heap_reserve());
+        x_ripst(mut cb[..], mut g[..], nx_ds(g[..], ds_heap_size()), 1);
+        x_alurr(mut cb[..], mut g[..], 1, 1, 0);
+        x_ripst(mut cb[..], mut g[..], nx_b(g[..], bss_hend()), 1);
+    } else {
+        ne_zero(mut cb[..], mut g[..], nx_ds(g[..], ds_heap_base()));
+        ne_zero(mut cb[..], mut g[..], nx_ds(g[..], ds_heap_size()));
+    }
+    // A2.6b-REQ-4: commit at least one page, so a library with no parameters still
+    // learns at init whether the host can supply its frames.
+    x_ripld(mut cb[..], mut g[..], 0, nx_b(g[..], bss_ftop()));
+    x_alui(mut cb[..], mut g[..], 0, 0, 4096);
+    x_call(mut cb[..], mut g[..], mut fx[..], rt_frame_grow());
+    x_alurr(mut cb[..], mut g[..], 133, 0, 0);
+    x_jcc(mut cb[..], mut g[..], mut fx[..], 5, rb_both);
+    x_imm64(mut cb[..], mut g[..], 0, ds_guard_word());
+    let mut gw: i64 = 0;
+    while gw < 8 {
+        x_ripst(mut cb[..], mut g[..], nx_ds(g[..], ds_guard() + 8 * gw), 0);
+        gw = gw + 1;
+    }
+    nx_rip_st_imm(mut cb[..], mut g[..], nx_ds(g[..], ds_inited()), 1);
+    x_xor_eax(mut cb[..], mut g[..]);
+    x_ret(mut cb[..], mut g[..]);
+    x_place(g[..], mut fx[..], rb_both);
+    if !g[0].general {
+        x_ripld(mut cb[..], mut g[..], 7, nx_ds(g[..], ds_heap_base()));
+        x_ripld(mut cb[..], mut g[..], 6, nx_ds(g[..], ds_heap_size()));
+        x_call(mut cb[..], mut g[..], mut fx[..], ne_release());
+        ne_zero(mut cb[..], mut g[..], nx_ds(g[..], ds_heap_base()));
+        ne_zero(mut cb[..], mut g[..], nx_ds(g[..], ds_heap_size()));
+    }
+    x_place(g[..], mut fx[..], rb_frame);
+    x_ripld(mut cb[..], mut g[..], 7, nx_ds(g[..], ds_frame_base()));
+    x_ripld(mut cb[..], mut g[..], 6, nx_ds(g[..], ds_frame_size()));
+    x_call(mut cb[..], mut g[..], mut fx[..], ne_release());
+    ne_reset(mut cb[..], mut g[..]);
+    x_place(g[..], mut fx[..], init_fail);
+    x_imm(mut cb[..], mut g[..], 0, 1);
+    x_ret(mut cb[..], mut g[..]);
+
+    // 12 shutdown core
+    x_place(g[..], mut fx[..], ne_shutdown());
+    let sd_done: i64 = x_new_label(mut g[..], mut fx[..]);
+    x_ripalui(mut cb[..], mut g[..], 7, nx_ds(g[..], ds_inited()), 0);
+    x_jcc(mut cb[..], mut g[..], mut fx[..], 4, sd_done);
+    if !g[0].general {
+        x_ripld(mut cb[..], mut g[..], 7, nx_ds(g[..], ds_heap_base()));
+        x_ripld(mut cb[..], mut g[..], 6, nx_ds(g[..], ds_heap_size()));
+        x_call(mut cb[..], mut g[..], mut fx[..], ne_release());
+    }
+    x_ripld(mut cb[..], mut g[..], 7, nx_ds(g[..], ds_frame_base()));
+    x_ripld(mut cb[..], mut g[..], 6, nx_ds(g[..], ds_frame_size()));
+    x_call(mut cb[..], mut g[..], mut fx[..], ne_release());
+    ne_reset(mut cb[..], mut g[..]);
+    ne_zero(mut cb[..], mut g[..], nx_b(g[..], bss_used()));
+    ne_zero(mut cb[..], mut g[..], nx_ds(g[..], ds_inited()));
+    x_place(g[..], mut fx[..], sd_done);
+    x_xor_eax(mut cb[..], mut g[..]);
+    x_ret(mut cb[..], mut g[..]);
+
+    if !win { ne_unit(mut cb[..], mut g[..], 0, 10, 0); }  // every System V helper is leaf-shaped
+    x_align16(mut cb[..], mut g[..]);
+    if x_patch(mut cb[..], g[..], fx[..]) != 0 { return 2; }
+    return 0;
+}
+
+// Forget both arenas (their address space was released or never reserved).
+fn ne_reset(cb: []mut u8, g: []mut NG) -> i64 {
+    ne_zero(mut cb[..], mut g[..], nx_ds(g[..], ds_borrow_count()));  // shutdown runs only when idle
+    ne_zero(mut cb[..], mut g[..], nx_ds(g[..], ds_stack_floor()));
+    ne_zero(mut cb[..], mut g[..], nx_ds(g[..], ds_frame_base()));
+    ne_zero(mut cb[..], mut g[..], nx_ds(g[..], ds_frame_size()));
+    ne_zero(mut cb[..], mut g[..], nx_ds(g[..], ds_heap_base()));
+    ne_zero(mut cb[..], mut g[..], nx_ds(g[..], ds_heap_size()));
+    ne_zero(mut cb[..], mut g[..], nx_b(g[..], bss_ftop()));
+    ne_zero(mut cb[..], mut g[..], nx_b(g[..], bss_flimit()));
+    ne_zero(mut cb[..], mut g[..], nx_b(g[..], bss_fcommit()));
+    ne_zero(mut cb[..], mut g[..], nx_b(g[..], bss_freserve()));
+    ne_zero(mut cb[..], mut g[..], nx_b(g[..], bss_hbump()));
+    ne_zero(mut cb[..], mut g[..], nx_b(g[..], bss_hcommit()));
+    return ne_zero(mut cb[..], mut g[..], nx_b(g[..], bss_hend()));
+}
+
+// ---- A2.7 borrow table ----
+
+// Sends a library function to its resource pad (BAG_E_RESOURCE) unless `n` more entries fit,
+// so that a call either enters all of its buffers or none of them. Clobbers rax.
+fn nx_borrow_reserve(cb: []mut u8, g: []mut NG, fx: []mut i64, n: i64) -> i64 {
+    x_ripld(mut cb[..], mut g[..], 0, nx_ds(g[..], ds_borrow_count()));
+    x_alui(mut cb[..], mut g[..], 7, 0, ne_borrow_cap() - n);
+    return x_jcc(mut cb[..], mut g[..], mut fx[..], 7, g[0].lt0 + nx_lp_resource());  // ja: count > cap - n
+}
+
+// Pushes the buffer cell [base + cell] (pointer, length) as an active borrow; room was
+// reserved by nx_borrow_reserve. Clobbers rax, rcx, rdx, r9, r10.
+fn nx_borrow_push(cb: []mut u8, g: []mut NG, base: i64, cell: i64, mutable: bool) -> i64 {
+    x_ripld(mut cb[..], mut g[..], 0, nx_ds(g[..], ds_borrow_count()));
+    return ne_borrow_store(mut cb[..], mut g[..], base, cell, mutable);
+}
+
+// rax = the count (known to fit): writes entry rax from [base + cell] and counts it.
+fn ne_borrow_store(cb: []mut u8, g: []mut NG, base: i64, cell: i64, mutable: bool) -> i64 {
+    x_imuli(mut cb[..], mut g[..], 1, 0, 16);
+    x_riplea(mut cb[..], mut g[..], 10, nx_ds(g[..], ds_borrows()));
+    x_alurr(mut cb[..], mut g[..], 1, 10, 1);       // r10 = the entry (base may be r11)
+    x_ld(mut cb[..], mut g[..], 2, base, cell);
+    x_st(mut cb[..], mut g[..], 10, 0, 2);
+    x_ld(mut cb[..], mut g[..], 2, base, cell + 8);
+    if mutable {
+        x_imm64(mut cb[..], mut g[..], 9, 0 - 9223372036854775807 - 1);
+        x_alurr(mut cb[..], mut g[..], 9, 2, 9);   // or rdx, r9: bit 63
+    }
+    x_st(mut cb[..], mut g[..], 10, 8, 2);
+    return x_ripinc(mut cb[..], mut g[..], 0, nx_ds(g[..], ds_borrow_count()));
+}
+
+// Jumps to `inv` when [rax, rax + rdx) conflicts with an active borrow: any overlap when
+// `mutable`, else an overlap with an active []mut u8. Keeps rax and rdx; clobbers rcx, r8-r11.
+fn ne_borrow_check(cb: []mut u8, g: []mut NG, fx: []mut i64, mutable: bool, inv: i64) -> i64 {
+    let top: i64 = x_new_label(mut g[..], mut fx[..]);
+    let next: i64 = x_new_label(mut g[..], mut fx[..]);
+    let done: i64 = x_new_label(mut g[..], mut fx[..]);
+    x_imm(mut cb[..], mut g[..], 10, 0);
+    x_place(g[..], mut fx[..], top);
+    x_rip(mut cb[..], mut g[..], true, 59, 10, nx_ds(g[..], ds_borrow_count()), 0);  // cmp r10, [count]
+    x_jcc(mut cb[..], mut g[..], mut fx[..], 3, done);
+    x_imuli(mut cb[..], mut g[..], 11, 10, 16);
+    x_riplea(mut cb[..], mut g[..], 1, nx_ds(g[..], ds_borrows()));
+    x_alurr(mut cb[..], mut g[..], 1, 11, 1);       // r11 = the entry
+    x_ld(mut cb[..], mut g[..], 1, 11, 0);
+    x_ld(mut cb[..], mut g[..], 8, 11, 8);
+    if !mutable {
+        x_alurr(mut cb[..], mut g[..], 133, 8, 8);
+        x_jcc(mut cb[..], mut g[..], mut fx[..], 9, next);  // jns: a shared entry is compatible
+    }
+    x_imm64(mut cb[..], mut g[..], 9, 9223372036854775807);
+    x_alurr(mut cb[..], mut g[..], 33, 8, 9);        // and r8, r9 (0x21: r/m destination): the length
+    ne_overlap(mut cb[..], mut g[..], mut fx[..], inv);
+    x_place(g[..], mut fx[..], next);
+    x_alui(mut cb[..], mut g[..], 0, 10, 1);
+    x_jmp(mut cb[..], mut g[..], mut fx[..], top);
+    return x_place(g[..], mut fx[..], done);
+}
+
+// ---- status-form exports (B5 §5): int32_t name(params..., R *out) ----
+
+// The export table (the driver fills it in pass 1): xt_w() words per export.
+fn xt_w() -> i64 { return 32; }
+fn xt_index() -> i64 { return 0; }    // the function's text table index (nm)
+fn xt_np() -> i64 { return 1; }
+fn xt_ret() -> i64 { return 2; }
+fn xt_fallible() -> i64 { return 3; }
+fn xt_node() -> i64 { return 4; }
+fn xt_off() -> i64 { return 5; }      // the adapter's offset in the unit
+fn xt_pty() -> i64 { return 6; }      // 12 parameter types
+fn xt_pcell() -> i64 { return 18; }   // 12 parameter cells (callee frame offsets)
+
+// Where each C argument word arrives, relative to rbp after ne_enter. Windows: one
+// 8-byte slot per argument (the caller's home area, then its stack arguments); a
+// record that is not 1, 2, 4 or 8 bytes arrives by reference. System V: up to six
+// integer registers (homed below rbp), else the caller's stack, each record wholly
+// in registers or wholly on the stack.
+// The plan, pl: [0, 13) the first word of parameter k (k == np: the out pointer);
+// [13, 25) a buffer's length word; [25, 37) 1 for a record passed by reference.
+fn pl_at(k: i64) -> i64 { return k; }
+fn pl_at2(k: i64) -> i64 { return 13 + k; }
+fn pl_ref(k: i64) -> i64 { return 25 + k; }
+
+fn ne_plan(nm: []i64, g: []NG, xt: []i64, e: i64, pl: []mut i64) -> i64 {
+    let base: i64 = e * xt_w();
+    let np: i64 = xt[base + xt_np()];
+    let win: bool = ne_win(g[..]);
+    let mut slot: i64 = 0;
+    let mut reg: i64 = 0;
+    let mut stack: i64 = 16;
+    let mut k: i64 = 0;
+    while k <= np {
+        let mut t: i64 = it_u64();
+        if k < np { t = xt[base + xt_pty() + k]; }
+        let mut words: i64 = 1;
+        if it_slice(t) { words = 2; }
+        let rec: bool = nx_c_record(t);
+        let size: i64 = nx_c_size(nm[..], g[..], t);
+        if win {
+            pl[pl_at(k)] = 16 + 8 * slot;
+            if it_slice(t) { pl[pl_at2(k)] = 16 + 8 * (slot + 1); }
+            if rec && !nx_c_small_record(true, size) { pl[pl_ref(k)] = 1; }
+            slot = slot + words;
+        } else if rec {
+            let w: i64 = nx_round(size, 8) / 8;
+            if size <= 16 && reg + w <= 6 {
+                pl[pl_at(k)] = ne_home(g[..], reg);
+                reg = reg + w;
+            } else {
+                pl[pl_at(k)] = stack;
+                stack = stack + 8 * w;
+            }
+        } else {
+            let mut j: i64 = 0;
+            while j < words {
+                let mut a: i64 = stack;
+                if reg < 6 {
+                    a = ne_home(g[..], reg);
+                    reg = reg + 1;
+                } else {
+                    stack = stack + 8;
+                }
+                if j == 0 { pl[pl_at(k)] = a; } else { pl[pl_at2(k)] = a; }
+                j = j + 1;
+            }
+        }
+        k = k + 1;
+    }
+    return 0;
+}
+
+fn it_u64() -> i64 { return 4; }
+
+// Rejects a bool field above 1 in the natural image at [base + off].
+fn ne_check_bools(cb: []mut u8, g: []mut NG, fx: []mut i64, nm: []i64, t: i64, base: i64, off: i64, inv: i64) -> i64 {
+    if t == it_bool() {
+        x_ldw(mut cb[..], mut g[..], 1, 0, base, off);
+        x_alui(mut cb[..], mut g[..], 7, 0, 1);
+        return x_jcc(mut cb[..], mut g[..], mut fx[..], 7, inv);
+    }
+    if !nx_c_record(t) { return 0; }
+    let sid: i64 = it_sid(t);
+    let mut at: i64 = 0;
+    let mut k: i64 = 0;
+    while k < nx_c_fields(nm[..], g[..], sid) {
+        let field: i64 = nx_field_ty(nm[..], g[..], sid, k);
+        at = nx_round(at, nx_c_align(nm[..], g[..], field));
+        ne_check_bools(mut cb[..], mut g[..], mut fx[..], nm[..], field, base, off + at, inv);
+        at = at + nx_c_size(nm[..], g[..], field);
+        k = k + 1;
+    }
+    return 0;
+}
+
+// Copies leaf fields between a natural C image [nbase + noff] and a packed B9 value [pbase + poff].
+fn ne_marshal(cb: []mut u8, g: []mut NG, nm: []i64, t: i64, pbase: i64, poff: i64, nbase: i64, noff: i64, to_c: bool) -> i64 {
+    if !nx_c_record(t) {
+        let w: i64 = nx_esize(nm[..], g[..], t);
+        if to_c {
+            x_ldw(mut cb[..], mut g[..], w, 0, pbase, poff);
+            return x_stw(mut cb[..], mut g[..], w, nbase, noff, 0);
+        }
+        x_ldw(mut cb[..], mut g[..], w, 0, nbase, noff);
+        return x_stw(mut cb[..], mut g[..], w, pbase, poff, 0);
+    }
+    let sid: i64 = it_sid(t);
+    let mut at: i64 = 0;
+    let mut k: i64 = 0;
+    while k < nx_c_fields(nm[..], g[..], sid) {
+        let field: i64 = nx_field_ty(nm[..], g[..], sid, k);
+        at = nx_round(at, nx_c_align(nm[..], g[..], field));
+        ne_marshal(mut cb[..], mut g[..], nm[..], field, pbase, poff + nx_field_off(nm[..], g[..], sid, k), nbase, noff + at, to_c);
+        at = at + nx_c_size(nm[..], g[..], field);
+        k = k + 1;
+    }
+    return 0;
+}
+
+// The natural image of record parameter k: rbp-relative, or through r10 (Windows by reference).
+fn ne_image(cb: []mut u8, g: []mut NG, fx: []mut i64, pl: []i64, k: i64, inv: i64) -> i64 {
+    if pl[pl_ref(k)] == 1 {
+        x_ld(mut cb[..], mut g[..], 10, 5, pl[pl_at(k)]);
+        x_alurr(mut cb[..], mut g[..], 133, 10, 10);
+        x_jcc(mut cb[..], mut g[..], mut fx[..], 4, inv);
+        return 10;
+    }
+    return 5;
+}
+
+fn ne_image_off(pl: []i64, k: i64) -> i64 {
+    if pl[pl_ref(k)] == 1 { return 0; }
+    return pl[pl_at(k)];
+}
+
+// Jumps to `inv` when [rax, rax + rdx) and [rcx, rcx + r8) overlap (both nonempty, neither wraps).
+fn ne_overlap(cb: []mut u8, g: []mut NG, fx: []mut i64, inv: i64) -> i64 {
+    let ok: i64 = x_new_label(mut g[..], mut fx[..]);
+    x_alurr(mut cb[..], mut g[..], 133, 2, 2);
+    x_jcc(mut cb[..], mut g[..], mut fx[..], 4, ok);
+    x_alurr(mut cb[..], mut g[..], 133, 8, 8);
+    x_jcc(mut cb[..], mut g[..], mut fx[..], 4, ok);
+    x_mov(mut cb[..], mut g[..], 9, 1);
+    x_alurr(mut cb[..], mut g[..], 1, 9, 8);   // r9 = rcx + r8
+    x_alurr(mut cb[..], mut g[..], 57, 0, 9);  // rax >= end of the second: disjoint
+    x_jcc(mut cb[..], mut g[..], mut fx[..], 3, ok);
+    x_mov(mut cb[..], mut g[..], 9, 0);
+    x_alurr(mut cb[..], mut g[..], 1, 9, 2);   // r9 = rax + rdx
+    x_alurr(mut cb[..], mut g[..], 57, 1, 9);
+    x_jcc(mut cb[..], mut g[..], mut fx[..], 3, ok);
+    x_jmp(mut cb[..], mut g[..], mut fx[..], inv);
+    return x_place(g[..], mut fx[..], ok);
+}
+
+fn ne_supported(nm: []i64, g: []NG, t: i64, param: bool) -> bool {
+    if nx_c_integer(t) || nx_c_record(t) { return true; }
+    return param && it_slice(t) && !it_own(t) && it_base(t) == 1;
+}
+
+fn nx_export_adapter(cb: []mut u8, g: []mut NG, fx: []mut i64, nm: []i64, xt: []i64, e: i64) -> i64 {
+    let base: i64 = e * xt_w();
+    let np: i64 = xt[base + xt_np()];
+    let rt: i64 = xt[base + xt_ret()];
+    if !ne_supported(nm[..], g[..], rt, false) { return 1; }
+    let mut q: i64 = 0;
+    while q < np {
+        if !ne_supported(nm[..], g[..], xt[base + xt_pty() + q], true) { return 1; }
+        q = q + 1;
+    }
+    let mut pl: [40]i64 = [0; 40];
+    ne_plan(nm[..], g[..], xt[..], e, mut pl[..]);
+    let busy: i64 = x_new_label(mut g[..], mut fx[..]);
+    let inv: i64 = x_new_label(mut g[..], mut fx[..]);
+    let init_err: i64 = x_new_label(mut g[..], mut fx[..]);
+    let stack_lim: i64 = x_new_label(mut g[..], mut fx[..]);
+    let done: i64 = x_new_label(mut g[..], mut fx[..]);
+    let win: bool = ne_win(g[..]);
+    let out_size: i64 = nx_c_size(nm[..], g[..], rt);
+    let fin: i64 = x_new_label(mut g[..], mut fx[..]);
+
+    let start: i64 = g[0].pos;
+    let prologue: i64 = ne_enter(mut cb[..], mut g[..]);
+    if win {  // the register arguments into the caller's home area
+        x_st(mut cb[..], mut g[..], 5, 16, 1);
+        x_st(mut cb[..], mut g[..], 5, 24, 2);
+        x_st(mut cb[..], mut g[..], 5, 32, 8);
+        x_st(mut cb[..], mut g[..], 5, 40, 9);
+    } else {
+        let mut r: i64 = 0;
+        while r < 6 {
+            x_st(mut cb[..], mut g[..], 5, ne_home(g[..], r), nx_c_arg_reg(false, r));
+            r = r + 1;
+        }
+    }
+    ne_lock_enter(mut cb[..], mut g[..], mut fx[..], busy);
+    ne_stack_check(mut cb[..], mut g[..], mut fx[..], stack_lim);
+
+    // Validation, before the runtime or the Bag-Lang body sees any argument (R1 REQ-5).
+    let mut k: i64 = 0;
+    while k < np {
+        let t: i64 = xt[base + xt_pty() + k];
+        if it_slice(t) {  // B5 §8: n <= INT64_MAX, NULL only when empty, no address wrap
+            let fine: i64 = x_new_label(mut g[..], mut fx[..]);
+            x_ld(mut cb[..], mut g[..], 0, 5, pl[pl_at(k)]);
+            x_ld(mut cb[..], mut g[..], 2, 5, pl[pl_at2(k)]);
+            x_alurr(mut cb[..], mut g[..], 133, 2, 2);
+            x_jcc(mut cb[..], mut g[..], mut fx[..], 8, inv);
+            x_alurr(mut cb[..], mut g[..], 133, 0, 0);
+            x_jcc(mut cb[..], mut g[..], mut fx[..], 5, fine);
+            x_alurr(mut cb[..], mut g[..], 133, 2, 2);
+            x_jcc(mut cb[..], mut g[..], mut fx[..], 5, inv);
+            x_place(g[..], mut fx[..], fine);
+            x_alurr(mut cb[..], mut g[..], 1, 0, 2);
+            x_jcc(mut cb[..], mut g[..], mut fx[..], 2, inv);
+        } else if t == it_bool() {
+            x_ldw(mut cb[..], mut g[..], 1, 0, 5, pl[pl_at(k)]);
+            x_alui(mut cb[..], mut g[..], 7, 0, 1);
+            x_jcc(mut cb[..], mut g[..], mut fx[..], 7, inv);
+        } else if nx_c_record(t) {
+            let ib: i64 = ne_image(mut cb[..], mut g[..], mut fx[..], pl[..], k, inv);
+            ne_check_bools(mut cb[..], mut g[..], mut fx[..], nm[..], t, ib, ne_image_off(pl[..], k), inv);
+        }
+        k = k + 1;
+    }
+    x_ld(mut cb[..], mut g[..], 10, 5, pl[pl_at(np)]);
+    x_alurr(mut cb[..], mut g[..], 133, 10, 10);
+    x_jcc(mut cb[..], mut g[..], mut fx[..], 4, inv);  // NULL out
+    k = 0;
+    while k < np {  // A2.7: no conflict with a borrow an outer Bag-Lang activation holds
+        let tb: i64 = xt[base + xt_pty() + k];
+        if it_slice(tb) {
+            x_ld(mut cb[..], mut g[..], 0, 5, pl[pl_at(k)]);
+            x_ld(mut cb[..], mut g[..], 2, 5, pl[pl_at2(k)]);
+            ne_borrow_check(mut cb[..], mut g[..], mut fx[..], it_mut(tb), inv);
+        }
+        k = k + 1;
+    }
+    x_ld(mut cb[..], mut g[..], 0, 5, pl[pl_at(np)]);  // *out is written: treated as a mutable borrow
+    x_imm(mut cb[..], mut g[..], 2, out_size);
+    ne_borrow_check(mut cb[..], mut g[..], mut fx[..], true, inv);
+    k = 0;
+    while k < np {  // a mutable buffer overlaps no other buffer and not *out
+        let t: i64 = xt[base + xt_pty() + k];
+        if it_slice(t) && it_mut(t) {
+            x_ld(mut cb[..], mut g[..], 0, 5, pl[pl_at(k)]);
+            x_ld(mut cb[..], mut g[..], 2, 5, pl[pl_at2(k)]);
+            x_ld(mut cb[..], mut g[..], 1, 5, pl[pl_at(np)]);
+            x_imm(mut cb[..], mut g[..], 8, out_size);
+            ne_overlap(mut cb[..], mut g[..], mut fx[..], inv);
+            let mut j: i64 = 0;
+            while j < np {
+                let u: i64 = xt[base + xt_pty() + j];
+                if j != k && it_slice(u) && (j > k || !it_mut(u)) {
+                    x_ld(mut cb[..], mut g[..], 1, 5, pl[pl_at(j)]);
+                    x_ld(mut cb[..], mut g[..], 8, 5, pl[pl_at2(j)]);
+                    ne_overlap(mut cb[..], mut g[..], mut fx[..], inv);
+                }
+                j = j + 1;
+            }
+        }
+        k = k + 1;
+    }
+
+    // Lazy initialization (B5 §8): a failure leaves the library uninitialized.
+    let inited: i64 = x_new_label(mut g[..], mut fx[..]);
+    x_ripalui(mut cb[..], mut g[..], 7, nx_ds(g[..], ds_inited()), 0);
+    x_jcc(mut cb[..], mut g[..], mut fx[..], 5, inited);
+    x_call_va(mut cb[..], mut g[..], nx_rt(nm[..], g[..], ne_init()));
+    x_alurr(mut cb[..], mut g[..], 133, 0, 0);
+    x_jcc(mut cb[..], mut g[..], mut fx[..], 5, init_err);
+    x_place(g[..], mut fx[..], inited);
+
+    // The arguments into the callee's parameter cells at [ftop].
+    x_ripld(mut cb[..], mut g[..], 11, nx_bss(g[..], bss_ftop()));
+    k = 0;
+    while k < np {
+        let t: i64 = xt[base + xt_pty() + k];
+        let cell: i64 = xt[base + xt_pcell() + k];
+        if it_slice(t) {
+            x_ld(mut cb[..], mut g[..], 0, 5, pl[pl_at(k)]);
+            x_st(mut cb[..], mut g[..], 11, cell, 0);
+            x_ld(mut cb[..], mut g[..], 0, 5, pl[pl_at2(k)]);
+            x_st(mut cb[..], mut g[..], 11, cell + 8, 0);
+        } else if nx_c_record(t) {
+            let ib2: i64 = ne_image(mut cb[..], mut g[..], mut fx[..], pl[..], k, inv);
+            ne_marshal(mut cb[..], mut g[..], nm[..], t, 11, cell, ib2, ne_image_off(pl[..], k), false);
+        } else {
+            x_ldw(mut cb[..], mut g[..], nx_esize(nm[..], g[..], t), 0, 5, pl[pl_at(k)]);
+            x_st(mut cb[..], mut g[..], 11, cell, 0);
+        }
+        k = k + 1;
+    }
+    // A2.7: the body holds these borrows until it returns.
+    let mut nb: i64 = 0;
+    k = 0;
+    while k < np {
+        if it_slice(xt[base + xt_pty() + k]) { nb = nb + 1; }
+        k = k + 1;
+    }
+    if nb > 0 {
+        x_ripld(mut cb[..], mut g[..], 0, nx_ds(g[..], ds_borrow_count()));
+        x_alui(mut cb[..], mut g[..], 7, 0, ne_borrow_cap() - nb);
+        x_jcc(mut cb[..], mut g[..], mut fx[..], 7, init_err);  // the table is full: BAG_E_RESOURCE
+        k = 0;
+        while k < np {
+            let tr: i64 = xt[base + xt_pty() + k];
+            if it_slice(tr) {
+                x_ripld(mut cb[..], mut g[..], 0, nx_ds(g[..], ds_borrow_count()));
+                ne_borrow_store(mut cb[..], mut g[..], 11, xt[base + xt_pcell() + k], it_mut(tr));
+            }
+            k = k + 1;
+        }
+        x_ripld(mut cb[..], mut g[..], 11, nx_bss(g[..], bss_ftop()));
+    }
+    nx_rip_st_imm(mut cb[..], mut g[..], nx_ds(g[..], ds_trap_status()), 0);
+    x_call_va(mut cb[..], mut g[..], g[0].text_va + nm[xt[base + xt_index()]]);
+    if nb > 0 { x_ripalui(mut cb[..], mut g[..], 5, nx_ds(g[..], ds_borrow_count()), nb); }
+
+    // A trap or resource failure unwound the body: report it, and leave the status clear
+    // so an outer Bag-Lang activation (this was a callback) continues unaffected.
+    let no_trap: i64 = x_new_label(mut g[..], mut fx[..]);
+    x_ripld(mut cb[..], mut g[..], 10, nx_ds(g[..], ds_trap_status()));
+    x_alurr(mut cb[..], mut g[..], 133, 10, 10);
+    x_jcc(mut cb[..], mut g[..], mut fx[..], 4, no_trap);
+    nx_rip_st_imm(mut cb[..], mut g[..], nx_ds(g[..], ds_trap_status()), 0);
+    x_ripst(mut cb[..], mut g[..], nx_ds(g[..], ds_last_trap()), 10);
+    x_ripinc(mut cb[..], mut g[..], 0, nx_ds(g[..], ds_traps()));
+    x_mov(mut cb[..], mut g[..], 0, 10);
+    x_jmp(mut cb[..], mut g[..], mut fx[..], done);
+    x_place(g[..], mut fx[..], no_trap);
+    if xt[base + xt_fallible()] == 1 {  // language error variant n: status 256 + n
+        let okf: i64 = x_new_label(mut g[..], mut fx[..]);
+        x_alurr(mut cb[..], mut g[..], 133, 1, 1);
+        x_jcc(mut cb[..], mut g[..], mut fx[..], 4, okf);
+        x_lea(mut cb[..], mut g[..], 0, 1, 256);
+        x_jmp(mut cb[..], mut g[..], mut fx[..], done);
+        x_place(g[..], mut fx[..], okf);
+    }
+    x_ld(mut cb[..], mut g[..], 10, 5, pl[pl_at(np)]);
+    if nx_c_record(rt) {  // rax: the packed result in the callee's popped frame
+        x_mov(mut cb[..], mut g[..], 11, 0);
+        x_mov(mut cb[..], mut g[..], 7, 10);
+        x_imm(mut cb[..], mut g[..], 1, out_size);
+        x_xor_eax(mut cb[..], mut g[..]);
+        x_rep_stosb(mut cb[..], mut g[..]);
+        ne_marshal(mut cb[..], mut g[..], nm[..], rt, 11, 0, 10, 0, true);
+    } else {
+        x_stw(mut cb[..], mut g[..], nx_esize(nm[..], g[..], rt), 10, 0, 0);
+    }
+    x_xor_eax(mut cb[..], mut g[..]);
+    x_jmp(mut cb[..], mut g[..], mut fx[..], done);
+
+    x_place(g[..], mut fx[..], inv);
+    x_imm(mut cb[..], mut g[..], 0, 6);  // BAG_E_INVALID_ARGUMENT
+    x_jmp(mut cb[..], mut g[..], mut fx[..], done);
+    x_place(g[..], mut fx[..], busy);
+    x_imm(mut cb[..], mut g[..], 0, 9);  // BAG_E_CONCURRENT_ENTRY (the lock was not taken)
+    x_jmp(mut cb[..], mut g[..], mut fx[..], fin);
+    x_place(g[..], mut fx[..], stack_lim);
+    x_imm(mut cb[..], mut g[..], 0, 5);  // BAG_E_STACK_LIMIT
+    x_ripst(mut cb[..], mut g[..], nx_ds(g[..], ds_last_trap()), 0);
+    x_ripinc(mut cb[..], mut g[..], 0, nx_ds(g[..], ds_traps()));
+    x_jmp(mut cb[..], mut g[..], mut fx[..], done);
+    x_place(g[..], mut fx[..], init_err);
+    x_imm(mut cb[..], mut g[..], 0, 1);  // BAG_E_RESOURCE
+    x_place(g[..], mut fx[..], done);
+    ne_lock_exit(mut cb[..], mut g[..], mut fx[..]);
+    x_place(g[..], mut fx[..], fin);
+    return ne_leave(mut cb[..], mut g[..], start, prologue);
+}
+
+// uo: 0 <lib>_init, 1 <lib>_shutdown, 2 <lib>_abi_version, 3 <lib>_debug_state,
+// 4 <lib>_debug_inject_fault (3 and 4 only in an instrumented test build), then the
+// adapters' offsets in xt. Returns 0, 1 for an unsupported export signature, or 2.
+fn nx_embed_unit(cb: []mut u8, g: []mut NG, fx: []mut i64, nm: []i64, xt: []mut i64, nexp: i64, uo: []mut i64) -> i64 {
+    x_begin(mut g[..], mut fx[..], g[0].va, 0);
+
+    x_align16(mut cb[..], mut g[..]);
+    uo[0] = g[0].pos;
+    let i_busy: i64 = x_new_label(mut g[..], mut fx[..]);
+    let i_done: i64 = x_new_label(mut g[..], mut fx[..]);
+    let i_fin: i64 = x_new_label(mut g[..], mut fx[..]);
+    let i_start: i64 = g[0].pos;
+    let i_pro: i64 = ne_enter(mut cb[..], mut g[..]);
+    ne_lock_enter(mut cb[..], mut g[..], mut fx[..], i_busy);
+    x_xor_eax(mut cb[..], mut g[..]);
+    x_ripalui(mut cb[..], mut g[..], 7, nx_ds(g[..], ds_inited()), 0);
+    x_jcc(mut cb[..], mut g[..], mut fx[..], 5, i_done);
+    x_call_va(mut cb[..], mut g[..], nx_rt(nm[..], g[..], ne_init()));
+    x_place(g[..], mut fx[..], i_done);
+    ne_lock_exit(mut cb[..], mut g[..], mut fx[..]);
+    x_jmp(mut cb[..], mut g[..], mut fx[..], i_fin);
+    x_place(g[..], mut fx[..], i_busy);
+    x_imm(mut cb[..], mut g[..], 0, 9);
+    x_place(g[..], mut fx[..], i_fin);
+    ne_leave(mut cb[..], mut g[..], i_start, i_pro);
+
+    x_align16(mut cb[..], mut g[..]);
+    uo[1] = g[0].pos;
+    let s_busy: i64 = x_new_label(mut g[..], mut fx[..]);
+    let s_active: i64 = x_new_label(mut g[..], mut fx[..]);
+    let s_done: i64 = x_new_label(mut g[..], mut fx[..]);
+    let s_fin: i64 = x_new_label(mut g[..], mut fx[..]);
+    let s_start: i64 = g[0].pos;
+    let s_pro: i64 = ne_enter(mut cb[..], mut g[..]);
+    ne_lock_enter(mut cb[..], mut g[..], mut fx[..], s_busy);
+    // active > 1: this thread is inside an export (a callback): BAG_E_LIFECYCLE
+    x_ripalui(mut cb[..], mut g[..], 7, nx_ds(g[..], ds_active()), 1);
+    x_jcc(mut cb[..], mut g[..], mut fx[..], 15, s_active);
+    x_call_va(mut cb[..], mut g[..], nx_rt(nm[..], g[..], ne_shutdown()));
+    x_jmp(mut cb[..], mut g[..], mut fx[..], s_done);
+    x_place(g[..], mut fx[..], s_active);
+    x_imm(mut cb[..], mut g[..], 0, 8);
+    x_place(g[..], mut fx[..], s_done);
+    ne_lock_exit(mut cb[..], mut g[..], mut fx[..]);
+    x_jmp(mut cb[..], mut g[..], mut fx[..], s_fin);
+    x_place(g[..], mut fx[..], s_busy);
+    x_imm(mut cb[..], mut g[..], 0, 9);
+    x_place(g[..], mut fx[..], s_fin);
+    ne_leave(mut cb[..], mut g[..], s_start, s_pro);
+
+    x_align16(mut cb[..], mut g[..]);
+    uo[2] = g[0].pos;
+    x_imm(mut cb[..], mut g[..], 0, nx_embed_abi_version());
+    x_ret(mut cb[..], mut g[..]);
+    if !ne_win(g[..]) { ne_unit(mut cb[..], mut g[..], uo[2], 10, 0); }
+
+    if g[0].faults {
+        // void <lib>_debug_state(uint64_t out[10]): inited, depth, frame bytes in use, heap
+        // bytes in use, active, traps, last trap, guard damage, frame base, heap base.
+        x_align16(mut cb[..], mut g[..]);
+        uo[3] = g[0].pos;
+        let o: i64 = nx_c_arg_reg(ne_win(g[..]), 0);
+        x_ripld(mut cb[..], mut g[..], 0, nx_ds(g[..], ds_inited()));
+        x_st(mut cb[..], mut g[..], o, 0, 0);
+        x_ripld(mut cb[..], mut g[..], 0, nx_bss(g[..], bss_depth()));
+        x_st(mut cb[..], mut g[..], o, 8, 0);
+        x_ripld(mut cb[..], mut g[..], 0, nx_bss(g[..], bss_ftop()));
+        x_ripld(mut cb[..], mut g[..], 2, nx_ds(g[..], ds_frame_base()));
+        x_alurr(mut cb[..], mut g[..], 41, 0, 2);
+        x_st(mut cb[..], mut g[..], o, 16, 0);
+        x_ripld(mut cb[..], mut g[..], 0, nx_b(g[..], bss_used()));
+        x_st(mut cb[..], mut g[..], o, 24, 0);
+        x_ripld(mut cb[..], mut g[..], 0, nx_ds(g[..], ds_active()));
+        x_st(mut cb[..], mut g[..], o, 32, 0);
+        x_ripld(mut cb[..], mut g[..], 0, nx_ds(g[..], ds_traps()));
+        x_st(mut cb[..], mut g[..], o, 40, 0);
+        x_ripld(mut cb[..], mut g[..], 0, nx_ds(g[..], ds_last_trap()));
+        x_st(mut cb[..], mut g[..], o, 48, 0);
+        x_imm64(mut cb[..], mut g[..], 2, ds_guard_word());
+        x_alurr(mut cb[..], mut g[..], 49, 8, 8);
+        let mut gk: i64 = 0;
+        while gk < 8 {
+            x_ripld(mut cb[..], mut g[..], 0, nx_ds(g[..], ds_guard() + 8 * gk));
+            x_alurr(mut cb[..], mut g[..], 49, 0, 2);
+            x_alurr(mut cb[..], mut g[..], 9, 8, 0);
+            gk = gk + 1;
+        }
+        let skip_g: i64 = x_new_label(mut g[..], mut fx[..]);
+        x_ripalui(mut cb[..], mut g[..], 7, nx_ds(g[..], ds_inited()), 0);
+        x_jcc(mut cb[..], mut g[..], mut fx[..], 5, skip_g);
+        x_alurr(mut cb[..], mut g[..], 49, 8, 8);
+        x_place(g[..], mut fx[..], skip_g);
+        x_st(mut cb[..], mut g[..], o, 56, 8);
+        x_ripld(mut cb[..], mut g[..], 0, nx_ds(g[..], ds_frame_base()));
+        x_st(mut cb[..], mut g[..], o, 64, 0);
+        x_ripld(mut cb[..], mut g[..], 0, nx_ds(g[..], ds_heap_base()));
+        x_st(mut cb[..], mut g[..], o, 72, 0);
+        x_ret(mut cb[..], mut g[..]);
+        if !ne_win(g[..]) { ne_unit(mut cb[..], mut g[..], uo[3], 10, 0); }
+        // void <lib>_debug_inject_fault(int64_t kind)
+        x_align16(mut cb[..], mut g[..]);
+        uo[4] = g[0].pos;
+        x_ripst(mut cb[..], mut g[..], nx_ds(g[..], ds_fault_kind()), o);
+        x_ret(mut cb[..], mut g[..]);
+        if !ne_win(g[..]) { ne_unit(mut cb[..], mut g[..], uo[4], 10, 0); }
+    }
+
+    let mut e: i64 = 0;
+    while e < nexp {
+        x_align16(mut cb[..], mut g[..]);
+        xt[e * xt_w() + xt_off()] = g[0].pos;
+        if nx_export_adapter(mut cb[..], mut g[..], mut fx[..], nm[..], xt[..], e) != 0 { return 1; }
+        e = e + 1;
+    }
+    x_align16(mut cb[..], mut g[..]);
+    if x_patch(mut cb[..], g[..], fx[..]) != 0 { return 2; }
+    return 0;
+}

@@ -1,0 +1,1 @@
+(fn main () i64 (block (let x _ 1) (let-mut y i64 2) (let z bool true) (set y (+ y x)) (return y)))

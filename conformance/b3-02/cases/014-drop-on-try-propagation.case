@@ -1,0 +1,23 @@
+// case: b302-014
+// expect: return 3
+// spec: B3-02 §6.3
+// why: outer holds 10 MB when try inner() propagates E.BAD; each attempt returns 1
+// ---
+error E { BAD = 1 }
+fn inner() -> i64 ! E {
+    fail E.BAD;
+}
+fn outer() -> i64 ! E {
+    let big: own []u8 = alloc [0; 10000000] else e { return 0 - 5; }
+    let v = try inner();
+    return v + len(big);
+}
+fn attempt() -> i64 {
+    let r = outer() else e { return 1; }
+    return 100 + r;
+}
+fn main() -> i64 {
+    let mut t = 0;
+    for i in 0..3 { t = t + attempt(); }
+    return t;
+}

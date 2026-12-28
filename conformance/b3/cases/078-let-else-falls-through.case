@@ -1,0 +1,7 @@
+// case: b3-078
+// expect: reject T016
+// spec: B3-CORE §6.3
+// ---
+error E { A = 1 }
+fn g() -> i64 ! E { return 1; }
+fn main() -> i64 { let x = g() else e { let y = 1; } return x; }

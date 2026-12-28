@@ -1,0 +1,7 @@
+// case: b8-034
+// expect: reject T025
+// spec: B8-CORE §4.3
+// ---
+struct A { b: B }
+struct B { a: A }
+fn main() -> i64 { return 0; }

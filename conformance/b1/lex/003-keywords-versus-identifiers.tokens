@@ -1,0 +1,12 @@
+KW fn
+IDENT fnx
+IDENT _a
+IDENT a_
+KW i64
+IDENT i64x
+IDENT mut_
+IDENT letmut
+IDENT while_
+KW extern
+KW bool
+EOF

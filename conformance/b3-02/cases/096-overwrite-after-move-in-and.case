@@ -1,0 +1,18 @@
+// case: b302-096
+// expect: reject T020
+// spec: B3-02 §5.5a, §5.3
+// why: x is maybe after the &&, so the assignment may overwrite a live buffer (Codex B3-02b review #3)
+// ---
+fn take(p: own []u8) -> bool {
+    return true;
+}
+fn probe(c: bool) -> i64 ! Alloc {
+    let mut x: own []u8 = try alloc [0; 1];
+    if c && take(x) { }
+    x = try alloc [0; 1];
+    return len(x);
+}
+fn main() -> i64 {
+    let r = probe(false) else e { return 1; }
+    return r;
+}

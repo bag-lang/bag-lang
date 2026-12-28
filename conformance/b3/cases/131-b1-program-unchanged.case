@@ -1,0 +1,6 @@
+// case: b3-131
+// expect: return 120
+// spec: B3-CORE B3 preamble: valid B1 keeps its outcome
+// ---
+fn fact(n: i64) -> i64 { if n == 0 { return 1; } return n * fact(n - 1); }
+fn main() -> i64 { return fact(5); }

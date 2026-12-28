@@ -1,0 +1,12 @@
+// case: b10-general-slice-past-any-object
+// expect: trap BOUNDS
+// profile: general
+// spec: proposed ADR-0026; docs/spec/B10-GENERAL.md
+// why: and for a slice bound
+// ---
+fn first(v: []u8) -> i64 { return v[0] as i64; }
+fn main() -> i64 {
+    let a: [2]u8 = [1, 2];
+    let hi: size = 9223372036854775808;
+    return first(a[0..hi]);
+}

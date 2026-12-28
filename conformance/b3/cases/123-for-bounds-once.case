@@ -1,0 +1,5 @@
+// case: b3-123
+// expect: return 3
+// spec: B3-CORE §7.2: hi evaluated once although n changes
+// ---
+fn main() -> i64 { let mut n = 3; let mut c = 0; for i in 0..n { n = n + 1; c = c + 1; } return c; }

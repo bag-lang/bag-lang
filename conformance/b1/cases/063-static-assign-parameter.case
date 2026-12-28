@@ -1,0 +1,12 @@
+// case: b1-063
+// expect: reject T004
+// spec: §6.2
+// ---
+fn bump(n: i64) -> i64 {
+    n = n + 1;
+    return n;
+}
+
+fn main() -> i64 {
+    return bump(1);
+}

@@ -1,0 +1,7 @@
+// case: b1-005
+// expect: return -3
+// spec: §7.5
+// ---
+fn main() -> i64 {
+    return -7 / 2;
+}

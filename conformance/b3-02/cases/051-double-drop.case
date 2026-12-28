@@ -1,0 +1,11 @@
+// case: b302-051
+// expect: reject T020
+// spec: B3-02 §5.2
+// why: second drop of a dead owner
+// ---
+fn main() -> i64 {
+    let x: own []u8 = alloc [1; 2] else e { return 99; }
+    drop x;
+    drop x;
+    return 0;
+}

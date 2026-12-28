@@ -1,0 +1,14 @@
+// case: b10-c01-bounded-heap-16m-plus-one
+// expect: return 42
+// spec: B3-02-OWNERSHIP §6.1
+// why: bounded profile keeps its 16 MiB abstract heap; this request must take the Alloc.EXHAUSTED path.
+// ---
+fn main() -> i64 {
+    let data: own []u8 = alloc [0; 16777217] else e {
+        match e {
+            Alloc.EXHAUSTED => { return 42; }
+        }
+    }
+    drop data;
+    return 0;
+}

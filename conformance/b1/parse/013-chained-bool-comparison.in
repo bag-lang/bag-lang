@@ -1,0 +1,3 @@
+fn t() -> bool {
+    return true == false != x;
+}

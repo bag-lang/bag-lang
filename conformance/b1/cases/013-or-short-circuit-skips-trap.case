@@ -1,0 +1,10 @@
+// case: b1-013
+// expect: return 1
+// spec: §7.2 §6.9
+// ---
+fn main() -> i64 {
+    if true || 1 / 0 == 0 {
+        return 1;
+    }
+    return 2;
+}

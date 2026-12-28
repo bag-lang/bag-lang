@@ -1,0 +1,118 @@
+use std::bytes;
+use std::path;
+use std::collections;
+
+fn test_path() -> i64 {
+    let mut out: [128]u8 = [0; 128];
+    let n1: i64 = path::normalize("a/b/../c/./d", mut out[..]) else e { return 1; }
+    if !bytes::equal(out[0..n1], "a/c/d") { return 2; }
+    let n2: i64 = path::normalize("/a/../../b", mut out[..]) else e { return 3; }
+    if !bytes::equal(out[0..n2], "/b") { return 4; }
+    // Regression: 3+ leading slashes normalize to POSIX "/a", not UNC
+    let n2b: i64 = path::normalize("///a", mut out[..]) else e { return 17; }
+    if !bytes::equal(out[0..n2b], "/a") { return 18; }
+    // Regression: file://localhost/tmp/a strips localhost authority
+    let n2c: i64 = path::file_uri_to_path("file://localhost/tmp/a", mut out[..]) else e { return 19; }
+    if !bytes::equal(out[0..n2c], "/tmp/a") { return 20; }
+    let n3: i64 = path::normalize("c:\\foo\\bar\\..\\baz", mut out[..]) else e { return 5; }
+    if !bytes::equal(out[0..n3], "C:/foo/baz") { return 6; }
+    let n4: i64 = path::join("C:/work/proj", "../other/file.bag", mut out[..]) else e { return 7; }
+    if !bytes::equal(out[0..n4], "C:/work/other/file.bag") { return 8; }
+    let n5: i64 = path::file_uri_to_path("file:///C:/my%20dir/a.bag", mut out[..]) else e { return 9; }
+    if !bytes::equal(out[0..n5], "C:/my dir/a.bag") { return 10; }
+    let mut uri: [128]u8 = [0; 128];
+    let u1: i64 = path::path_to_file_uri("C:/my dir/a.bag", mut uri[..]) else e { return 11; }
+    if !bytes::equal(uri[0..u1], "file:///C:/my%20dir/a.bag") { return 12; }
+    // Invalid %ZZ must fail INVALID_ENCODING
+    let _bad: i64 = path::percent_decode("abc%ZZ", mut out[..]) else e {
+        if e != path::PathErr.INVALID_ENCODING { return 13; }
+        // Encoded NUL %00 must fail NUL_BYTE
+        let _nul: i64 = path::percent_decode("a%00b", mut out[..]) else e2 {
+            if e2 != path::PathErr.NUL_BYTE { return 14; }
+            return 0;
+        }
+        return 15;
+    }
+    return 16;
+}
+
+fn test_collections() -> i64 {
+    // VecI64 + owned grow
+    let mut vb: own []i64 = alloc [0; 2] else ae { return 101; }
+    let v0: collections::VecState = collections::vec_init(2) else e { return 102; }
+    let v1: collections::VecState = collections::vec_i64_push(v0, mut vb[..], 10) else e { return 103; }
+    let v2: collections::VecState = collections::vec_i64_push(v1, mut vb[..], 20) else e { return 104; }
+    let nb: own []i64 = collections::vec_i64_grow(vb[..], v2.used, 4) else ae { return 105; }
+    drop vb;
+    vb = nb;
+    let v3: collections::VecState = collections::VecState { used: v2.used, cap: 4 };
+    let v4: collections::VecState = collections::vec_i64_push(v3, mut vb[..], 30) else e { return 106; }
+    let g2: i64 = collections::vec_i64_get(v4, vb[..], 2) else e { return 107; }
+    if g2 != 30 { return 108; }
+
+    // RingI64 wraparound
+    let mut rb: [3]i64 = [0; 3];
+    let r0: collections::RingState = collections::ring_init(3) else e { return 109; }
+    let r1: collections::RingState = collections::ring_i64_push(r0, mut rb[..], 1) else e { return 110; }
+    let r2: collections::RingState = collections::ring_i64_push(r1, mut rb[..], 2) else e { return 111; }
+    let r3: collections::RingState = collections::ring_i64_push(r2, mut rb[..], 3) else e { return 112; }
+    let p1: i64 = collections::ring_i64_peek(r3, rb[..]) else e { return 113; }
+    if p1 != 1 { return 114; }
+    let r4: collections::RingState = collections::ring_i64_pop(r3) else e { return 115; }
+    let r5: collections::RingState = collections::ring_i64_push(r4, mut rb[..], 4) else e { return 116; }
+    let r6: collections::RingState = collections::ring_i64_pop(r5) else e { return 117; }
+    let r7: collections::RingState = collections::ring_i64_pop(r6) else e { return 118; }
+    let p4: i64 = collections::ring_i64_peek(r7, rb[..]) else e { return 119; }
+    if p4 != 4 || r7.used != 1 { return 120; }
+    // Regression: ring_i64_pop on invalid cap=0 fails OUT_OF_BOUNDS instead of div-by-zero
+    let bad_ring: collections::RingState = collections::RingState { head: 0, used: 1, cap: 0 };
+    let _br: collections::RingState = collections::ring_i64_pop(bad_ring) else re_bad {
+        if re_bad != collections::ColErr.OUT_OF_BOUNDS { return 140; }
+        let mut bits: [2]u64 = [0; 2];
+    let _s1: i64 = collections::bitset_set(mut bits[..], 0) else e { return 121; }
+    let _s2: i64 = collections::bitset_set(mut bits[..], 65) else e { return 122; }
+    let _s3: i64 = collections::bitset_set(mut bits[..], 127) else e { return 123; }
+    if collections::bitset_popcount(bits[..]) != 3 { return 124; }
+    let _c1: i64 = collections::bitset_clear(mut bits[..], 65) else e { return 125; }
+    let t65: bool = collections::bitset_test(bits[..], 65) else e { return 126; }
+    if t65 || collections::bitset_popcount(bits[..]) != 2 { return 127; }
+
+    // MapI64: tiny capacity=4 to force heavy linear-probe collisions, updates, tombstones, rehash
+    let mut ent: [4]collections::MapI64Entry = [collections::map_i64_empty_entry(); 4];
+    let mut ms: collections::MapI64State = collections::map_i64_init(mut ent[..]) else e { return 128; }
+    let mut k: i64 = -2;
+    while k < 2 {
+        let ms2: collections::MapI64State = collections::map_i64_put(ms, mut ent[..], k, k * 100) else e { return 129; }
+        ms = ms2;
+        k = k + 1;
+    }
+    // Overwrite existing key when table is 100% full must succeed
+    let ms_upd: collections::MapI64State = collections::map_i64_put(ms, mut ent[..], -1, 999) else e { return 130; }
+    ms = ms_upd;
+    let v_neg1: i64 = collections::map_i64_get(ms, ent[..], -1) else e { return 131; }
+    if v_neg1 != 999 { return 132; }
+    // Remove key 0, insert key 42 (reuses tombstone)
+    let ms_rem: collections::MapI64State = collections::map_i64_remove(ms, mut ent[..], 0) else e { return 133; }
+    ms = ms_rem;
+    if collections::map_i64_contains(ms, ent[..], 0) { return 134; }
+    let ms_ins: collections::MapI64State = collections::map_i64_put(ms, mut ent[..], 42, 4200) else e { return 135; }
+    ms = ms_ins;
+    // Rehash into capacity 8
+    let mut ent2: [8]collections::MapI64Entry = [collections::map_i64_empty_entry(); 8];
+    let ms2: collections::MapI64State = collections::map_i64_rehash(ms, ent[..], mut ent2[..]) else e { return 136; }
+    if ms2.used != 4 || ms2.tombstones != 0 { return 137; }
+    let v42: i64 = collections::map_i64_get(ms2, ent2[..], 42) else e { return 138; }
+    if v42 != 4200 { return 139; }
+    return 0;
+    }
+    return 141;
+}
+
+fn main() -> i64 {
+    let r1: i64 = test_path();
+    if r1 != 0 { return r1; }
+    let r2: i64 = test_collections();
+    if r2 != 0 { return r2; }
+    write_stdout("LAYER1_PATH_COL PASS\n");
+    return 0;
+}

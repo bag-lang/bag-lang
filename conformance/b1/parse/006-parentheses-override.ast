@@ -1,0 +1,3 @@
+(fn a () i64 (block (return (* (+ 1 2) 3))))
+(fn b () bool (block (return (== (< x y) z))))
+(fn c () i64 (block (return 7)))

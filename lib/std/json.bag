@@ -1,0 +1,505 @@
+// std::json — Layer 1 bounded RFC 8259 JSON flat-token parser and failure-atomic writer.
+// Stability: Experimental (Campaign A7.4). Capabilities: none.
+//
+// Design: Uses a caller-provided flat []mut Token table with explicit max_depth and token limits,
+// avoiding recursive owned object graphs (ADR-0022). Numeric tokens preserve exact source lexemes
+// without inventing floating-point values; integer tokens can be decoded via std::num::parse_i64_dec.
+
+use std::bytes;
+use std::num;
+use std::utf8;
+
+pub error JsonErr {
+    SYNTAX = 1,
+    DEPTH_LIMIT = 2,
+    TOKEN_LIMIT = 3,
+    TRAILING_DATA = 4,
+    INVALID_ESCAPE = 5,
+    INVALID_NUMBER = 6,
+    INVALID_CONTROL = 7,
+    CAPACITY = 8,
+    NOT_FOUND = 9,
+    TYPE_MISMATCH = 10
+}
+
+pub enum TokKind {
+    OBJECT,
+    ARRAY,
+    STRING,
+    NUMBER,
+    TRUE,
+    FALSE,
+    NULL
+}
+
+// Flat token: start..end is the source byte span (for STRING, includes quotes).
+// parent is parent container token index (-1 for root).
+// count is number of direct children (for OBJECT: key-value pairs; for ARRAY: elements).
+// next_sibling is the token index immediately following this subtree (for O(1) subtree skip).
+pub struct Token {
+    kind: TokKind,
+    start: i64,
+    end: i64,
+    parent: i64,
+    count: i64,
+    next_sibling: i64
+}
+
+pub struct WriterState {
+    used: i64,
+    cap: i64,
+    depth: i64,
+    need_comma: bool
+}
+
+fn is_ws(c: u8) -> bool {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r';
+}
+
+fn skip_ws(src: []u8, pos: i64) -> i64 {
+    let n: i64 = len(src);
+    let mut p: i64 = pos;
+    while p < n && is_ws(src[p]) {
+        p = p + 1;
+    }
+    return p;
+}
+
+fn hex4(src: []u8, pos: i64) -> u32 ! JsonErr {
+    if pos + 4 > len(src) { fail JsonErr.INVALID_ESCAPE; }
+    let mut v: u32 = 0;
+    for i in 0..4 {
+        let c: u8 = src[pos + i];
+        let mut d: i64 = -1;
+        if c >= '0' && c <= '9' { d = (c as i64) - 48; }
+        if c >= 'a' && c <= 'f' { d = (c as i64) - 87; }
+        if c >= 'A' && c <= 'F' { d = (c as i64) - 55; }
+        if d < 0 { fail JsonErr.INVALID_ESCAPE; }
+        v = (v << 4) | (d as u32);
+    }
+    return v;
+}
+
+// Validates a JSON string starting at src[pos] == '"'; returns index after closing '"'.
+fn scan_string(src: []u8, pos: i64) -> i64 ! JsonErr {
+    let n: i64 = len(src);
+    if pos >= n || src[pos] != '"' { fail JsonErr.SYNTAX; }
+    let mut p: i64 = pos + 1;
+    while p < n {
+        let c: u8 = src[p];
+        if c == '"' { return p + 1; }
+        if c < 32 { fail JsonErr.INVALID_CONTROL; }
+        if c == '\\' {
+            p = p + 1;
+            if p >= n { fail JsonErr.INVALID_ESCAPE; }
+            let e: u8 = src[p];
+            if e == '"' || e == '\\' || e == '/' || e == 'b' || e == 'f' || e == 'n' || e == 'r' || e == 't' {
+                p = p + 1;
+            } else {
+                if e == 'u' {
+                    let u1: u32 = try hex4(src[..], p + 1);
+                    p = p + 5;
+                    if u1 >= 55296 && u1 <= 56319 {
+                        if p + 6 > n || src[p] != '\\' || src[p + 1] != 'u' { fail JsonErr.INVALID_ESCAPE; }
+                        let u2: u32 = try hex4(src[..], p + 2);
+                        if u2 < 56320 || u2 > 57343 { fail JsonErr.INVALID_ESCAPE; }
+                        p = p + 6;
+                    } else {
+                        if u1 >= 56320 && u1 <= 57343 { fail JsonErr.INVALID_ESCAPE; }
+                    }
+                } else {
+                    fail JsonErr.INVALID_ESCAPE;
+                }
+            }
+        } else {
+            let dr: utf8::DecodeRes = utf8::decode_at(src[..], p) else ue { fail JsonErr.SYNTAX; }
+            p = p + dr.width;
+        }
+    }
+    fail JsonErr.SYNTAX;
+}
+
+// Validates RFC 8259 number grammar starting at pos; returns end index.
+fn scan_number(src: []u8, pos: i64) -> i64 ! JsonErr {
+    let n: i64 = len(src);
+    let mut p: i64 = pos;
+    if p < n && src[p] == '-' { p = p + 1; }
+    if p >= n { fail JsonErr.INVALID_NUMBER; }
+    if src[p] == '0' {
+        p = p + 1;
+        if p < n && src[p] >= '0' && src[p] <= '9' { fail JsonErr.INVALID_NUMBER; }
+    } else {
+        if src[p] < '1' || src[p] > '9' { fail JsonErr.INVALID_NUMBER; }
+        while p < n && src[p] >= '0' && src[p] <= '9' { p = p + 1; }
+    }
+    if p < n && src[p] == '.' {
+        p = p + 1;
+        if p >= n || src[p] < '0' || src[p] > '9' { fail JsonErr.INVALID_NUMBER; }
+        while p < n && src[p] >= '0' && src[p] <= '9' { p = p + 1; }
+    }
+    if p < n && (src[p] == 'e' || src[p] == 'E') {
+        p = p + 1;
+        if p < n && (src[p] == '+' || src[p] == '-') { p = p + 1; }
+        if p >= n || src[p] < '0' || src[p] > '9' { fail JsonErr.INVALID_NUMBER; }
+        while p < n && src[p] >= '0' && src[p] <= '9' { p = p + 1; }
+    }
+    return p;
+}
+
+struct ParseState {
+    pos: i64,
+    ntoks: i64
+}
+
+fn parse_value(src: []u8, toks: []mut Token, pos: i64, ntoks: i64, parent: i64, depth: i64, max_depth: i64) -> ParseState ! JsonErr {
+    let n: i64 = len(src);
+    let p: i64 = skip_ws(src[..], pos);
+    if p >= n { fail JsonErr.SYNTAX; }
+    if ntoks >= len(toks) { fail JsonErr.TOKEN_LIMIT; }
+    let c: u8 = src[p];
+
+    if c == '{' {
+        if depth >= max_depth { fail JsonErr.DEPTH_LIMIT; }
+        let idx: i64 = ntoks;
+        toks[idx] = Token { kind: TokKind.OBJECT, start: p, end: p, parent: parent, count: 0, next_sibling: idx + 1 };
+        let mut cur_p: i64 = skip_ws(src[..], p + 1);
+        let mut cur_t: i64 = ntoks + 1;
+        let mut pairs: i64 = 0;
+        if cur_p < n && src[cur_p] == '}' {
+            toks[idx] = Token { kind: TokKind.OBJECT, start: p, end: cur_p + 1, parent: parent, count: 0, next_sibling: cur_t };
+            return ParseState { pos: cur_p + 1, ntoks: cur_t };
+        }
+        loop {
+            if cur_p >= n || src[cur_p] != '"' { fail JsonErr.SYNTAX; }
+            if cur_t >= len(toks) { fail JsonErr.TOKEN_LIMIT; }
+            let key_end: i64 = try scan_string(src[..], cur_p);
+            toks[cur_t] = Token { kind: TokKind.STRING, start: cur_p, end: key_end, parent: idx, count: 0, next_sibling: cur_t + 1 };
+            cur_t = cur_t + 1;
+            cur_p = skip_ws(src[..], key_end);
+            if cur_p >= n || src[cur_p] != ':' { fail JsonErr.SYNTAX; }
+            let vs: ParseState = try parse_value(src[..], mut toks[..], cur_p + 1, cur_t, idx, depth + 1, max_depth);
+            cur_p = skip_ws(src[..], vs.pos);
+            cur_t = vs.ntoks;
+            pairs = pairs + 1;
+            if cur_p >= n { fail JsonErr.SYNTAX; }
+            if src[cur_p] == '}' {
+                toks[idx] = Token { kind: TokKind.OBJECT, start: p, end: cur_p + 1, parent: parent, count: pairs, next_sibling: cur_t };
+                return ParseState { pos: cur_p + 1, ntoks: cur_t };
+            }
+            if src[cur_p] != ',' { fail JsonErr.SYNTAX; }
+            cur_p = skip_ws(src[..], cur_p + 1);
+        }
+    }
+
+    if c == '[' {
+        if depth >= max_depth { fail JsonErr.DEPTH_LIMIT; }
+        let idx: i64 = ntoks;
+        toks[idx] = Token { kind: TokKind.ARRAY, start: p, end: p, parent: parent, count: 0, next_sibling: idx + 1 };
+        let mut cur_p: i64 = skip_ws(src[..], p + 1);
+        let mut cur_t: i64 = ntoks + 1;
+        let mut elems: i64 = 0;
+        if cur_p < n && src[cur_p] == ']' {
+            toks[idx] = Token { kind: TokKind.ARRAY, start: p, end: cur_p + 1, parent: parent, count: 0, next_sibling: cur_t };
+            return ParseState { pos: cur_p + 1, ntoks: cur_t };
+        }
+        loop {
+            let vs: ParseState = try parse_value(src[..], mut toks[..], cur_p, cur_t, idx, depth + 1, max_depth);
+            cur_p = skip_ws(src[..], vs.pos);
+            cur_t = vs.ntoks;
+            elems = elems + 1;
+            if cur_p >= n { fail JsonErr.SYNTAX; }
+            if src[cur_p] == ']' {
+                toks[idx] = Token { kind: TokKind.ARRAY, start: p, end: cur_p + 1, parent: parent, count: elems, next_sibling: cur_t };
+                return ParseState { pos: cur_p + 1, ntoks: cur_t };
+            }
+            if src[cur_p] != ',' { fail JsonErr.SYNTAX; }
+            cur_p = skip_ws(src[..], cur_p + 1);
+        }
+    }
+
+    if c == '"' {
+        let e: i64 = try scan_string(src[..], p);
+        toks[ntoks] = Token { kind: TokKind.STRING, start: p, end: e, parent: parent, count: 0, next_sibling: ntoks + 1 };
+        return ParseState { pos: e, ntoks: ntoks + 1 };
+    }
+
+    if c == '-' || (c >= '0' && c <= '9') {
+        let e: i64 = try scan_number(src[..], p);
+        toks[ntoks] = Token { kind: TokKind.NUMBER, start: p, end: e, parent: parent, count: 0, next_sibling: ntoks + 1 };
+        return ParseState { pos: e, ntoks: ntoks + 1 };
+    }
+
+    if p + 4 <= n && bytes::equal(src[p..p + 4], "true") {
+        toks[ntoks] = Token { kind: TokKind.TRUE, start: p, end: p + 4, parent: parent, count: 0, next_sibling: ntoks + 1 };
+        return ParseState { pos: p + 4, ntoks: ntoks + 1 };
+    }
+    if p + 5 <= n && bytes::equal(src[p..p + 5], "false") {
+        toks[ntoks] = Token { kind: TokKind.FALSE, start: p, end: p + 5, parent: parent, count: 0, next_sibling: ntoks + 1 };
+        return ParseState { pos: p + 5, ntoks: ntoks + 1 };
+    }
+    if p + 4 <= n && bytes::equal(src[p..p + 4], "null") {
+        toks[ntoks] = Token { kind: TokKind.NULL, start: p, end: p + 4, parent: parent, count: 0, next_sibling: ntoks + 1 };
+        return ParseState { pos: p + 4, ntoks: ntoks + 1 };
+    }
+    fail JsonErr.SYNTAX;
+}
+
+// Parses a complete RFC 8259 JSON document into toks[0..count]. Rejects trailing non-whitespace.
+pub fn parse(src: []u8, toks: []mut Token, max_depth: i64) -> i64 ! JsonErr {
+    if max_depth <= 0 { fail JsonErr.DEPTH_LIMIT; }
+    let st: ParseState = try parse_value(src[..], mut toks[..], 0, 0, -1, 0, max_depth);
+    let end_p: i64 = skip_ws(src[..], st.pos);
+    if end_p != len(src) { fail JsonErr.TRAILING_DATA; }
+    return st.ntoks;
+}
+
+pub fn empty_token() -> Token {
+    return Token { kind: TokKind.NULL, start: 0, end: 0, parent: -1, count: 0, next_sibling: 0 };
+}
+
+// Decodes a STRING token's content (without quotes) into UTF-8 bytes in out.
+// Two-pass failure-atomic: validates bounds, escapes, surrogates and total output length before mutating out.
+pub fn unescape_string(src: []u8, tok: Token, out: []mut u8) -> i64 ! JsonErr {
+    if tok.kind != TokKind.STRING || tok.start < 0 || tok.end > len(src) || tok.end - tok.start < 2 {
+        fail JsonErr.TYPE_MISMATCH;
+    }
+    let lim: i64 = tok.end - 1;
+    // Pass 1: validate escapes/surrogates and compute exact UTF-8 output length
+    let mut p: i64 = tok.start + 1;
+    let mut need: i64 = 0;
+    while p < lim {
+        let c: u8 = src[p];
+        if c == '\\' {
+            p = p + 1;
+            if p >= lim { fail JsonErr.INVALID_ESCAPE; }
+            let e: u8 = src[p];
+            if e == 'u' {
+                let u1: u32 = try hex4(src[..], p + 1);
+                p = p + 5;
+                let mut cp: u32 = u1;
+                if u1 >= 55296 && u1 <= 56319 {
+                    if p + 6 > lim || src[p] != '\\' || src[p + 1] != 'u' { fail JsonErr.INVALID_ESCAPE; }
+                    let u2: u32 = try hex4(src[..], p + 2);
+                    if u2 < 56320 || u2 > 57343 { fail JsonErr.INVALID_ESCAPE; }
+                    p = p + 6;
+                    cp = 65536 + (((u1 - 55296) << 10) | (u2 - 56320));
+                } else {
+                    if u1 >= 56320 && u1 <= 57343 { fail JsonErr.INVALID_ESCAPE; }
+                }
+                let el: i64 = utf8::encoded_len(cp) else ue { fail JsonErr.INVALID_ESCAPE; }
+                need = need + el;
+            } else {
+                if !(e == '"' || e == '\\' || e == '/' || e == 'b' || e == 'f' || e == 'n' || e == 'r' || e == 't') {
+                    fail JsonErr.INVALID_ESCAPE;
+                }
+                need = need + 1;
+                p = p + 1;
+            }
+        } else {
+            need = need + 1;
+            p = p + 1;
+        }
+    }
+    if need > len(out) { fail JsonErr.CAPACITY; }
+    // Pass 2: write validated UTF-8 bytes into out
+    p = tok.start + 1;
+    let mut w: i64 = 0;
+    while p < lim {
+        let c: u8 = src[p];
+        if c == '\\' {
+            p = p + 1;
+            let e: u8 = src[p];
+            if e == 'u' {
+                let u1: u32 = try hex4(src[..], p + 1);
+                p = p + 5;
+                let mut cp: u32 = u1;
+                if u1 >= 55296 && u1 <= 56319 {
+                    let u2: u32 = try hex4(src[..], p + 2);
+                    p = p + 6;
+                    cp = 65536 + (((u1 - 55296) << 10) | (u2 - 56320));
+                }
+                let ew: i64 = utf8::encode_scalar(cp, mut out[..], w) else ue { fail JsonErr.CAPACITY; }
+                w = w + ew;
+            } else {
+                if e == '"' { out[w] = '"'; }
+                else { if e == '\\' { out[w] = '\\'; }
+                else { if e == '/' { out[w] = '/'; }
+                else { if e == 'b' { out[w] = 8; }
+                else { if e == 'f' { out[w] = 12; }
+                else { if e == 'n' { out[w] = '\n'; }
+                else { if e == 'r' { out[w] = '\r'; }
+                else { out[w] = '\t'; } } } } } } }
+                w = w + 1;
+                p = p + 1;
+            }
+        } else {
+            out[w] = c;
+            w = w + 1;
+            p = p + 1;
+        }
+    }
+    return w;
+}
+
+// Finds the value token index for `key` inside object token `obj_idx` (first match for duplicate keys).
+// Supports unescaped keys up to 256 bytes; fails with JsonErr.CAPACITY if a key exceeds 256 bytes.
+pub fn object_find(src: []u8, toks: []Token, n_toks: i64, obj_idx: i64, key: []u8) -> i64 ! JsonErr {
+    if n_toks < 0 || n_toks > len(toks) || obj_idx < 0 || obj_idx >= n_toks || toks[obj_idx].kind != TokKind.OBJECT {
+        fail JsonErr.TYPE_MISMATCH;
+    }
+    let mut cur: i64 = obj_idx + 1;
+    let end_idx: i64 = toks[obj_idx].next_sibling;
+    if end_idx < cur || end_idx > n_toks { fail JsonErr.SYNTAX; }
+    let mut tmp: [256]u8 = [0; 256];
+    while cur < end_idx {
+        let kt: Token = toks[cur];
+        let val_idx: i64 = cur + 1;
+        if val_idx >= end_idx { fail JsonErr.SYNTAX; }
+        let klen: i64 = try unescape_string(src[..], kt, mut tmp[..]);
+        if bytes::equal(tmp[0..klen], key[..]) { return val_idx; }
+        cur = toks[val_idx].next_sibling;
+    }
+    fail JsonErr.NOT_FOUND;
+}
+
+// --- Failure-atomic bounded JSON writer ---
+
+pub fn writer_init(cap: i64) -> WriterState ! JsonErr {
+    if cap < 0 { fail JsonErr.CAPACITY; }
+    return WriterState { used: 0, cap: cap, depth: 0, need_comma: false };
+}
+
+fn w_reserve(st: WriterState, buf: []mut u8, extra: i64) -> i64 ! JsonErr {
+    if st.used < 0 || st.cap < 0 || st.used > st.cap || st.cap > len(buf) { fail JsonErr.CAPACITY; }
+    if extra > st.cap - st.used { fail JsonErr.CAPACITY; }
+    return 0;
+}
+
+fn w_comma_need(st: WriterState) -> i64 {
+    if st.need_comma { return 1; }
+    return 0;
+}
+
+pub fn write_obj_start(st: WriterState, buf: []mut u8) -> WriterState ! JsonErr {
+    let need: i64 = w_comma_need(st) + 1;
+    let _ok: i64 = try w_reserve(st, mut buf[..], need);
+    let mut p: i64 = st.used;
+    if st.need_comma { buf[p] = ','; p = p + 1; }
+    buf[p] = '{'; p = p + 1;
+    return WriterState { used: p, cap: st.cap, depth: st.depth + 1, need_comma: false };
+}
+
+pub fn write_obj_end(st: WriterState, buf: []mut u8) -> WriterState ! JsonErr {
+    if st.depth <= 0 { fail JsonErr.SYNTAX; }
+    let _ok: i64 = try w_reserve(st, mut buf[..], 1);
+    buf[st.used] = '}';
+    return WriterState { used: st.used + 1, cap: st.cap, depth: st.depth - 1, need_comma: true };
+}
+
+pub fn write_arr_start(st: WriterState, buf: []mut u8) -> WriterState ! JsonErr {
+    let need: i64 = w_comma_need(st) + 1;
+    let _ok: i64 = try w_reserve(st, mut buf[..], need);
+    let mut p: i64 = st.used;
+    if st.need_comma { buf[p] = ','; p = p + 1; }
+    buf[p] = '['; p = p + 1;
+    return WriterState { used: p, cap: st.cap, depth: st.depth + 1, need_comma: false };
+}
+
+pub fn write_arr_end(st: WriterState, buf: []mut u8) -> WriterState ! JsonErr {
+    if st.depth <= 0 { fail JsonErr.SYNTAX; }
+    let _ok: i64 = try w_reserve(st, mut buf[..], 1);
+    buf[st.used] = ']';
+    return WriterState { used: st.used + 1, cap: st.cap, depth: st.depth - 1, need_comma: true };
+}
+
+fn escaped_len(s: []u8) -> i64 {
+    let mut n: i64 = 0;
+    for i in 0..len(s) {
+        let c: u8 = s[i];
+        if c == '"' || c == '\\' || c == '\n' || c == '\r' || c == '\t' || c == 8 || c == 12 { n = n + 2; }
+        else { if c < 32 { n = n + 6; } else { n = n + 1; } }
+    }
+    return n;
+}
+
+fn w_hex(n: i64) -> u8 {
+    if n < 10 { return (48 + n) as u8; }
+    return (87 + n) as u8;
+}
+
+fn w_put_escaped(buf: []mut u8, pos: i64, s: []u8) -> i64 {
+    let mut p: i64 = pos;
+    for i in 0..len(s) {
+        let c: u8 = s[i];
+        if c == '"' { buf[p] = '\\'; buf[p + 1] = '"'; p = p + 2; }
+        else { if c == '\\' { buf[p] = '\\'; buf[p + 1] = '\\'; p = p + 2; }
+        else { if c == '\n' { buf[p] = '\\'; buf[p + 1] = 'n'; p = p + 2; }
+        else { if c == '\r' { buf[p] = '\\'; buf[p + 1] = 'r'; p = p + 2; }
+        else { if c == '\t' { buf[p] = '\\'; buf[p + 1] = 't'; p = p + 2; }
+        else { if c == 8 { buf[p] = '\\'; buf[p + 1] = 'b'; p = p + 2; }
+        else { if c == 12 { buf[p] = '\\'; buf[p + 1] = 'f'; p = p + 2; }
+        else { if c < 32 {
+            let v: i64 = c as i64;
+            buf[p] = '\\'; buf[p + 1] = 'u'; buf[p + 2] = '0'; buf[p + 3] = '0';
+            buf[p + 4] = w_hex(v / 16); buf[p + 5] = w_hex(v % 16); p = p + 6;
+        } else { buf[p] = c; p = p + 1; } } } } } } } }
+    }
+    return p;
+}
+
+pub fn write_key(st: WriterState, buf: []mut u8, key: []u8) -> WriterState ! JsonErr {
+    let need: i64 = w_comma_need(st) + 3 + escaped_len(key[..]);
+    let _ok: i64 = try w_reserve(st, mut buf[..], need);
+    let mut p: i64 = st.used;
+    if st.need_comma { buf[p] = ','; p = p + 1; }
+    buf[p] = '"'; p = p + 1;
+    p = w_put_escaped(mut buf[..], p, key[..]);
+    buf[p] = '"'; buf[p + 1] = ':'; p = p + 2;
+    return WriterState { used: p, cap: st.cap, depth: st.depth, need_comma: false };
+}
+
+pub fn write_string(st: WriterState, buf: []mut u8, s: []u8) -> WriterState ! JsonErr {
+    let need: i64 = w_comma_need(st) + 2 + escaped_len(s[..]);
+    let _ok: i64 = try w_reserve(st, mut buf[..], need);
+    let mut p: i64 = st.used;
+    if st.need_comma { buf[p] = ','; p = p + 1; }
+    buf[p] = '"'; p = p + 1;
+    p = w_put_escaped(mut buf[..], p, s[..]);
+    buf[p] = '"'; p = p + 1;
+    return WriterState { used: p, cap: st.cap, depth: st.depth, need_comma: true };
+}
+
+pub fn write_i64(st: WriterState, buf: []mut u8, v: i64) -> WriterState ! JsonErr {
+    let mut tmp: [24]u8 = [0; 24];
+    let n: i64 = num::fmt_i64_dec(v, mut tmp[..]) else e { fail JsonErr.CAPACITY; }
+    let need: i64 = w_comma_need(st) + n;
+    let _ok: i64 = try w_reserve(st, mut buf[..], need);
+    let mut p: i64 = st.used;
+    if st.need_comma { buf[p] = ','; p = p + 1; }
+    for i in 0..n { buf[p + i] = tmp[i]; }
+    return WriterState { used: p + n, cap: st.cap, depth: st.depth, need_comma: true };
+}
+
+pub fn write_bool(st: WriterState, buf: []mut u8, v: bool) -> WriterState ! JsonErr {
+    let mut n: i64 = 5;
+    if v { n = 4; }
+    let need: i64 = w_comma_need(st) + n;
+    let _ok: i64 = try w_reserve(st, mut buf[..], need);
+    let mut p: i64 = st.used;
+    if st.need_comma { buf[p] = ','; p = p + 1; }
+    if v {
+        buf[p] = 't'; buf[p + 1] = 'r'; buf[p + 2] = 'u'; buf[p + 3] = 'e';
+        return WriterState { used: p + 4, cap: st.cap, depth: st.depth, need_comma: true };
+    }
+    buf[p] = 'f'; buf[p + 1] = 'a'; buf[p + 2] = 'l'; buf[p + 3] = 's'; buf[p + 4] = 'e';
+    return WriterState { used: p + 5, cap: st.cap, depth: st.depth, need_comma: true };
+}
+
+pub fn write_null(st: WriterState, buf: []mut u8) -> WriterState ! JsonErr {
+    let need: i64 = w_comma_need(st) + 4;
+    let _ok: i64 = try w_reserve(st, mut buf[..], need);
+    let mut p: i64 = st.used;
+    if st.need_comma { buf[p] = ','; p = p + 1; }
+    buf[p] = 'n'; buf[p + 1] = 'u'; buf[p + 2] = 'l'; buf[p + 3] = 'l';
+    return WriterState { used: p + 4, cap: st.cap, depth: st.depth, need_comma: true };
+}

@@ -1,0 +1,291 @@
+// std::collections — Layer 1 bounded, ownership-safe, caller-backed data structures.
+// Stability: Preview (Campaign A7.6). Capabilities: none.
+//
+// Provides:
+// - VecI64 (VecState + caller []mut i64 + failure-atomic alloc-copy growth)
+// - RingI64 (RingState + caller []mut i64, O(1) circular FIFO queue)
+// - Bitset (caller []mut u64 bit operations)
+// - MapI64 (open-addressed linear-probing i64->i64 hash map with exact key equality & failure-atomic rehash)
+
+use std::hash;
+
+pub error ColErr {
+    CAPACITY = 1,
+    EMPTY = 2,
+    OUT_OF_BOUNDS = 3,
+    NOT_FOUND = 4,
+    INVALID = 5
+}
+
+// --- VecI64 ---
+
+pub struct VecState {
+    used: i64,
+    cap: i64
+}
+
+pub fn vec_init(cap: i64) -> VecState ! ColErr {
+    if cap < 0 { fail ColErr.INVALID; }
+    return VecState { used: 0, cap: cap };
+}
+
+fn vec_check(st: VecState, data: []mut i64) -> i64 ! ColErr {
+    if st.used < 0 || st.cap < 0 || st.used > st.cap || st.cap > len(data) { fail ColErr.OUT_OF_BOUNDS; }
+    return 0;
+}
+
+pub fn vec_i64_push(st: VecState, data: []mut i64, v: i64) -> VecState ! ColErr {
+    let _ok: i64 = try vec_check(st, mut data[..]);
+    if st.used >= st.cap { fail ColErr.CAPACITY; }
+    data[st.used] = v;
+    return VecState { used: st.used + 1, cap: st.cap };
+}
+
+pub fn vec_i64_pop(st: VecState) -> VecState ! ColErr {
+    if st.used <= 0 { fail ColErr.EMPTY; }
+    return VecState { used: st.used - 1, cap: st.cap };
+}
+
+pub fn vec_i64_get(st: VecState, data: []i64, idx: i64) -> i64 ! ColErr {
+    if idx < 0 || idx >= st.used || st.used > len(data) { fail ColErr.OUT_OF_BOUNDS; }
+    return data[idx];
+}
+
+pub fn vec_i64_set(st: VecState, data: []mut i64, idx: i64, v: i64) -> i64 ! ColErr {
+    let _ok: i64 = try vec_check(st, mut data[..]);
+    if idx < 0 || idx >= st.used { fail ColErr.OUT_OF_BOUNDS; }
+    data[idx] = v;
+    return 0;
+}
+
+pub fn vec_i64_clear(st: VecState) -> VecState {
+    return VecState { used: 0, cap: st.cap };
+}
+
+// Failure-atomic owned growth: caller retains old buffer untouched if alloc fails.
+pub fn vec_i64_grow(old: []i64, used: i64, new_cap: i64) -> own []i64 ! Alloc {
+    let mut nb: own []i64 = try alloc [0; new_cap];
+    let mut n: i64 = used;
+    if len(old) < n { n = len(old); }
+    if new_cap < n { n = new_cap; }
+    for i in 0..n {
+        nb[i] = old[i];
+    }
+    return nb;
+}
+
+// --- RingI64 (circular FIFO queue) ---
+
+pub struct RingState {
+    head: i64,
+    used: i64,
+    cap: i64
+}
+
+pub fn ring_init(cap: i64) -> RingState ! ColErr {
+    if cap <= 0 { fail ColErr.INVALID; }
+    return RingState { head: 0, used: 0, cap: cap };
+}
+
+fn ring_check(st: RingState, data: []mut i64) -> i64 ! ColErr {
+    if st.cap <= 0 || st.used < 0 || st.used > st.cap || st.head < 0 || st.head >= st.cap || st.cap > len(data) {
+        fail ColErr.OUT_OF_BOUNDS;
+    }
+    return 0;
+}
+
+pub fn ring_i64_push(st: RingState, data: []mut i64, v: i64) -> RingState ! ColErr {
+    let _ok: i64 = try ring_check(st, mut data[..]);
+    if st.used >= st.cap { fail ColErr.CAPACITY; }
+    let tail: i64 = (st.head + st.used) % st.cap;
+    data[tail] = v;
+    return RingState { head: st.head, used: st.used + 1, cap: st.cap };
+}
+
+pub fn ring_i64_peek(st: RingState, data: []i64) -> i64 ! ColErr {
+    if st.used <= 0 { fail ColErr.EMPTY; }
+    if st.head < 0 || st.head >= len(data) { fail ColErr.OUT_OF_BOUNDS; }
+    return data[st.head];
+}
+
+pub fn ring_i64_pop(st: RingState) -> RingState ! ColErr {
+    if st.cap <= 0 || st.head < 0 || st.head >= st.cap { fail ColErr.OUT_OF_BOUNDS; }
+    if st.used <= 0 { fail ColErr.EMPTY; }
+    let next_head: i64 = (st.head + 1) % st.cap;
+    return RingState { head: next_head, used: st.used - 1, cap: st.cap };
+}
+
+// --- Bitset (over caller []mut u64) ---
+
+pub fn bitset_words_for(n_bits: i64) -> i64 ! ColErr {
+    if n_bits < 0 { fail ColErr.INVALID; }
+    if n_bits == 0 { return 0; }
+    return (n_bits - 1) / 64 + 1;
+}
+
+pub fn bitset_set(words: []mut u64, bit: i64) -> i64 ! ColErr {
+    if bit < 0 || bit / 64 >= len(words) { fail ColErr.OUT_OF_BOUNDS; }
+    let w: i64 = bit / 64;
+    let sh: u32 = (bit % 64) as u32;
+    words[w] = words[w] | ((1 as u64) << sh);
+    return 0;
+}
+
+pub fn bitset_clear(words: []mut u64, bit: i64) -> i64 ! ColErr {
+    if bit < 0 || bit / 64 >= len(words) { fail ColErr.OUT_OF_BOUNDS; }
+    let w: i64 = bit / 64;
+    let sh: u32 = (bit % 64) as u32;
+    let mask: u64 = (1 as u64) << sh;
+    words[w] = words[w] & (mask ^ 18446744073709551615);
+    return 0;
+}
+
+pub fn bitset_test(words: []u64, bit: i64) -> bool ! ColErr {
+    if bit < 0 || bit / 64 >= len(words) { fail ColErr.OUT_OF_BOUNDS; }
+    let w: i64 = bit / 64;
+    let sh: u32 = (bit % 64) as u32;
+    return ((words[w] >> sh) & 1) != 0;
+}
+
+pub fn bitset_popcount(words: []u64) -> i64 {
+    let mut total: i64 = 0;
+    for i in 0..len(words) {
+        let mut x: u64 = words[i];
+        while x != 0 {
+            x = x & (x - 1);
+            total = total + 1;
+        }
+    }
+    return total;
+}
+
+// --- MapI64 (open-addressed linear-probing i64 -> i64 hash table) ---
+// Always verifies exact key equality (key == e.key), never relies on hash equality alone.
+
+pub enum SlotState {
+    EMPTY,
+    OCCUPIED,
+    TOMBSTONE
+}
+
+pub struct MapI64Entry {
+    state: SlotState,
+    key: i64,
+    val: i64
+}
+
+pub struct MapI64State {
+    used: i64,
+    tombstones: i64,
+    cap: i64
+}
+
+pub fn map_i64_empty_entry() -> MapI64Entry {
+    return MapI64Entry { state: SlotState.EMPTY, key: 0, val: 0 };
+}
+
+pub fn map_i64_init(entries: []mut MapI64Entry) -> MapI64State ! ColErr {
+    let cap: i64 = len(entries);
+    if cap <= 0 { fail ColErr.INVALID; }
+    for i in 0..cap {
+        entries[i] = map_i64_empty_entry();
+    }
+    return MapI64State { used: 0, tombstones: 0, cap: cap };
+}
+
+fn key_slot(key: i64, cap: i64) -> i64 {
+    let min_v: i64 = -9223372036854775807 - 1;
+    let mut u: u64 = 0;
+    if key >= 0 {
+        u = key as u64;
+    } else {
+        let mag: u64 = (key - min_v) as u64;
+        u = 9223372036854775808 + mag;
+    }
+    let h: u64 = hash::mix_u64(u);
+    return (h % (cap as u64)) as i64;
+}
+
+pub fn map_i64_get(st: MapI64State, entries: []MapI64Entry, key: i64) -> i64 ! ColErr {
+    if st.cap <= 0 || st.cap > len(entries) { fail ColErr.OUT_OF_BOUNDS; }
+    let start: i64 = key_slot(key, st.cap);
+    let mut i: i64 = 0;
+    while i < st.cap {
+        let idx: i64 = (start + i) % st.cap;
+        if entries[idx].state == SlotState.EMPTY { fail ColErr.NOT_FOUND; }
+        if entries[idx].state == SlotState.OCCUPIED && entries[idx].key == key {
+            return entries[idx].val;
+        }
+        i = i + 1;
+    }
+    fail ColErr.NOT_FOUND;
+}
+
+pub fn map_i64_contains(st: MapI64State, entries: []MapI64Entry, key: i64) -> bool {
+    let _v: i64 = map_i64_get(st, entries[..], key) else e { return false; }
+    return true;
+}
+
+// Inserts or updates key -> val. Fails with CAPACITY if no free slot exists (leaving table unchanged).
+pub fn map_i64_put(st: MapI64State, entries: []mut MapI64Entry, key: i64, val: i64) -> MapI64State ! ColErr {
+    if st.cap <= 0 || st.cap > len(entries) { fail ColErr.OUT_OF_BOUNDS; }
+    let start: i64 = key_slot(key, st.cap);
+    let mut first_tomb: i64 = -1;
+    let mut i: i64 = 0;
+    while i < st.cap {
+        let idx: i64 = (start + i) % st.cap;
+        if entries[idx].state == SlotState.OCCUPIED && entries[idx].key == key {
+            entries[idx] = MapI64Entry { state: SlotState.OCCUPIED, key: key, val: val };
+            return st;
+        }
+        if entries[idx].state == SlotState.TOMBSTONE && first_tomb < 0 {
+            first_tomb = idx;
+        }
+        if entries[idx].state == SlotState.EMPTY {
+            let mut target: i64 = idx;
+            let mut new_tomb: i64 = st.tombstones;
+            if first_tomb >= 0 {
+                target = first_tomb;
+                new_tomb = new_tomb - 1;
+            }
+            entries[target] = MapI64Entry { state: SlotState.OCCUPIED, key: key, val: val };
+            return MapI64State { used: st.used + 1, tombstones: new_tomb, cap: st.cap };
+        }
+        i = i + 1;
+    }
+    if first_tomb >= 0 {
+        entries[first_tomb] = MapI64Entry { state: SlotState.OCCUPIED, key: key, val: val };
+        return MapI64State { used: st.used + 1, tombstones: st.tombstones - 1, cap: st.cap };
+    }
+    fail ColErr.CAPACITY;
+}
+
+pub fn map_i64_remove(st: MapI64State, entries: []mut MapI64Entry, key: i64) -> MapI64State ! ColErr {
+    if st.cap <= 0 || st.cap > len(entries) { fail ColErr.OUT_OF_BOUNDS; }
+    let start: i64 = key_slot(key, st.cap);
+    let mut i: i64 = 0;
+    while i < st.cap {
+        let idx: i64 = (start + i) % st.cap;
+        if entries[idx].state == SlotState.EMPTY { fail ColErr.NOT_FOUND; }
+        if entries[idx].state == SlotState.OCCUPIED && entries[idx].key == key {
+            entries[idx] = MapI64Entry { state: SlotState.TOMBSTONE, key: 0, val: 0 };
+            return MapI64State { used: st.used - 1, tombstones: st.tombstones + 1, cap: st.cap };
+        }
+        i = i + 1;
+    }
+    fail ColErr.NOT_FOUND;
+}
+
+// Rehashes all OCCUPIED entries from src into dst (clears tombstones). Failure-atomic if src/dst invalid.
+pub fn map_i64_rehash(st: MapI64State, src: []MapI64Entry, dst: []mut MapI64Entry) -> MapI64State ! ColErr {
+    if st.cap < 0 || st.cap > len(src) { fail ColErr.OUT_OF_BOUNDS; }
+    if st.used > len(dst) || len(dst) <= 0 { fail ColErr.CAPACITY; }
+    let mut nst: MapI64State = try map_i64_init(mut dst[..]);
+    for i in 0..st.cap {
+        if src[i].state == SlotState.OCCUPIED {
+            let nst2: MapI64State = try map_i64_put(nst, mut dst[..], src[i].key, src[i].val);
+            nst = nst2;
+        }
+    }
+    return nst;
+}

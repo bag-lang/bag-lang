@@ -1,0 +1,9 @@
+// case: b302-001
+// expect: return 11
+// spec: B3-02 §4.5, §6.2
+// why: 4 elements of 7 (i64 by default); 7 + 4
+// ---
+fn main() -> i64 {
+    let b = alloc [7; 4] else e { return 99; }
+    return b[0] + len(b);
+}

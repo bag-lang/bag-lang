@@ -1,0 +1,8 @@
+// case: b1-050
+// expect: reject P001
+// spec: §3.4
+// ---
+fn main() -> i64 {
+    if true return 1;
+    return 0;
+}

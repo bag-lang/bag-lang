@@ -1,0 +1,6 @@
+// case: b3-108
+// expect: trap DIV_ZERO
+// spec: B3-CORE §7.2: lo, hi evaluated, then check
+// ---
+fn f(s: []i64) -> i64 { return 0; }
+fn main() -> i64 { let a = [1]; let z = 0; return f(a[0 - 1..1 / z]); }

@@ -1,0 +1,8 @@
+// case: b10-general-bounded-names-unchanged
+// expect: return 8
+// profile: bounded
+// spec: proposed ADR-0026; docs/spec/B10-GENERAL.md
+// why: size and extent are still ordinary names in a bounded program
+// ---
+fn extent(size: i64) -> i64 { return size + 1; }
+fn main() -> i64 { return extent(7); }

@@ -1,0 +1,15 @@
+// case: b302-006
+// expect: return 7
+// spec: B3-02 §5.3
+// why: x dropped (dead), then assigned (live): 5 + 2
+// ---
+fn body() -> i64 ! Alloc {
+    let mut x = try alloc [1; 10];
+    drop x;
+    x = try alloc [5; 2];
+    return x[0] + len(x);
+}
+fn main() -> i64 {
+    let r = body() else e { return 0 - (e as i64); }
+    return r;
+}

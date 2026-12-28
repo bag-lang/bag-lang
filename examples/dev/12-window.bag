@@ -1,0 +1,73 @@
+// A window with --allow window,clock: a square moved by the arrow keys over a gradient.
+// Esc or closing the window stops it. After 120 frames it stops by itself, so that it
+// can run unattended in the verification; a real program would loop until asked to stop.
+fn draw(px: []mut u32, w: i64, h: i64, x0: i64, y0: i64) -> i64 {
+    for y in 0..h {
+        for x in 0..w {
+            let mut c: i64 = (x * 255 / w) * 65536 + (y * 255 / h) * 256 + 64;
+            if x >= x0 && x < x0 + 16 && y >= y0 && y < y0 + 16 { c = 16777215; }
+            px[y * w + x] = c as u32;
+        }
+    }
+    return 0;
+}
+
+fn main() -> i64 {
+    let w: i64 = 200;
+    let h: i64 = 120;
+    let opened: i64 = window_open(w, h, "Bag-Lang example") else e0 {
+        match e0 {
+            Sys.UNSUPPORTED => {
+                write_stdout("no display: nothing to show\n");
+                return 0;
+            }
+            else => {
+                write_stdout("cannot open a window\n");
+                return 1;
+            }
+        }
+    }
+    let mut px: own []u32 = alloc [0; w * h] else e1 { return 2; }
+    let mut ev: [16]Event = [Event { kind: EventKind.KEY_DOWN, key: Key.NONE }; 16];
+    let mut x: i64 = 92 + opened;
+    let mut y: i64 = 52;
+    let mut dx: i64 = 0;
+    let mut dy: i64 = 0;
+    let mut next: i64 = clock_ns();
+    let mut frame: i64 = 0;
+    let mut running: bool = true;
+    while running && frame < 120 {
+        let n: i64 = window_poll(mut ev[..]) else e2 { return 3; }
+        for k in 0..n {
+            let mut speed: i64 = 0;
+            if ev[k].kind == EventKind.KEY_DOWN { speed = 2; }
+            match ev[k].kind {
+                EventKind.CLOSE_REQUESTED => { running = false; }
+                EventKind.FOCUS_LOST => {
+                    dx = 0;
+                    dy = 0;
+                }
+                else => {
+                    match ev[k].key {
+                        Key.ESCAPE => { running = false; }
+                        Key.LEFT => { dx = 0 - speed; }
+                        Key.RIGHT => { dx = speed; }
+                        Key.UP => { dy = 0 - speed; }
+                        Key.DOWN => { dy = speed; }
+                        else => { }
+                    }
+                }
+            }
+        }
+        x = (x + dx + w) % w;
+        y = (y + dy + h) % h;
+        draw(mut px[..], w, h, x, y);
+        let shown: i64 = window_present(px[..]) else e3 { return 4; }
+        next = next + 16666666 + shown;
+        sleep_until_ns(next);
+        frame = frame + 1;
+    }
+    let closed: i64 = window_close() else e4 { return 5; }
+    write_stdout("window closed\n");
+    return closed;
+}

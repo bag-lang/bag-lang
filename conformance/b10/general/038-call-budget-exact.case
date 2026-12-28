@@ -1,0 +1,9 @@
+// case: b10-general-call-budget-exact
+// expect: return 100
+// profile: general
+// call-budget: 100
+// spec: proposed ADR-0026; docs/spec/B10-GENERAL.md
+// why: the budget admits exactly that many active calls, main included.
+// ---
+fn down(n: i64) -> i64 { if n == 0 { return 0; } return 1 + down(n - 1); }
+fn main() -> i64 { return down(98) + 2; }

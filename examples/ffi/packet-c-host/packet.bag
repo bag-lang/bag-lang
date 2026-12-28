@@ -1,0 +1,82 @@
+// A packet-processing library for C hosts (EXPERIMENTAL B5 C ABI, library prefix `pkt`).
+// Wire format: version (1 byte, must be 1), kind (1), payload length (2, little endian),
+// sequence (4), checksum (4: the sum of the payload bytes, modulo 2^32), then the payload.
+
+extern "C" struct PacketHeader {
+    version: u8,
+    kind: u8,
+    length: u16,
+    sequence: u32,
+    checksum: u32
+}
+
+error PacketError { TRUNCATED = 1, BAD_VERSION = 2, BAD_LENGTH = 3, BAD_CHECKSUM = 4 }
+
+fn rd16(b: []u8, at: i64) -> u16 {
+    return (b[at] as u16) + ((b[at + 1] as u16) << 8);
+}
+
+fn rd32(b: []u8, at: i64) -> u32 {
+    return (b[at] as u32) + ((b[at + 1] as u32) << 8) + ((b[at + 2] as u32) << 16) + ((b[at + 3] as u32) << 24);
+}
+
+fn sum_bytes(b: []u8) -> u32 {
+    let mut s: u64 = 0;
+    for i in 0..len(b) {
+        s = (s + (b[i] as u64)) % 4294967296;
+    }
+    return s as u32;
+}
+
+// The checksum the format requires for this payload.
+extern "C" fn pkt_checksum(payload: []u8) -> u32 {
+    return sum_bytes(payload[..]);
+}
+
+// Parses and validates one whole packet (header and exactly `length` payload bytes).
+extern "C" fn pkt_parse(data: []u8) -> PacketHeader ! PacketError {
+    if len(data) < 12 { fail PacketError.TRUNCATED; }
+    if data[0] != 1 { fail PacketError.BAD_VERSION; }
+    let n: u16 = rd16(data[..], 2);
+    if (n as i64) != len(data) - 12 { fail PacketError.BAD_LENGTH; }
+    let want: u32 = rd32(data[..], 8);
+    if sum_bytes(data[12..len(data)]) != want { fail PacketError.BAD_CHECKSUM; }
+    return PacketHeader { version: data[0], kind: data[1], length: n, sequence: rd32(data[..], 4), checksum: want };
+}
+
+// Counts the valid packets in a stream of back-to-back packets; stops at the first invalid one.
+extern "C" fn pkt_count_valid(stream: []u8) -> u64 {
+    let mut at: i64 = 0;
+    let mut count: u64 = 0;
+    while len(stream) - at >= 12 {
+        let n: i64 = rd16(stream[..], at + 2) as i64;
+        if len(stream) - at - 12 < n { return count; }
+        let h: PacketHeader = pkt_parse(stream[at..at + 12 + n]) else e { return count; }
+        if h.version != 1 { return count; }
+        count = count + 1;
+        at = at + 12 + n;
+    }
+    return count;
+}
+
+// XORs the payload of a packet in place with `key`, and rewrites its checksum to match.
+extern "C" fn pkt_scramble(data: []mut u8, key: u8) -> u32 ! PacketError {
+    if len(data) < 12 { fail PacketError.TRUNCATED; }
+    let n: i64 = rd16(data[..], 2) as i64;
+    if n != len(data) - 12 { fail PacketError.BAD_LENGTH; }
+    for i in 12..len(data) {
+        data[i] = data[i] ^ key;
+    }
+    let c: u32 = sum_bytes(data[12..len(data)]);
+    data[8] = (c % 256) as u8;
+    data[9] = ((c >> 8) % 256) as u8;
+    data[10] = ((c >> 16) % 256) as u8;
+    data[11] = ((c >> 24) % 256) as u8;
+    return c;
+}
+
+// A deliberately unchecked accessor: an index past the end is a BOUNDS trap, which the host
+// receives as BAG_E_BOUNDS while the library stays usable.
+extern "C" fn pkt_byte_at(data: []u8, index: i64) -> u8 {
+    return data[index];
+}

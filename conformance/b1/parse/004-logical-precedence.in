@@ -1,0 +1,9 @@
+fn a() -> bool {
+    return p || q && r;
+}
+fn b() -> bool {
+    return p && q || r;
+}
+fn c() -> bool {
+    return x == y && u < v;
+}

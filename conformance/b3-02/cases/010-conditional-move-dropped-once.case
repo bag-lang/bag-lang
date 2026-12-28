@@ -1,0 +1,20 @@
+// case: b302-010
+// expect: return 18000000
+// spec: B3-02 §5.4, §6.3
+// why: 9 MB per call; two live would exceed H (16 777 216). Moved (true) or dropped at return (false), never both
+// ---
+fn consume(p: own []u8) -> i64 {
+    return len(p);
+}
+fn body(flag: bool) -> i64 ! Alloc {
+    let x: own []u8 = try alloc [0; 9000000];
+    let mut r = 0;
+    if flag { r = consume(x); }
+    return r;
+}
+fn main() -> i64 {
+    let a = body(true) else e { return 0 - 1; }
+    let b = body(false) else e { return 0 - 2; }
+    let c = body(true) else e { return 0 - 3; }
+    return a + b + c;
+}

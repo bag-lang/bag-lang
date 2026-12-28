@@ -1,0 +1,10 @@
+fn f() -> i64 {
+    {
+        let x = 1;
+    }
+    return x;
+}
+
+fn main() -> i64 {
+    return 0;
+}

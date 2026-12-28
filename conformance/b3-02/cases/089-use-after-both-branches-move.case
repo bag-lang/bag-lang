@@ -1,0 +1,15 @@
+// case: b302-089
+// expect: reject T020
+// spec: B3-02 §5.4
+// why: dead on both branches
+// ---
+fn consume(p: own []u8) -> i64 {
+    return len(p);
+}
+fn main() -> i64 {
+    let x: own []u8 = alloc [1; 2] else e { return 99; }
+    let c = true;
+    let mut r = 0;
+    if c { r = consume(x); } else { r = consume(x); }
+    return len(x);
+}

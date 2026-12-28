@@ -1,0 +1,1047 @@
+// B9 native backend: validated IR -> x86-64 machine code, one function at a
+// time (ADR-0025). The semantics are those of the C backend (emit_c.cpp), and
+// each case below names the C it replaces. The contract is
+// docs/design/B9-NATIVE-ABI.md:
+//
+// * rbx holds the current frame. Every call's slots and temporaries live in a
+//   zeroed frame on the runtime's frame stack (the C backend's heap frames,
+//   ADR-0013 §9): [rip + ftop] is the first free byte. A caller writes the
+//   arguments at the start of the next frame, where the callee's parameter
+//   slots are; the callee checks the call depth (B1-CORE §7.10), claims its
+//   frame and zeroes everything after the parameters.
+// * A scalar slot or temporary is one 8-byte cell holding the value zero-
+//   extended (i64: the value). Slices and owned buffers are (pointer, length),
+//   16 bytes. A struct is its fields packed in declaration order with their
+//   abstract sizes (B8-CORE §4.3), its cell rounded up to 8 bytes. Array slots
+//   and buffer elements are packed: element k is at k * size(T), so a slice of
+//   an array and a slice of a buffer look the same.
+// * Results: a scalar in rax; a slice or owned buffer in rax, rdx; a struct by
+//   address in rax (the callee's popped frame, copied at once by the caller).
+//   A fallible function returns its error number in rcx (0: none).
+// * Checked operations jump straight to the runtime's trap entries.
+
+fn bss_depth() -> i64 { return 0; }
+fn bss_ftop() -> i64 { return 8; }
+fn bss_flimit() -> i64 { return 16; }
+
+fn rt_start() -> i64 { return 0; }
+fn rt_trap_overflow() -> i64 { return 1; }
+fn rt_trap_div_zero() -> i64 { return 2; }
+fn rt_trap_bounds() -> i64 { return 3; }
+fn rt_trap_stack() -> i64 { return 4; }
+fn rt_frame_grow() -> i64 { return 5; }
+fn rt_alloc() -> i64 { return 6; }
+fn rt_free() -> i64 { return 7; }
+fn rt_read() -> i64 { return 8; }
+fn rt_write_out() -> i64 { return 9; }
+fn rt_write_err() -> i64 { return 10; }
+
+fn rt_size_fail() -> i64 { return 40; }  // general only (ADR-0026 D3)
+fn rt_invalid_foreign() -> i64 { return 41; }  // standalone foreign object only
+
+fn nx_rt(nm: []i64, g: []NG, id: i64) -> i64 {
+    return g[0].text_va + nm[g[0].rt0 + id];
+}
+
+// ---- A2.6b embedded libraries (B5-C-ABI §8, PROPOSED) ----
+//
+// A standalone image's checked operation jumps to the runtime's trap entry,
+// which ends the process. An embedded library must return to its foreign
+// host instead. Each function then owns eight landing pads (labels lt0 ..
+// lt0 + 7 after its blocks), and an epilogue (lt0 + 8, lt0 + 9). A trap pad stores the B5 status in the library's
+// trap-status word and jumps to the unwind pad, which releases every owner of
+// this activation and leaves through the ordinary epilogue: every `call` has
+// its matching `ret`, so the machine stack and a CET shadow stack stay paired.
+// After each internal call the caller tests the status word and unwinds too.
+fn nx_lp_overflow() -> i64 { return 0; }
+fn nx_lp_div_zero() -> i64 { return 1; }
+fn nx_lp_bounds() -> i64 { return 2; }
+fn nx_lp_resource() -> i64 { return 3; }
+fn nx_lp_unwind() -> i64 { return 4; }
+fn nx_lp_stack() -> i64 { return 5; }
+fn nx_lp_frame_fail() -> i64 { return 6; }
+fn nx_lp_invalid_foreign() -> i64 { return 7; }
+fn nx_lp_epilogue() -> i64 { return 8; }    // mov [ftop], rbx, then:
+fn nx_lp_release() -> i64 { return 9; }     // dec [depth]; pop rbx; ret
+fn nx_lp_count() -> i64 { return 10; }
+
+// The embedded runtime state, after the ordinary bss (67-nembed.bag).
+fn ds_trap_status() -> i64 { return 24; }
+fn ds_stack_floor() -> i64 { return 96; }
+
+fn nx_ds(g: []NG, k: i64) -> i64 {
+    return g[0].bss_va + g[0].ds_base + k;
+}
+
+fn nx_lp_of(id: i64) -> i64 {
+    if id == rt_trap_overflow() { return nx_lp_overflow(); }
+    if id == rt_trap_div_zero() { return nx_lp_div_zero(); }
+    if id == rt_trap_bounds() { return nx_lp_bounds(); }
+    if id == rt_trap_stack() { return nx_lp_stack(); }
+    if id == rt_invalid_foreign() { return nx_lp_invalid_foreign(); }
+    return nx_lp_resource();  // rt_size_fail: B5 BAG_E_RESOURCE
+}
+
+// jcc to the trap entry `id`: the runtime's in an image, this function's landing pad in a library.
+fn nx_trap(cb: []mut u8, g: []mut NG, nm: []i64, fx: []mut i64, cc: i64, id: i64) -> i64 {
+    if g[0].embed { return x_jcc(mut cb[..], mut g[..], mut fx[..], cc, g[0].lt0 + nx_lp_of(id)); }
+    return x_jcc_va(mut cb[..], mut g[..], cc, nx_rt(nm[..], g[..], id));
+}
+
+// After a call that may have unwound (embedded only): a nonzero status unwinds this activation too.
+fn nx_status_check(cb: []mut u8, g: []mut NG, fx: []mut i64) -> i64 {
+    if !g[0].embed { return 0; }
+    x_ripalui(mut cb[..], mut g[..], 7, nx_ds(g[..], ds_trap_status()), 0);
+    return x_jcc(mut cb[..], mut g[..], mut fx[..], 5, g[0].lt0 + nx_lp_unwind());
+}
+
+// mov qword [rip + t], imm32.
+fn nx_rip_st_imm(cb: []mut u8, g: []mut NG, t: i64, v: i64) -> i64 {
+    x_rip(mut cb[..], mut g[..], true, 199, 0, t, 4);
+    return x_d(mut cb[..], mut g[..], v);
+}
+
+fn nx_bss(g: []NG, off: i64) -> i64 {
+    return g[0].bss_va + off;
+}
+
+fn nx_round(n: i64, to: i64) -> i64 {
+    return ((n + to - 1) / to) * to;
+}
+
+// ---- sizes ----
+
+// The packed size of a value of type t: an element, a field (B8-CORE §4.3).
+fn nx_esize(nm: []i64, g: []NG, t: i64) -> i64 {
+    let b: i64 = it_base(t);
+    if b == 7 { return nm[g[0].s0 + it_sid(t)]; }
+    if b == 1 || b == 5 || b == 6 { return 1; }
+    if b == 2 { return 2; }
+    if b == 3 { return 4; }
+    return 8;
+}
+
+// The frame cell of a value of type t.
+fn nx_cell(nm: []i64, g: []NG, t: i64) -> i64 {
+    if it_slice(t) || it_own(t) { return 16; }
+    if it_base(t) == 7 { return nx_round(nm[g[0].s0 + it_sid(t)], 8); }
+    return 8;
+}
+
+fn nx_field_off(nm: []i64, g: []NG, sid: i64, k: i64) -> i64 {
+    return nm[g[0].ft0 + 2 * (nm[g[0].ff0 + sid] + k)];
+}
+
+fn nx_field_ty(nm: []i64, g: []NG, sid: i64, k: i64) -> i64 {
+    return nm[g[0].ft0 + 2 * (nm[g[0].ff0 + sid] + k) + 1];
+}
+
+// Frame offsets: each slot's in sl[s].pidx, each temporary's in lw[x0 + t].
+// The parameters come first, so their area is the frame's first psize bytes.
+fn nx_layout(sl: []mut Slot, lw: []mut i64, ls: []LState, nm: []i64, g: []mut NG) -> i64 {
+    let mut off: i64 = 0;
+    let mut s: i64 = 0;
+    g[0].psize = 0;
+    while s < ls[0].nslot {
+        sl[s].pidx = off;
+        if sl[s].array {
+            off = off + nx_round(sl[s].alen * nx_esize(nm[..], g[..], sl[s].ty), 8);
+        } else {
+            off = off + nx_cell(nm[..], g[..], sl[s].ty);
+        }
+        if s + 1 == ls[0].nparams { g[0].psize = off; }
+        s = s + 1;
+    }
+    let mut t: i64 = 0;
+    while t < ls[0].ntemp {
+        lw[ls[0].x0 + t] = off;
+        off = off + nx_cell(nm[..], g[..], temp_ty(lw[..], ls[..], t));
+        t = t + 1;
+    }
+    // General (ADR-0026): the frame's last 16 bytes hold the return address and the caller's
+    // frame, so the machine stack does not grow with the call depth (nx_prologue).
+    if g[0].general { off = off + 16; }
+    g[0].fsize = nx_round(off, 16);
+    if g[0].general && g[0].fsize > 2147483647 { g[0].too_big = true; }
+    if g[0].psize > g[0].slack { g[0].slack = g[0].psize; }
+    return 0;
+}
+
+fn nx_t(lw: []i64, ls: []LState, t: i64) -> i64 {
+    return lw[ls[0].x0 + t];
+}
+
+fn nx_a(lw: []i64, ls: []LState, i: Inst, n: i64) -> i64 {
+    return nx_t(lw[..], ls[..], arg_of(lw[..], ls[..], i, n));
+}
+
+fn nx_aty(lw: []i64, ls: []LState, i: Inst, n: i64) -> i64 {
+    return temp_ty(lw[..], ls[..], arg_of(lw[..], ls[..], i, n));
+}
+
+// ---- moves ----
+
+// Copies n bytes from [sb + so] to [db + do]. sb and db must not be rsi, rdi or rcx (rax for n of 8 or 16).
+fn nx_copy(cb: []mut u8, g: []mut NG, db: i64, doff: i64, sb: i64, soff: i64, n: i64) -> i64 {
+    if n == 8 || n == 16 {
+        x_ld(mut cb[..], mut g[..], 0, sb, soff);
+        x_st(mut cb[..], mut g[..], db, doff, 0);
+        if n == 16 {
+            x_ld(mut cb[..], mut g[..], 0, sb, soff + 8);
+            x_st(mut cb[..], mut g[..], db, doff + 8, 0);
+        }
+        return 0;
+    }
+    x_lea(mut cb[..], mut g[..], 6, sb, soff);
+    x_lea(mut cb[..], mut g[..], 7, db, doff);
+    x_imm(mut cb[..], mut g[..], 1, n);
+    x_rep_movsb(mut cb[..], mut g[..]);
+    return 0;
+}
+
+// The value in frame cell `cell` (of type t) into packed memory [db + doff].
+fn nx_put(cb: []mut u8, g: []mut NG, nm: []i64, t: i64, db: i64, doff: i64, cell: i64) -> i64 {
+    if it_base(t) == 7 && !it_slice(t) && !it_own(t) {
+        return nx_copy(mut cb[..], mut g[..], db, doff, 3, cell, nx_esize(nm[..], g[..], t));
+    }
+    x_ld(mut cb[..], mut g[..], 1, 3, cell);
+    return x_stw(mut cb[..], mut g[..], nx_esize(nm[..], g[..], t), db, doff, 1);
+}
+
+// The packed value at [sb + soff] (of type t) into frame cell `cell`.
+fn nx_get(cb: []mut u8, g: []mut NG, nm: []i64, t: i64, sb: i64, soff: i64, cell: i64) -> i64 {
+    if it_base(t) == 7 && !it_slice(t) && !it_own(t) {
+        return nx_copy(mut cb[..], mut g[..], 3, cell, sb, soff, nx_esize(nm[..], g[..], t));
+    }
+    x_ldw(mut cb[..], mut g[..], nx_esize(nm[..], g[..], t), 0, sb, soff);
+    return x_st(mut cb[..], mut g[..], 3, cell, 0);
+}
+
+// Stores 0 into the 16-byte cell at [rbx + cell] (an emptied owner slot).
+fn nx_clear16(cb: []mut u8, g: []mut NG, cell: i64) -> i64 {
+    x_xor_eax(mut cb[..], mut g[..]);
+    x_st(mut cb[..], mut g[..], 3, cell, 0);
+    x_st(mut cb[..], mut g[..], 3, cell + 8, 0);
+    return 0;
+}
+
+// ---- element addresses ----
+
+// rdx = the address of element (temporary at cell `idx`) of sequence slot s, after
+// the bounds check (emit_c.cpp element: bag_index traps BOUNDS unless 0 <= i < n).
+fn nx_elem_addr(cb: []mut u8, g: []mut NG, nm: []i64, fx: []mut i64, sl: []Slot, s: i64, idx: i64) -> i64 {
+    x_ld(mut cb[..], mut g[..], 0, 3, idx);
+    if sl[s].array {
+        x_imm(mut cb[..], mut g[..], 1, sl[s].alen);
+        x_alurr(mut cb[..], mut g[..], 57, 0, 1);  // cmp rax, rcx (unsigned: a negative index is above)
+        nx_trap(mut cb[..], mut g[..], nm[..], mut fx[..], 3, rt_trap_bounds());
+        x_lea(mut cb[..], mut g[..], 2, 3, sl[s].pidx);
+    } else {
+        x_alum(mut cb[..], mut g[..], 59, 0, 3, sl[s].pidx + 8);
+        nx_trap(mut cb[..], mut g[..], nm[..], mut fx[..], 3, rt_trap_bounds());
+        x_ld(mut cb[..], mut g[..], 2, 3, sl[s].pidx);
+    }
+    let es: i64 = nx_esize(nm[..], g[..], it_elem(sl[s].ty));
+    if es != 1 { x_imuli(mut cb[..], mut g[..], 0, 0, es); }
+    x_alurr(mut cb[..], mut g[..], 1, 2, 0);  // add rdx, rax
+    return 0;
+}
+
+// Stores the value in cell `v` (type t) into n consecutive elements from rdx, with r8 = n
+// (ArrayFill and the fill of a new buffer). Uses a fresh label pair.
+fn nx_fill(cb: []mut u8, g: []mut NG, nm: []i64, fx: []mut i64, t: i64, v: i64) -> i64 {
+    let top: i64 = x_new_label(mut g[..], mut fx[..]);
+    let done: i64 = x_new_label(mut g[..], mut fx[..]);
+    let es: i64 = nx_esize(nm[..], g[..], t);
+    x_alurr(mut cb[..], mut g[..], 133, 8, 8);  // test r8, r8
+    x_jcc(mut cb[..], mut g[..], mut fx[..], 4, done);
+    x_place(g[..], mut fx[..], top);
+    nx_put(mut cb[..], mut g[..], nm[..], t, 2, 0, v);
+    x_alui(mut cb[..], mut g[..], 0, 2, es);   // add rdx, size
+    x_alui(mut cb[..], mut g[..], 5, 8, 1);    // sub r8, 1
+    x_jcc(mut cb[..], mut g[..], mut fx[..], 5, top);
+    x_place(g[..], mut fx[..], done);
+    return 0;
+}
+
+// ---- prologue and epilogue ----
+
+fn nx_prologue(cb: []mut u8, g: []mut NG, nm: []i64, fx: []mut i64) -> i64 {
+    // B1 §7.10's exact 1,000-call limit belongs to bounded programs. General
+    // programs count active calls but have no language-level depth threshold.
+    x_ripinc(mut cb[..], mut g[..], 0, nx_bss(g[..], bss_depth()));
+    if g[0].embed {
+        // Bounded: B1 §7.10's limit. General: a ceiling below the host's CET shadow stack
+        // (A2.6b-REQ-1: 1-to-1 call/ret uses 8 shadow bytes per active call).
+        let mut cap: i64 = 1000;
+        if g[0].general {
+            cap = nx_embed_call_ceiling();
+            if g[0].calls >= 0 && g[0].calls < cap { cap = g[0].calls; }
+        }
+        x_ripalui(mut cb[..], mut g[..], 7, nx_bss(g[..], bss_depth()), cap);
+        x_jcc(mut cb[..], mut g[..], mut fx[..], 15, g[0].lt0 + nx_lp_stack());
+        // R3-F02 / D-A: runtime host-stack floor check (before push rbx -> uses nx_lp_stack).
+        x_rip(mut cb[..], mut g[..], true, 59, 4, nx_ds(g[..], ds_stack_floor()), 0);
+        x_jcc(mut cb[..], mut g[..], mut fx[..], 6, g[0].lt0 + nx_lp_stack());
+    } else if !g[0].general {
+        x_ripalui(mut cb[..], mut g[..], 7, nx_bss(g[..], bss_depth()), 1000);
+        nx_trap(mut cb[..], mut g[..], nm[..], mut fx[..], 15, rt_trap_stack());
+    } else if g[0].calls >= 0 {  // the injected budget; in a general image this entry is exit 4
+        x_ripalui(mut cb[..], mut g[..], 7, nx_bss(g[..], bss_depth()), g[0].calls);
+        nx_trap(mut cb[..], mut g[..], nm[..], mut fx[..], 15, rt_trap_stack());
+    }
+    x_push(mut cb[..], mut g[..], 3);
+    g[0].pro_end = g[0].pos;
+    x_ripld(mut cb[..], mut g[..], 3, nx_bss(g[..], bss_ftop()));
+    x_lea(mut cb[..], mut g[..], 0, 3, g[0].fsize);
+    x_ripst(mut cb[..], mut g[..], nx_bss(g[..], bss_ftop()), 0);
+    x_rip(mut cb[..], mut g[..], true, 59, 0, nx_bss(g[..], bss_flimit()), 0);  // cmp rax, [flimit]
+    let ok: i64 = x_new_label(mut g[..], mut fx[..]);
+    x_jcc(mut cb[..], mut g[..], mut fx[..], 6, ok);
+    x_call_va(mut cb[..], mut g[..], nx_rt(nm[..], g[..], rt_frame_grow()));
+    if g[0].embed {  // the embedded frame grow returns 0, or 1 when the host cannot commit
+        x_alurr(mut cb[..], mut g[..], 133, 0, 0);
+        x_jcc(mut cb[..], mut g[..], mut fx[..], 5, g[0].lt0 + nx_lp_frame_fail());
+    }
+    x_place(g[..], mut fx[..], ok);
+    if g[0].fsize > g[0].psize {  // calloc: every slot after the parameters starts zero (owners empty)
+        x_lea(mut cb[..], mut g[..], 7, 3, g[0].psize);
+        x_imm(mut cb[..], mut g[..], 1, g[0].fsize - g[0].psize);
+        x_xor_eax(mut cb[..], mut g[..]);
+        x_rep_stosb(mut cb[..], mut g[..]);
+    }
+    if g[0].general && !g[0].embed {  // the saved rbx and the return address move into the frame's last 16 bytes
+        x_pop(mut cb[..], mut g[..], 0);
+        x_st(mut cb[..], mut g[..], 3, g[0].fsize - 16, 0);
+        x_pop(mut cb[..], mut g[..], 0);
+        x_st(mut cb[..], mut g[..], 3, g[0].fsize - 8, 0);
+    }
+    return 0;
+}
+
+// emit_c.cpp release: free(F); bag_depth--; return.
+fn nx_epilogue(cb: []mut u8, g: []mut NG) -> i64 {
+    if g[0].general {  // rax, rdx and rcx carry the result; the `ret` pairs with the caller's `call`
+        x_ld(mut cb[..], mut g[..], 11, 3, g[0].fsize - 8);
+        x_push(mut cb[..], mut g[..], 11);
+        x_ld(mut cb[..], mut g[..], 11, 3, g[0].fsize - 16);
+        x_ripst(mut cb[..], mut g[..], nx_bss(g[..], bss_ftop()), 3);
+        x_mov(mut cb[..], mut g[..], 3, 11);
+        x_ripinc(mut cb[..], mut g[..], 1, nx_bss(g[..], bss_depth()));
+        x_ret(mut cb[..], mut g[..]);
+        return 0;
+    }
+    x_ripst(mut cb[..], mut g[..], nx_bss(g[..], bss_ftop()), 3);
+    x_pop(mut cb[..], mut g[..], 3);
+    x_ripinc(mut cb[..], mut g[..], 1, nx_bss(g[..], bss_depth()));
+    x_ret(mut cb[..], mut g[..]);
+    return 0;
+}
+
+// ---- instructions ----
+
+// ADR-0026 D3: emit_c.cpp bag_size_add, bag_size_mul, bag_size_sat.
+fn nx_size(cb: []mut u8, g: []mut NG, nm: []i64, fx: []mut i64, lw: []i64, ls: []LState, i: Inst) -> i64 {
+    let dst: i64 = nx_t(lw[..], ls[..], i.dst);
+    x_ld(mut cb[..], mut g[..], 0, 3, nx_a(lw[..], ls[..], i, 0));
+    if i.op == op_size_sat() {
+        let fits: i64 = x_new_label(mut g[..], mut fx[..]);
+        x_alurr(mut cb[..], mut g[..], 133, 0, 0);
+        x_jcc(mut cb[..], mut g[..], mut fx[..], 9, fits);  // jns: below 2^63
+        x_imm64(mut cb[..], mut g[..], 0, 9223372036854775807);
+        x_place(g[..], mut fx[..], fits);
+        return x_st(mut cb[..], mut g[..], 3, dst, 0);
+    }
+    if i.op == op_size_add() { x_alum(mut cb[..], mut g[..], 3, 0, 3, nx_a(lw[..], ls[..], i, 1)); }
+    if i.op == op_size_mul() { x_f7m(mut cb[..], mut g[..], 4, 3, nx_a(lw[..], ls[..], i, 1)); }  // mul: rdx:rax
+    nx_trap(mut cb[..], mut g[..], nm[..], mut fx[..], 2, rt_size_fail());  // jb: a carry
+    return x_st(mut cb[..], mut g[..], 3, dst, 0);
+}
+
+// Integer arithmetic (emit_c.cpp arith_helper: bag_add .. bag_rem and the unsigned BAG_UNSIGNED set).
+fn nx_arith(cb: []mut u8, g: []mut NG, nm: []i64, fx: []mut i64, lw: []i64, ls: []LState, i: Inst) -> i64 {
+    let op: i64 = i.op;
+    let b: i64 = it_base(nx_aty(lw[..], ls[..], i, 0));
+    let a0: i64 = nx_a(lw[..], ls[..], i, 0);
+    let dst: i64 = nx_t(lw[..], ls[..], i.dst);
+    if op == op_div() || op == op_rem() {
+        // bag_div: b == 0 traps DIV_ZERO first, then INT64_MIN / -1 OVERFLOW; C truncates toward zero.
+        x_ld(mut cb[..], mut g[..], 1, 3, nx_a(lw[..], ls[..], i, 1));
+        x_alurr(mut cb[..], mut g[..], 133, 1, 1);
+        nx_trap(mut cb[..], mut g[..], nm[..], mut fx[..], 4, rt_trap_div_zero());
+        x_ld(mut cb[..], mut g[..], 0, 3, a0);
+        if b == 0 {
+            let fine: i64 = x_new_label(mut g[..], mut fx[..]);
+            x_alui(mut cb[..], mut g[..], 7, 1, 0 - 1);
+            x_jcc(mut cb[..], mut g[..], mut fx[..], 5, fine);
+            x_imm64(mut cb[..], mut g[..], 2, 0 - 9223372036854775807 - 1);
+            x_alurr(mut cb[..], mut g[..], 57, 0, 2);
+            nx_trap(mut cb[..], mut g[..], nm[..], mut fx[..], 4, rt_trap_overflow());
+            x_place(g[..], mut fx[..], fine);
+            x_cqo(mut cb[..], mut g[..]);
+            x_f7(mut cb[..], mut g[..], 7, 1);  // idiv rcx
+        } else {
+            x_xor_eax(mut cb[..], mut g[..]);
+            x_mov(mut cb[..], mut g[..], 2, 0);  // rdx = 0
+            x_ld(mut cb[..], mut g[..], 0, 3, a0);
+            x_f7(mut cb[..], mut g[..], 6, 1);  // div rcx
+        }
+        if op == op_div() {
+            x_st(mut cb[..], mut g[..], 3, dst, 0);
+        } else {
+            x_st(mut cb[..], mut g[..], 3, dst, 2);
+        }
+        return 0;
+    }
+    x_ld(mut cb[..], mut g[..], 0, 3, a0);
+    let a1: i64 = nx_a(lw[..], ls[..], i, 1);
+    if b == 0 {  // bag_add, bag_sub, bag_mul: the exact result or OVERFLOW
+        if op == op_add() { x_alum(mut cb[..], mut g[..], 3, 0, 3, a1); }
+        if op == op_sub() { x_alum(mut cb[..], mut g[..], 43, 0, 3, a1); }
+        if op == op_mul() { x_imulm(mut cb[..], mut g[..], 0, 3, a1); }
+        nx_trap(mut cb[..], mut g[..], nm[..], mut fx[..], 0, rt_trap_overflow());
+        return x_st(mut cb[..], mut g[..], 3, dst, 0);
+    }
+    // Unsigned width n: operands are below 2^n; the 64-bit result is exact unless it carried.
+    if op == op_add() { x_alum(mut cb[..], mut g[..], 3, 0, 3, a1); }
+    if op == op_sub() { x_alum(mut cb[..], mut g[..], 43, 0, 3, a1); }
+    if op == op_mul() { x_f7m(mut cb[..], mut g[..], 4, 3, a1); }  // mul: rdx:rax
+    nx_trap(mut cb[..], mut g[..], nm[..], mut fx[..], 2, rt_trap_overflow());  // jb: a carry (add, mul) or a borrow (sub: b > a)
+    if b != 4 && op != op_sub() {
+        nx_max(mut cb[..], mut g[..], 1, b);
+        x_alurr(mut cb[..], mut g[..], 57, 0, 1);
+        nx_trap(mut cb[..], mut g[..], nm[..], mut fx[..], 7, rt_trap_overflow());
+    }
+    return x_st(mut cb[..], mut g[..], 3, dst, 0);
+}
+
+// r = 2^n - 1 for unsigned base b (emit_c.cpp c_max).
+fn nx_max(cb: []mut u8, g: []mut NG, r: i64, b: i64) -> i64 {
+    if b == 1 { return x_imm(mut cb[..], mut g[..], r, 255); }
+    if b == 2 { return x_imm(mut cb[..], mut g[..], r, 65535); }
+    if b == 3 { return x_imm64(mut cb[..], mut g[..], r, 4294967295); }
+    if b == 4 { return x_imm64(mut cb[..], mut g[..], r, 0 - 1); }
+    return x_imm64(mut cb[..], mut g[..], r, 9223372036854775807);
+}
+
+// bag_shl_N / bag_shr_N: a count >= n, or a 1 bit shifted out by <<, traps OVERFLOW.
+fn nx_shift(cb: []mut u8, g: []mut NG, nm: []i64, fx: []mut i64, lw: []i64, ls: []LState, i: Inst) -> i64 {
+    let b: i64 = it_base(nx_aty(lw[..], ls[..], i, 0));
+    let mut n: i64 = 64;
+    if b == 1 { n = 8; }
+    if b == 2 { n = 16; }
+    if b == 3 { n = 32; }
+    x_ld(mut cb[..], mut g[..], 1, 3, nx_a(lw[..], ls[..], i, 1));
+    x_alui(mut cb[..], mut g[..], 7, 1, n);
+    nx_trap(mut cb[..], mut g[..], nm[..], mut fx[..], 3, rt_trap_overflow());
+    x_ld(mut cb[..], mut g[..], 0, 3, nx_a(lw[..], ls[..], i, 0));
+    if i.op == op_shl() {
+        nx_max(mut cb[..], mut g[..], 2, b);
+        x_shcl(mut cb[..], mut g[..], 5, 2);       // rdx = max >> c
+        x_alurr(mut cb[..], mut g[..], 57, 0, 2);  // x > max >> c: a bit would be lost
+        nx_trap(mut cb[..], mut g[..], nm[..], mut fx[..], 7, rt_trap_overflow());
+        x_shcl(mut cb[..], mut g[..], 4, 0);
+    } else {
+        x_shcl(mut cb[..], mut g[..], 5, 0);
+    }
+    return x_st(mut cb[..], mut g[..], 3, nx_t(lw[..], ls[..], i.dst), 0);
+}
+
+// emit_c.cpp cast_c: bag_to_i64, bag_from_i64, bag_from_u64.
+fn nx_cast(cb: []mut u8, g: []mut NG, nm: []i64, fx: []mut i64, lw: []i64, ls: []LState, i: Inst) -> i64 {
+    let from: i64 = it_base(nx_aty(lw[..], ls[..], i, 0));
+    let to: i64 = it_base(i.ty);
+    x_ld(mut cb[..], mut g[..], 0, 3, nx_a(lw[..], ls[..], i, 0));
+    if from == 0 || to == 0 {
+        if from != to {  // i64 -> unsigned: v < 0 traps; unsigned -> i64: v > INT64_MAX traps
+            x_alurr(mut cb[..], mut g[..], 133, 0, 0);
+            nx_trap(mut cb[..], mut g[..], nm[..], mut fx[..], 8, rt_trap_overflow());
+        }
+    }
+    if to != 0 && to != 4 {
+        nx_max(mut cb[..], mut g[..], 1, to);
+        x_alurr(mut cb[..], mut g[..], 57, 0, 1);
+        nx_trap(mut cb[..], mut g[..], nm[..], mut fx[..], 7, rt_trap_overflow());
+    }
+    return x_st(mut cb[..], mut g[..], 3, nx_t(lw[..], ls[..], i.dst), 0);
+}
+
+fn nx_compare(cb: []mut u8, g: []mut NG, lw: []i64, ls: []LState, i: Inst) -> i64 {
+    let op: i64 = i.op;
+    let signed: bool = it_base(nx_aty(lw[..], ls[..], i, 0)) == 0;
+    let mut cc: i64 = 4;
+    if op == op_ne() { cc = 5; }
+    if op == op_lt() { if signed { cc = 12; } else { cc = 2; } }
+    if op == op_le() { if signed { cc = 14; } else { cc = 6; } }
+    if op == op_gt() { if signed { cc = 15; } else { cc = 7; } }
+    if op == op_ge() { if signed { cc = 13; } else { cc = 3; } }
+    x_ld(mut cb[..], mut g[..], 0, 3, nx_a(lw[..], ls[..], i, 0));
+    x_alum(mut cb[..], mut g[..], 59, 0, 3, nx_a(lw[..], ls[..], i, 1));
+    x_setcc(mut cb[..], mut g[..], cc);
+    return x_st(mut cb[..], mut g[..], 3, nx_t(lw[..], ls[..], i.dst), 0);
+}
+
+// Call (emit_c.cpp: dst = bag_fn_N(args..., &err)).
+fn nx_call(cb: []mut u8, g: []mut NG, nm: []i64, fx: []mut i64, sy: []Sym, lw: []i64, ls: []LState, i: Inst) -> i64 {
+    x_ripld(mut cb[..], mut g[..], 8, nx_bss(g[..], bss_ftop()));  // r8 = the callee's frame
+    let mut off: i64 = 0;
+    let mut a: i64 = 0;
+    while a < i.na {
+        let aty: i64 = nx_aty(lw[..], ls[..], i, a);
+        let c: i64 = nx_cell(nm[..], g[..], aty);
+        nx_copy(mut cb[..], mut g[..], 8, off, 3, nx_a(lw[..], ls[..], i, a), c);
+        // Embedded: the callee owns a moved buffer now, and frees it if it unwinds.
+        if g[0].embed && it_own(aty) { nx_clear16(mut cb[..], mut g[..], nx_a(lw[..], ls[..], i, a)); }
+        off = off + c;
+        a = a + 1;
+    }
+    x_call_va(mut cb[..], mut g[..], g[0].text_va + nm[sy[i.callee].index]);
+    nx_status_check(mut cb[..], mut g[..], mut fx[..]);
+    if i.dst2 >= 0 {
+        x_st(mut cb[..], mut g[..], 3, nx_t(lw[..], ls[..], i.dst2), 1);
+    }
+    if i.dst < 0 { return 0; }
+    let t: i64 = temp_ty(lw[..], ls[..], i.dst);
+    let d: i64 = nx_t(lw[..], ls[..], i.dst);
+    if it_slice(t) || it_own(t) {
+        x_st(mut cb[..], mut g[..], 3, d, 0);
+        return x_st(mut cb[..], mut g[..], 3, d + 8, 2);
+    }
+    if it_base(t) != 7 {
+        return x_st(mut cb[..], mut g[..], 3, d, 0);
+    }
+    // A struct, at [rax]: the value is never read after a failure (ADR-0016 D6), so it is not copied then.
+    let skip: i64 = x_new_label(mut g[..], mut fx[..]);
+    if i.dst2 >= 0 {
+        x_alurr(mut cb[..], mut g[..], 133, 1, 1);
+        x_jcc(mut cb[..], mut g[..], mut fx[..], 5, skip);
+    }
+    x_mov(mut cb[..], mut g[..], 2, 0);
+    nx_copy(mut cb[..], mut g[..], 3, d, 2, 0, nx_esize(nm[..], g[..], t));
+    x_place(g[..], mut fx[..], skip);
+    return 0;
+}
+
+// Ret and Fail.
+fn nx_return(cb: []mut u8, g: []mut NG, fx: []mut i64, lw: []i64, ls: []LState, i: Inst) -> i64 {
+    let a0: i64 = nx_a(lw[..], ls[..], i, 0);
+    let t: i64 = g[0].ret_ty;
+    if i.op == op_fail() {  // the error in rcx; the value is never read (a zero)
+        x_ld(mut cb[..], mut g[..], 1, 3, a0);
+        x_xor_eax(mut cb[..], mut g[..]);
+        x_mov(mut cb[..], mut g[..], 2, 0);
+        return nx_leave(mut cb[..], mut g[..], mut fx[..]);
+    }
+    if it_slice(t) || it_own(t) {
+        x_ld(mut cb[..], mut g[..], 0, 3, a0);
+        x_ld(mut cb[..], mut g[..], 2, 3, a0 + 8);
+    } else if it_base(t) == 7 {
+        x_lea(mut cb[..], mut g[..], 0, 3, a0);
+    } else {
+        x_ld(mut cb[..], mut g[..], 0, 3, a0);
+    }
+    if g[0].fallible {
+        x_imm(mut cb[..], mut g[..], 1, 0);
+    }
+    return nx_leave(mut cb[..], mut g[..], mut fx[..]);
+}
+
+// A return. An embedded function has one epilogue, after its blocks (nx_landing_pads), so its
+// unwind description is three linear intervals: entry, body (rbx pushed), entry again.
+fn nx_leave(cb: []mut u8, g: []mut NG, fx: []mut i64) -> i64 {
+    if g[0].embed { return x_jmp(mut cb[..], mut g[..], mut fx[..], g[0].lt0 + nx_lp_epilogue()); }
+    return nx_epilogue(mut cb[..], mut g[..]);
+}
+
+// Slice (emit_c.cpp e_slice: bag_range traps BOUNDS unless 0 <= lo <= hi <= n).
+fn nx_slice(cb: []mut u8, g: []mut NG, nm: []i64, fx: []mut i64, sl: []Slot, lw: []i64, ls: []LState, i: Inst) -> i64 {
+    let s: i64 = i.slot;
+    let d: i64 = nx_t(lw[..], ls[..], i.dst);
+    if sl[s].array {
+        x_lea(mut cb[..], mut g[..], 1, 3, sl[s].pidx);
+        x_imm(mut cb[..], mut g[..], 2, sl[s].alen);
+    } else {
+        x_ld(mut cb[..], mut g[..], 1, 3, sl[s].pidx);
+        x_ld(mut cb[..], mut g[..], 2, 3, sl[s].pidx + 8);
+    }
+    if i.na > 0 {
+        x_ld(mut cb[..], mut g[..], 0, 3, nx_a(lw[..], ls[..], i, 0));
+        x_ld(mut cb[..], mut g[..], 8, 3, nx_a(lw[..], ls[..], i, 1));
+        x_alurr(mut cb[..], mut g[..], 133, 0, 0);
+        nx_trap(mut cb[..], mut g[..], nm[..], mut fx[..], 8, rt_trap_bounds());   // lo < 0
+        x_alurr(mut cb[..], mut g[..], 57, 0, 8);
+        nx_trap(mut cb[..], mut g[..], nm[..], mut fx[..], 15, rt_trap_bounds());  // lo > hi
+        x_alurr(mut cb[..], mut g[..], 57, 8, 2);
+        nx_trap(mut cb[..], mut g[..], nm[..], mut fx[..], 15, rt_trap_bounds());  // hi > n
+        x_alurr(mut cb[..], mut g[..], 41, 8, 0);     // n = hi - lo
+        x_mov(mut cb[..], mut g[..], 2, 8);
+        let es: i64 = nx_esize(nm[..], g[..], it_elem(sl[s].ty));
+        if es != 1 { x_imuli(mut cb[..], mut g[..], 0, 0, es); }
+        x_alurr(mut cb[..], mut g[..], 1, 1, 0);
+    }
+    x_st(mut cb[..], mut g[..], 3, d, 1);
+    return x_st(mut cb[..], mut g[..], 3, d + 8, 2);
+}
+
+// Alloc (emit_c.cpp e_alloc; B3-02 §6.2): the elements are written only after the allocation succeeded.
+fn nx_alloc(cb: []mut u8, g: []mut NG, nm: []i64, fx: []mut i64, lw: []i64, ls: []LState, i: Inst) -> i64 {
+    let elem: i64 = it_elem(i.ty);
+    let d: i64 = nx_t(lw[..], ls[..], i.dst);
+    let e: i64 = nx_t(lw[..], ls[..], i.dst2);
+    let n: i64 = nx_a(lw[..], ls[..], i, 1);
+    let failed_l: i64 = x_new_label(mut g[..], mut fx[..]);
+    let end_l: i64 = x_new_label(mut g[..], mut fx[..]);
+    x_ld(mut cb[..], mut g[..], 7, 3, n);
+    x_imm(mut cb[..], mut g[..], 6, nx_esize(nm[..], g[..], elem));
+    x_call_va(mut cb[..], mut g[..], nx_rt(nm[..], g[..], rt_alloc()));  // traps BOUNDS for n < 0
+    nx_status_check(mut cb[..], mut g[..], mut fx[..]);  // embedded: BOUNDS, or a host commit failure
+    x_alurr(mut cb[..], mut g[..], 133, 0, 0);
+    x_jcc(mut cb[..], mut g[..], mut fx[..], 4, failed_l);
+    x_st(mut cb[..], mut g[..], 3, d, 0);
+    x_ld(mut cb[..], mut g[..], 8, 3, n);
+    x_st(mut cb[..], mut g[..], 3, d + 8, 8);
+    x_mov(mut cb[..], mut g[..], 2, 0);
+    nx_fill(mut cb[..], mut g[..], nm[..], mut fx[..], elem, nx_a(lw[..], ls[..], i, 0));
+    x_imm(mut cb[..], mut g[..], 0, 0);
+    x_st(mut cb[..], mut g[..], 3, e, 0);
+    x_jmp(mut cb[..], mut g[..], mut fx[..], end_l);
+    x_place(g[..], mut fx[..], failed_l);  // Alloc.EXHAUSTED: an empty owner, err 1
+    nx_clear16(mut cb[..], mut g[..], d);
+    x_imm(mut cb[..], mut g[..], 0, 1);
+    x_st(mut cb[..], mut g[..], 3, e, 0);
+    x_place(g[..], mut fx[..], end_l);
+    return 0;
+}
+
+// The byte offset of a field path (StoreField, IndexStoreField) from a value of type t; the field's type in out[0].
+fn nx_path(nm: []i64, g: []NG, lw: []i64, ls: []LState, i: Inst, t0: i64, out: []mut i64) -> i64 {
+    let mut t: i64 = t0;
+    let mut off: i64 = 0;
+    let mut q: i64 = 0;
+    while q < i.nq {
+        let k: i64 = lw[ls[0].p0 + i.q0 + q];
+        off = off + nx_field_off(nm[..], g[..], it_sid(t), k);
+        t = nx_field_ty(nm[..], g[..], it_sid(t), k);
+        q = q + 1;
+    }
+    out[0] = t;
+    return off;
+}
+
+// Load, Store, Len, Take, Drop, ArrayFill, ArraySet (emit_c.cpp e_slot_op).
+fn nx_slot_op(cb: []mut u8, g: []mut NG, nm: []i64, fx: []mut i64, sl: []Slot, lw: []i64, ls: []LState, i: Inst) -> i64 {
+    let op: i64 = i.op;
+    let s: i64 = i.slot;
+    let so: i64 = sl[s].pidx;
+    if op == op_load() || op == op_take() {
+        nx_copy(mut cb[..], mut g[..], 3, nx_t(lw[..], ls[..], i.dst), 3, so, nx_cell(nm[..], g[..], sl[s].ty));
+        if op == op_take() { nx_clear16(mut cb[..], mut g[..], so); }  // a move leaves the slot empty
+        return 0;
+    }
+    if op == op_store() {
+        let a0: i64 = nx_a(lw[..], ls[..], i, 0);
+        nx_copy(mut cb[..], mut g[..], 3, so, 3, a0, nx_cell(nm[..], g[..], sl[s].ty));
+        // Embedded: the slot owns the buffer now; the unwind pad must not free it twice.
+        if g[0].embed && it_own(sl[s].ty) { return nx_clear16(mut cb[..], mut g[..], a0); }
+        return 0;
+    }
+    if op == op_len() {
+        if sl[s].array {
+            x_imm(mut cb[..], mut g[..], 0, sl[s].alen);
+        } else {
+            x_ld(mut cb[..], mut g[..], 0, 3, so + 8);
+        }
+        return x_st(mut cb[..], mut g[..], 3, nx_t(lw[..], ls[..], i.dst), 0);
+    }
+    if op == op_drop() {  // releasing an empty slot does nothing (the runtime ignores a null pointer)
+        x_ld(mut cb[..], mut g[..], 7, 3, so);
+        x_call_va(mut cb[..], mut g[..], nx_rt(nm[..], g[..], rt_free()));
+        return nx_clear16(mut cb[..], mut g[..], so);
+    }
+    if op == op_array_fill() {
+        let esize: i64 = nx_esize(nm[..], g[..], sl[s].ty);
+        let mut count: i64 = sl[s].alen;
+        let mut start: i64 = 0;
+        if i.imm > 0 {
+            count = i.imm;
+            start = i.uimm as i64;
+        }
+        x_lea(mut cb[..], mut g[..], 2, 3, so + start * esize);
+        x_imm(mut cb[..], mut g[..], 8, count);
+        return nx_fill(mut cb[..], mut g[..], nm[..], mut fx[..], sl[s].ty, nx_a(lw[..], ls[..], i, 0));
+    }
+    if op == op_array_data() {
+        let esize: i64 = nx_esize(nm[..], g[..], sl[s].ty);
+        return nx_array_data(mut cb[..], mut g[..], lw[..], ls[0].p0 + i.q0, i.nq,
+                             so + (i.uimm as i64) * esize, esize);
+    }
+    // ArraySet: element uimm of the array.
+    let k: i64 = i.uimm as i64;
+    return nx_put(mut cb[..], mut g[..], nm[..], sl[s].ty, 3, so + k * nx_esize(nm[..], g[..], sl[s].ty),
+                  nx_a(lw[..], ls[..], i, 0));
+}
+
+// Pack adjacent elements into complete eight-byte stores when possible.
+fn nx_array_data(cb: []mut u8, g: []mut NG, lw: []i64, at: i64, n: i64, dst: i64, width: i64) -> i64 {
+    let per_word: i64 = 8 / width;
+    let mut k: i64 = 0;
+    while n - k >= per_word {
+        let mut word: u64 = unsigned_bits(lw[at + k]);
+        let mut p: i64 = 1;
+        while p < per_word {
+            word = word | (unsigned_bits(lw[at + k + p]) << ((8 * width * p) as u32));
+            p = p + 1;
+        }
+        x_immu(mut cb[..], mut g[..], 0, word);
+        x_st(mut cb[..], mut g[..], 3, dst + width * k, 0);
+        k = k + per_word;
+    }
+    while k < n {
+        x_immu(mut cb[..], mut g[..], 0, unsigned_bits(lw[at + k]));
+        x_stw(mut cb[..], mut g[..], width, 3, dst + width * k, 0);
+        k = k + 1;
+    }
+    return 0;
+}
+
+// One instruction. Returns 0, or 1 for an operation this backend does not implement.
+fn nx_inst(source: []u8, sy: []Sym, ins: []PInst, sl: []Slot, lw: []i64, ls: []LState, ek: []i64, es: []EState, nm: []i64,
+           cb: []mut u8, g: []mut NG, fx: []mut i64, k: i64) -> i64 {
+    let i: Inst = unpack_inst(ins[k]);
+    let op: i64 = i.op;
+    if op == op_load() || op == op_store() || op == op_len() || op == op_take() || op == op_drop() ||
+       op == op_array_fill() || op == op_array_set() || op == op_array_data() {
+        return nx_slot_op(mut cb[..], mut g[..], nm[..], mut fx[..], sl[..], lw[..], ls[..], i);
+    }
+    if op >= op_size_add() && op <= op_size_sat() {
+        return nx_size(mut cb[..], mut g[..], nm[..], mut fx[..], lw[..], ls[..], i);
+    }
+    if op == op_add() || op == op_sub() || op == op_mul() || op == op_div() || op == op_rem() {
+        return nx_arith(mut cb[..], mut g[..], nm[..], mut fx[..], lw[..], ls[..], i);
+    }
+    if op >= op_lt() && op <= op_ne() {
+        return nx_compare(mut cb[..], mut g[..], lw[..], ls[..], i);
+    }
+    if op == op_shl() || op == op_shr() {
+        return nx_shift(mut cb[..], mut g[..], nm[..], mut fx[..], lw[..], ls[..], i);
+    }
+    if op == op_cast() {
+        return nx_cast(mut cb[..], mut g[..], nm[..], mut fx[..], lw[..], ls[..], i);
+    }
+    if op == op_call() {
+        return nx_call(mut cb[..], mut g[..], nm[..], mut fx[..], sy[..], lw[..], ls[..], i);
+    }
+    if op == op_ret() || op == op_fail() {
+        return nx_return(mut cb[..], mut g[..], mut fx[..], lw[..], ls[..], i);
+    }
+    if op == op_slice() {
+        return nx_slice(mut cb[..], mut g[..], nm[..], mut fx[..], sl[..], lw[..], ls[..], i);
+    }
+    if op == op_alloc() {
+        return nx_alloc(mut cb[..], mut g[..], nm[..], mut fx[..], lw[..], ls[..], i);
+    }
+    if op == op_jmp() {
+        return x_jmp(mut cb[..], mut g[..], mut fx[..], i.target);
+    }
+    if op == op_br() {
+        x_ld(mut cb[..], mut g[..], 0, 3, nx_a(lw[..], ls[..], i, 0));
+        x_alurr(mut cb[..], mut g[..], 133, 0, 0);
+        x_jcc(mut cb[..], mut g[..], mut fx[..], 5, i.target);
+        return x_jmp(mut cb[..], mut g[..], mut fx[..], i.target2);
+    }
+    if op == op_match() {
+        return nx_match(mut cb[..], mut g[..], mut fx[..], lw[..], ls[..], i);
+    }
+    if op == op_index_store() || op == op_store_field() || op == op_index_store_field() {
+        let mut ft: [1]i64 = [0];
+        let mut off: i64 = 0;
+        let mut base: i64 = 2;
+        if op == op_store_field() {
+            base = 3;
+            off = sl[i.slot].pidx + nx_path(nm[..], g[..], lw[..], ls[..], i, sl[i.slot].ty, mut ft[..]);
+        } else {
+            nx_elem_addr(mut cb[..], mut g[..], nm[..], mut fx[..], sl[..], i.slot, nx_a(lw[..], ls[..], i, 0));
+            off = nx_path(nm[..], g[..], lw[..], ls[..], i, it_elem(sl[i.slot].ty), mut ft[..]);
+        }
+        return nx_put(mut cb[..], mut g[..], nm[..], ft[0], base, off, nx_a(lw[..], ls[..], i, i.na - 1));
+    }
+    let d: i64 = nx_t(lw[..], ls[..], i.dst);
+    if op == op_const_i64() {
+        x_imm(mut cb[..], mut g[..], 0, i.imm);
+    } else if op == op_const_bool() {
+        if i.imm != 0 { x_imm(mut cb[..], mut g[..], 0, 1); } else { x_imm(mut cb[..], mut g[..], 0, 0); }
+    } else if op == op_const_u() || op == op_const_err() {
+        x_immu(mut cb[..], mut g[..], 0, i.uimm);
+    } else if op == op_neg() {  // bag_neg: INT64_MIN traps
+        x_ld(mut cb[..], mut g[..], 0, 3, nx_a(lw[..], ls[..], i, 0));
+        x_f7(mut cb[..], mut g[..], 3, 0);
+        nx_trap(mut cb[..], mut g[..], nm[..], mut fx[..], 0, rt_trap_overflow());
+    } else if op == op_not() {
+        x_ld(mut cb[..], mut g[..], 0, 3, nx_a(lw[..], ls[..], i, 0));
+        x_alui(mut cb[..], mut g[..], 6, 0, 1);
+    } else if op == op_bitnot() {  // (2^n - 1) - x
+        nx_max(mut cb[..], mut g[..], 0, it_base(nx_aty(lw[..], ls[..], i, 0)));
+        x_alum(mut cb[..], mut g[..], 43, 0, 3, nx_a(lw[..], ls[..], i, 0));
+    } else if op == op_and() || op == op_or() || op == op_xor() {
+        x_ld(mut cb[..], mut g[..], 0, 3, nx_a(lw[..], ls[..], i, 0));
+        let mut alu: i64 = 35;
+        if op == op_or() { alu = 11; }
+        if op == op_xor() { alu = 51; }
+        x_alum(mut cb[..], mut g[..], alu, 0, 3, nx_a(lw[..], ls[..], i, 1));
+    } else if op == op_iserr() {
+        x_ld(mut cb[..], mut g[..], 0, 3, nx_a(lw[..], ls[..], i, 0));
+        x_alurr(mut cb[..], mut g[..], 133, 0, 0);
+        x_setcc(mut cb[..], mut g[..], 5);
+    } else if op == op_index_load() {
+        nx_elem_addr(mut cb[..], mut g[..], nm[..], mut fx[..], sl[..], i.slot, nx_a(lw[..], ls[..], i, 0));
+        return nx_get(mut cb[..], mut g[..], nm[..], it_elem(sl[i.slot].ty), 2, 0, d);
+    } else if op == op_struct_new() {  // ADR-0024 D2: the fields from the operands, in declaration order
+        let sid: i64 = it_sid(i.ty);
+        let mut a: i64 = 0;
+        while a < i.na {
+            nx_put(mut cb[..], mut g[..], nm[..], nx_field_ty(nm[..], g[..], sid, a), 3, d + nx_field_off(nm[..], g[..], sid, a),
+                   nx_a(lw[..], ls[..], i, a));
+            a = a + 1;
+        }
+        return 0;
+    } else if op == op_field() {
+        let sid: i64 = it_sid(nx_aty(lw[..], ls[..], i, 0));
+        let fk: i64 = i.uimm as i64;
+        return nx_get(mut cb[..], mut g[..], nm[..], nx_field_ty(nm[..], g[..], sid, fk), 3,
+                      nx_a(lw[..], ls[..], i, 0) + nx_field_off(nm[..], g[..], sid, fk), d);
+    } else if op == op_const_str() {  // B8-CORE §7.4: a view of read-only data
+        let n: i64 = ek[str_find(source[..], ek[..], es[..], i.str) + 1];
+        x_riplea(mut cb[..], mut g[..], 0, g[0].rdata_va + nm[g[0].so0 + n]);
+        x_st(mut cb[..], mut g[..], 3, d, 0);
+        x_imm(mut cb[..], mut g[..], 0, str_len(source[..], i.str));
+        return x_st(mut cb[..], mut g[..], 3, d + 8, 0);
+    } else if op == op_io() && g[0].embed {  // B5 F007: a library never touches the host's streams
+        return 1;
+    } else if op == op_io() && i.callee >= 4 {  // B8-CORE §4.9: host primitive, operands flattened (64-nsys.bag)
+        let mut sr: i64 = 0;
+        let mut sk: i64 = 0;
+        while sk < i.na {
+            let soff: i64 = nx_a(lw[..], ls[..], i, sk);
+            x_ld(mut cb[..], mut g[..], sx_argreg(sr), 3, soff);
+            sr = sr + 1;
+            if it_slice(nx_aty(lw[..], ls[..], i, sk)) {
+                x_ld(mut cb[..], mut g[..], sx_argreg(sr), 3, soff + 8);
+                sr = sr + 1;
+            }
+            sk = sk + 1;
+        }
+        x_call_va(mut cb[..], mut g[..], nx_rt(nm[..], g[..], rt_sys(i.callee - 4)));
+    } else if op == op_io() {  // emit_c.cpp: callee 1 read_stdin, 3 write_stderr, else write_stdout
+        let a0: i64 = nx_a(lw[..], ls[..], i, 0);
+        x_ld(mut cb[..], mut g[..], 7, 3, a0);
+        x_ld(mut cb[..], mut g[..], 6, 3, a0 + 8);
+        let mut entry: i64 = rt_write_out();
+        if i.callee == 1 { entry = rt_read(); }
+        if i.callee == 3 { entry = rt_write_err(); }
+        x_call_va(mut cb[..], mut g[..], nx_rt(nm[..], g[..], entry));
+    } else if op == op_call_foreign() {
+        return nx_import_c(mut cb[..], mut g[..], mut fx[..], nm[..], sy[..], lw[..], ls[..], i);
+    } else {
+        return 1;
+    }
+    return x_st(mut cb[..], mut g[..], 3, d, 0);
+}
+
+// The whole function: prologue, then the blocks in order (block b is label b).
+// Returns 0, 1 for an unsupported operation, or 2 for an unresolved label.
+// Compare the original value for every case. Unsigned (value - low) <=
+// (high - low) tests a closed interval even when value is below low.
+fn nx_match(cb: []mut u8, g: []mut NG, fx: []mut i64, lw: []i64, ls: []LState, i: Inst) -> i64 {
+    x_ld(mut cb[..], mut g[..], 0, 3, nx_a(lw[..], ls[..], i, 0));
+    let mut k: i64 = 0;
+    while k < i.nq {
+        let at: i64 = ls[0].p0 + i.q0 + 3 * k;
+        let lo: u64 = match_low(lw[..], at);
+        let hi: u64 = match_high(lw[..], at);
+        let target: i64 = lw[at + 2];
+        if lo == hi {
+            nx_match_cmp(mut cb[..], mut g[..], 0, lo);
+            x_jcc(mut cb[..], mut g[..], mut fx[..], 4, target);
+        } else {
+            x_mov(mut cb[..], mut g[..], 1, 0);
+            if lo <= 2147483647 {
+                x_alui(mut cb[..], mut g[..], 5, 1, lo as i64);
+            } else {
+                x_immu(mut cb[..], mut g[..], 2, lo);
+                x_alurr(mut cb[..], mut g[..], 41, 1, 2);
+            }
+            nx_match_cmp(mut cb[..], mut g[..], 1, hi - lo);
+            x_jcc(mut cb[..], mut g[..], mut fx[..], 6, target);
+        }
+        k = k + 1;
+    }
+    return x_jmp(mut cb[..], mut g[..], mut fx[..], i.target);
+}
+
+fn nx_match_cmp(cb: []mut u8, g: []mut NG, reg: i64, value: u64) -> i64 {
+    if value <= 2147483647 {
+        return x_alui(mut cb[..], mut g[..], 7, reg, value as i64);
+    }
+    x_immu(mut cb[..], mut g[..], 2, value);
+    return x_alurr(mut cb[..], mut g[..], 57, reg, 2);
+}
+
+fn nx_function(source: []u8, sy: []Sym, ins: []PInst, bl: []IBlock, sl: []Slot, lw: []i64, ls: []LState, ek: []i64,
+               es: []EState, nm: []i64, cb: []mut u8, g: []mut NG, fx: []mut i64, va: i64) -> i64 {
+    if g[0].embed {  // the landing pads, the epilogue, then one thunk label per foreign call
+        x_begin(mut g[..], mut fx[..], va, ls[0].nblock + nx_lp_count() + nx_foreign_calls(ins[..], bl[..], ls[..]));
+        g[0].lt0 = ls[0].nblock;
+        g[0].fcall = 0;
+    } else {
+        x_begin(mut g[..], mut fx[..], va, ls[0].nblock);
+    }
+    nx_prologue(mut cb[..], mut g[..], nm[..], mut fx[..]);
+    let mut b: i64 = 0;
+    while b < ls[0].nblock {
+        x_place(g[..], mut fx[..], b);
+        let mut k: i64 = bl[b].first;
+        while k >= 0 {
+            if nx_inst(source[..], sy[..], ins[..], sl[..], lw[..], ls[..], ek[..], es[..], nm[..], mut cb[..], mut g[..],
+                       mut fx[..], k) != 0 {
+                return 1;
+            }
+            k = inst_next(ins[k]);
+        }
+        b = b + 1;
+    }
+    if g[0].embed {
+        nx_landing_pads(mut cb[..], mut g[..], nm[..], mut fx[..], sl[..], lw[..], ls[..]);
+        // The import thunks, after the function's unwind extent, in the body's call order.
+        g[0].fcall = 0;
+        let mut tb: i64 = 0;
+        while tb < ls[0].nblock {
+            let mut tk: i64 = bl[tb].first;
+            while tk >= 0 {
+                if inst_op(ins[tk]) == op_call_foreign() {
+                    if nx_import_part(mut cb[..], mut g[..], mut fx[..], nm[..], sy[..], lw[..], ls[..], unpack_inst(ins[tk]), 2) != 0 {
+                        return 1;
+                    }
+                }
+                tk = inst_next(ins[tk]);
+            }
+            tb = tb + 1;
+        }
+    }
+    if x_patch(mut cb[..], g[..], fx[..]) != 0 { return 2; }
+    return 0;
+}
+
+fn nx_foreign_calls(ins: []PInst, bl: []IBlock, ls: []LState) -> i64 {
+    let mut n: i64 = 0;
+    let mut b: i64 = 0;
+    while b < ls[0].nblock {
+        let mut k: i64 = bl[b].first;
+        while k >= 0 {
+            if inst_op(ins[k]) == op_call_foreign() { n = n + 1; }
+            k = inst_next(ins[k]);
+        }
+        b = b + 1;
+    }
+    return n;
+}
+
+// Releases owner slot or temporary cells of this activation (base register `base`): each
+// live buffer once, then the cell is emptied. rt_free ignores an empty (null) owner.
+fn nx_free_owners(cb: []mut u8, g: []mut NG, nm: []i64, sl: []Slot, lw: []i64, ls: []LState, base: i64, params_only: bool) -> i64 {
+    let mut s: i64 = 0;
+    let mut nslot: i64 = ls[0].nslot;
+    if params_only { nslot = ls[0].nparams; }
+    while s < nslot {
+        if it_own(sl[s].ty) && !sl[s].array {
+            x_ld(mut cb[..], mut g[..], 7, base, sl[s].pidx);
+            x_call_va(mut cb[..], mut g[..], nx_rt(nm[..], g[..], rt_free()));
+            x_xor_eax(mut cb[..], mut g[..]);
+            x_st(mut cb[..], mut g[..], base, sl[s].pidx, 0);
+            x_st(mut cb[..], mut g[..], base, sl[s].pidx + 8, 0);
+        }
+        s = s + 1;
+    }
+    if params_only { return 0; }
+    let mut t: i64 = 0;
+    while t < ls[0].ntemp {
+        if it_own(temp_ty(lw[..], ls[..], t)) {
+            let off: i64 = nx_t(lw[..], ls[..], t);
+            if off >= 0 {
+                x_ld(mut cb[..], mut g[..], 7, base, off);
+                x_call_va(mut cb[..], mut g[..], nx_rt(nm[..], g[..], rt_free()));
+                x_xor_eax(mut cb[..], mut g[..]);
+                x_st(mut cb[..], mut g[..], base, off, 0);
+                x_st(mut cb[..], mut g[..], base, off + 8, 0);
+            }
+        }
+        t = t + 1;
+    }
+    return 0;
+}
+
+// The embedded landing pads and the one epilogue (labels lt0 + nx_lp_*). Layout:
+// [blocks and trap pads: body][epilogue up to `ret`][stack-limit pad: entry state].
+// In object mode the function's unwind extent is recorded (kind 7): start, end, and
+// (ret - start) * 256 + the prologue's length.
+fn nx_landing_pads(cb: []mut u8, g: []mut NG, nm: []i64, fx: []mut i64, sl: []Slot, lw: []i64, ls: []LState) -> i64 {
+    let l0: i64 = g[0].lt0;
+    let st: i64 = nx_ds(g[..], ds_trap_status());
+    let unwind: i64 = l0 + nx_lp_unwind();
+    x_place(g[..], mut fx[..], l0 + nx_lp_overflow());
+    nx_rip_st_imm(mut cb[..], mut g[..], st, 2);  // BAG_E_OVERFLOW
+    x_jmp(mut cb[..], mut g[..], mut fx[..], unwind);
+    x_place(g[..], mut fx[..], l0 + nx_lp_div_zero());
+    nx_rip_st_imm(mut cb[..], mut g[..], st, 3);  // BAG_E_DIV_ZERO
+    x_jmp(mut cb[..], mut g[..], mut fx[..], unwind);
+    x_place(g[..], mut fx[..], l0 + nx_lp_bounds());
+    nx_rip_st_imm(mut cb[..], mut g[..], st, 4);  // BAG_E_BOUNDS
+    x_jmp(mut cb[..], mut g[..], mut fx[..], unwind);
+    x_place(g[..], mut fx[..], l0 + nx_lp_invalid_foreign());
+    nx_rip_st_imm(mut cb[..], mut g[..], st, 7);  // BAG_E_INVALID_FOREIGN_VALUE
+    x_jmp(mut cb[..], mut g[..], mut fx[..], unwind);
+    x_place(g[..], mut fx[..], l0 + nx_lp_resource());
+    nx_rip_st_imm(mut cb[..], mut g[..], st, 1);  // BAG_E_RESOURCE
+    // Every owner of this activation, then the epilogue.
+    x_place(g[..], mut fx[..], unwind);
+    nx_free_owners(mut cb[..], mut g[..], nm[..], sl[..], lw[..], ls[..], 3, false);
+    x_jmp(mut cb[..], mut g[..], mut fx[..], l0 + nx_lp_epilogue());
+    // The frame could not be committed: rbx is the unclaimed frame, the caller's rbx is pushed.
+    x_place(g[..], mut fx[..], l0 + nx_lp_frame_fail());
+    nx_free_owners(mut cb[..], mut g[..], nm[..], sl[..], lw[..], ls[..], 3, true);
+    nx_rip_st_imm(mut cb[..], mut g[..], st, 1);  // BAG_E_RESOURCE
+    // The epilogue: release the frame (ftop = rbx), the depth, then the canonical `pop rbx; ret`.
+    x_place(g[..], mut fx[..], l0 + nx_lp_epilogue());
+    x_ripst(mut cb[..], mut g[..], nx_bss(g[..], bss_ftop()), 3);
+    x_place(g[..], mut fx[..], l0 + nx_lp_release());
+    x_ripinc(mut cb[..], mut g[..], 1, nx_bss(g[..], bss_depth()));
+    x_pop(mut cb[..], mut g[..], 3);
+    let ret_at: i64 = g[0].pos;
+    x_ret(mut cb[..], mut g[..]);
+    // The depth check failed before the prologue's push: entry state. The moved owned
+    // parameters are at [ftop]; rt_free keeps nothing but rbx, so reload ftop for each.
+    x_place(g[..], mut fx[..], l0 + nx_lp_stack());
+    let mut s: i64 = 0;
+    while s < ls[0].nparams {
+        if it_own(sl[s].ty) && !sl[s].array {
+            x_ripld(mut cb[..], mut g[..], 7, nx_bss(g[..], bss_ftop()));
+            x_ld(mut cb[..], mut g[..], 7, 7, sl[s].pidx);
+            x_call_va(mut cb[..], mut g[..], nx_rt(nm[..], g[..], rt_free()));
+            x_ripld(mut cb[..], mut g[..], 1, nx_bss(g[..], bss_ftop()));
+            x_xor_eax(mut cb[..], mut g[..]);
+            x_st(mut cb[..], mut g[..], 1, sl[s].pidx, 0);
+            x_st(mut cb[..], mut g[..], 1, sl[s].pidx + 8, 0);
+        }
+        s = s + 1;
+    }
+    x_ripinc(mut cb[..], mut g[..], 1, nx_bss(g[..], bss_depth()));
+    nx_rip_st_imm(mut cb[..], mut g[..], st, 5);  // BAG_E_STACK_LIMIT
+    x_ret(mut cb[..], mut g[..]);
+    if g[0].rec_rel {
+        if ret_at >= 8388608 { g[0].obj_err = true; }
+        if g[0].pro_end > 255 { g[0].obj_err = true; }
+        x_rec_rel(mut cb[..], mut g[..], 0, 7, g[0].pos, 256 * ret_at + g[0].pro_end);
+    }
+    return 0;
+}
+
+

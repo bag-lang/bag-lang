@@ -1,0 +1,12 @@
+// case: b8-022
+// expect: return 95
+// spec: B8-CORE §3.2, §7.2
+// ---
+struct In { v: i64 }
+struct Out { a: In, b: In }
+fn main() -> i64 {
+    let mut o = Out { a: In { v: 1 }, b: In { v: 2 } };
+    o.a.v = 9;
+    o.b = In { v: 5 };
+    return o.a.v * 10 + o.b.v;
+}

@@ -1,0 +1,6 @@
+// case: b8-041
+// expect: reject T003
+// spec: B8-CORE §4.5
+// ---
+enum K { A, B }
+fn main() -> i64 { if K.A < K.B { return 1; } return 0; }

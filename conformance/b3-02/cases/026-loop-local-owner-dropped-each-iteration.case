@@ -1,0 +1,17 @@
+// case: b302-026
+// expect: return 100000000
+// spec: B3-02 §6.3
+// why: 100 iterations x 1 MB each, dropped at the end of every iteration
+// ---
+fn body() -> i64 ! Alloc {
+    let mut t = 0;
+    for i in 0..100 {
+        let b: own []u8 = try alloc [1; 1000000];
+        t = t + len(b);
+    }
+    return t;
+}
+fn main() -> i64 {
+    let r = body() else e { return 0 - (e as i64); }
+    return r;
+}

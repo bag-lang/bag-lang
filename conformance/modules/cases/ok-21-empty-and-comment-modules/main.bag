@@ -1,0 +1,3 @@
+use empty;
+use note;
+fn main() -> i64 { return 3; }

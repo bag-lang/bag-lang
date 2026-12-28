@@ -1,0 +1,10 @@
+// case: b10-general-cast-size-to-i64-past
+// expect: trap OVERFLOW
+// profile: general
+// spec: proposed ADR-0026; docs/spec/B10-GENERAL.md
+// why: fixed-width types keep their checked meaning
+// ---
+fn main() -> i64 {
+    let a: size = 9223372036854775808;
+    return a as i64;
+}

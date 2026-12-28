@@ -1,0 +1,35 @@
+// Executable example 2: VecI64, heapsort, binary search, and MapI64 frequency counting.
+// Build: bagc build examples/stdlib/02_collections_algo.bag -o 02_collections_algo --module-path lib
+
+use std::algo;
+use std::collections;
+use std::io;
+
+fn main() -> i64 {
+    let mut vals: [6]i64 = [42, 7, 42, -3, 19, 7];
+    let _n: i64 = algo::sort_i64(mut vals[..]);
+    let idx: i64 = algo::binary_search_i64(vals[..], 19);
+
+    let mut entries: [16]collections::MapI64Entry = [collections::map_i64_empty_entry(); 16];
+    let mut ms: collections::MapI64State = collections::map_i64_init(mut entries[..]) else e { return 1; }
+    for i in 0..6 {
+        let k: i64 = vals[i];
+        let prev: i64 = collections::map_i64_get(ms, entries[..], k) else nf {
+            let ms_ins: collections::MapI64State = collections::map_i64_put(ms, mut entries[..], k, 1) else e2 { return 2; }
+            ms = ms_ins;
+            continue;
+        }
+        let ms_upd: collections::MapI64State = collections::map_i64_put(ms, mut entries[..], k, prev + 1) else e2 { return 3; }
+        ms = ms_upd;
+    }
+
+    let c42: i64 = collections::map_i64_get(ms, entries[..], 42) else e { return 4; }
+    write_stdout("idx19=");
+    let _w1: i64 = io::write_i64_stdout(idx);
+    write_stdout(" count42=");
+    let _w2: i64 = io::write_i64_stdout(c42);
+    write_stdout(" unique=");
+    let _w3: i64 = io::write_i64_stdout(ms.used);
+    write_stdout("\n");
+    return 0;
+}

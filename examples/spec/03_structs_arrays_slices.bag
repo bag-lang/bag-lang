@@ -1,0 +1,27 @@
+// SPEC-04 / SPEC-06: Structs, enums, fixed arrays, call-scoped slices, and exhaustive match
+enum Op { Add, Mul }
+struct Pair { a: i64, b: i64 }
+
+fn sum_slice(xs: []i64) -> i64 {
+    let mut acc: i64 = 0;
+    for i in 0..len(xs) {
+        acc = acc + xs[i];
+    }
+    return acc;
+}
+
+fn eval_op(op: Op, p: Pair) -> i64 {
+    match op {
+        Op.Add => { return p.a + p.b; }
+        Op.Mul => { return p.a * p.b; }
+    }
+}
+
+fn main() -> i64 {
+    let arr: [4]i64 = [1, 2, 3, 4];
+    let p: Pair = Pair { a: sum_slice(arr[..]), b: 3 };
+    if eval_op(Op.Mul, p) == 30 {
+        return 0;
+    }
+    return 1;
+}

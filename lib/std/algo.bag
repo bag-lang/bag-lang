@@ -1,0 +1,160 @@
+// std::algo — Layer 0 deterministic sorting, binary search and sequence algorithms.
+// Stability: Preview (Campaign A7.1). Capabilities: none.
+// Complexity: sort_* is iterative heapsort, O(n log n) worst-case, O(1) extra space.
+// binary_search_i64 / lower_bound_i64 / upper_bound_i64 are O(log n) worst-case.
+
+pub fn is_sorted_i64(a: []i64) -> bool {
+    let n: i64 = len(a);
+    let mut i: i64 = 1;
+    while i < n {
+        if a[i] < a[i - 1] { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+pub fn is_sorted_u8(a: []u8) -> bool {
+    let n: i64 = len(a);
+    let mut i: i64 = 1;
+    while i < n {
+        if a[i] < a[i - 1] { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn sift_down_i64(a: []mut i64, start: i64, end_excl: i64) -> i64 {
+    let mut root: i64 = start;
+    while root * 2 + 1 < end_excl {
+        let left: i64 = root * 2 + 1;
+        let mut best: i64 = root;
+        if a[best] < a[left] { best = left; }
+        if left + 1 < end_excl && a[best] < a[left + 1] { best = left + 1; }
+        if best == root { return 0; }
+        let tmp: i64 = a[root];
+        a[root] = a[best];
+        a[best] = tmp;
+        root = best;
+    }
+    return 0;
+}
+
+pub fn sort_i64(a: []mut i64) -> i64 {
+    let n: i64 = len(a);
+    if n < 2 { return n; }
+    let mut start: i64 = (n - 2) / 2;
+    while start >= 0 {
+        let _s: i64 = sift_down_i64(mut a[..], start, n);
+        start = start - 1;
+    }
+    let mut end_excl: i64 = n;
+    while end_excl > 1 {
+        end_excl = end_excl - 1;
+        let tmp: i64 = a[0];
+        a[0] = a[end_excl];
+        a[end_excl] = tmp;
+        let _s: i64 = sift_down_i64(mut a[..], 0, end_excl);
+    }
+    return n;
+}
+
+fn sift_down_u8(a: []mut u8, start: i64, end_excl: i64) -> i64 {
+    let mut root: i64 = start;
+    while root * 2 + 1 < end_excl {
+        let left: i64 = root * 2 + 1;
+        let mut best: i64 = root;
+        if a[best] < a[left] { best = left; }
+        if left + 1 < end_excl && a[best] < a[left + 1] { best = left + 1; }
+        if best == root { return 0; }
+        let tmp: u8 = a[root];
+        a[root] = a[best];
+        a[best] = tmp;
+        root = best;
+    }
+    return 0;
+}
+
+pub fn sort_u8(a: []mut u8) -> i64 {
+    let n: i64 = len(a);
+    if n < 2 { return n; }
+    let mut start: i64 = (n - 2) / 2;
+    while start >= 0 {
+        let _s: i64 = sift_down_u8(mut a[..], start, n);
+        start = start - 1;
+    }
+    let mut end_excl: i64 = n;
+    while end_excl > 1 {
+        end_excl = end_excl - 1;
+        let tmp: u8 = a[0];
+        a[0] = a[end_excl];
+        a[end_excl] = tmp;
+        let _s: i64 = sift_down_u8(mut a[..], 0, end_excl);
+    }
+    return n;
+}
+
+// First index i in 0..len(a) such that a[i] >= target (or len(a) if none). Precondition: a sorted.
+pub fn lower_bound_i64(a: []i64, target: i64) -> i64 {
+    let mut lo: i64 = 0;
+    let mut hi: i64 = len(a);
+    while lo < hi {
+        let mid: i64 = lo + (hi - lo) / 2;
+        if a[mid] < target {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+
+// First index i in 0..len(a) such that a[i] > target (or len(a) if none). Precondition: a sorted.
+pub fn upper_bound_i64(a: []i64, target: i64) -> i64 {
+    let mut lo: i64 = 0;
+    let mut hi: i64 = len(a);
+    while lo < hi {
+        let mid: i64 = lo + (hi - lo) / 2;
+        if a[mid] <= target {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+
+// Returns an index where a[i] == target, or -1 if absent. Precondition: a sorted.
+pub fn binary_search_i64(a: []i64, target: i64) -> i64 {
+    let idx: i64 = lower_bound_i64(a[..], target);
+    if idx < len(a) && a[idx] == target { return idx; }
+    return -1;
+}
+
+pub fn reverse_i64(a: []mut i64) -> i64 {
+    let mut lo: i64 = 0;
+    let mut hi: i64 = len(a) - 1;
+    while lo < hi {
+        let tmp: i64 = a[lo];
+        a[lo] = a[hi];
+        a[hi] = tmp;
+        lo = lo + 1;
+        hi = hi - 1;
+    }
+    return len(a);
+}
+
+// Removes adjacent duplicates in-place on a sorted slice; returns new unique length.
+pub fn dedup_sorted_i64(a: []mut i64) -> i64 {
+    let n: i64 = len(a);
+    if n < 2 { return n; }
+    let mut w: i64 = 1;
+    let mut r: i64 = 1;
+    while r < n {
+        if a[r] != a[w - 1] {
+            a[w] = a[r];
+            w = w + 1;
+        }
+        r = r + 1;
+    }
+    return w;
+}

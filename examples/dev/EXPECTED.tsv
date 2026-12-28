@@ -1,0 +1,20 @@
+# id	sources (;)	flags	stdin	exit	outcome	stdout (in expected/)	class
+01-hello	01-hello.bag			0	return 0	01-hello.out	plain
+02-integers	02-integers.bag			3	trap OVERFLOW	02-integers.out	plain
+03-loops	03-loops.bag			0	return 0	03-loops.out	plain
+04-arrays-slices	04-arrays-slices.bag			3	trap BOUNDS	04-arrays-slices.out	plain
+05-structs-enums	05-structs-enums.bag			0	return 0		noio
+06-errors	06-errors.bag			0	return 0	06-errors.out	plain
+07-ownership	07-ownership.bag			0	return 0		noio
+08-wc	08-wc.bag		08-wc.stdin	0	return 0	08-wc.out	plain
+09-respond	09-respond.bag		09-respond.stdin	0	return 0	09-respond.out	plain
+10-files	10-files.bag	--allow files		0	return 0	10-files.out	files
+11-clock	11-clock.bag	--allow clock		0	return 0	11-clock.out	clock
+12-window	12-window.bag	--allow window,clock		0	return 0	12-window.out	window
+13-rpn	13-rpn.bag		13-rpn.stdin	1	return 2	13-rpn.out	plain
+14-heap-limit	14-heap-limit.bag			0	return 0	14-heap-limit.out	plain
+15-bounded	15-general-profile.bag			1	return 1		noio-output
+15-general-profile	15-general-profile.bag	--profile general		0	return 0	15-general-profile.out	plain
+16-two-files	16-two-files-main.bag;16-two-files-lib.bag			0	return 0	16-two-files.out	plain
+17-utilities	17-utilities.bag;LIB/util/text.bag		17-utilities.stdin	0	return 0	17-utilities.out	plain
+18-modules	18-modules.bag			0	return 0	18-modules.out	plain

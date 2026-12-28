@@ -1,0 +1,20 @@
+// B8-CORE §4.9 (B-03, ADR-0028): the Sys error categories and the result check
+// of the host primitives. Appended to a program by the build when it allows any
+// host service; checked like any other source.
+error Sys { NOT_FOUND = 1, DENIED = 2, EXISTS = 3, INVALID = 4, LIMIT = 5, NO_SPACE = 6, BROKEN = 7, UNSUPPORTED = 8, IO = 9 }
+
+// A primitive's result: r >= 0 is the value; -k is category k.
+fn sys_result(r: i64) -> i64 ! Sys {
+    if r >= 0 { return r; }
+    match 0 - r {
+        1 => { fail Sys.NOT_FOUND; }
+        2 => { fail Sys.DENIED; }
+        3 => { fail Sys.EXISTS; }
+        4 => { fail Sys.INVALID; }
+        5 => { fail Sys.LIMIT; }
+        6 => { fail Sys.NO_SPACE; }
+        7 => { fail Sys.BROKEN; }
+        8 => { fail Sys.UNSUPPORTED; }
+        else => { fail Sys.IO; }
+    }
+}

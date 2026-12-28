@@ -1,0 +1,5 @@
+// case: b3-052
+// expect: reject T011
+// spec: B3-CORE §5.3
+// ---
+fn main() -> i64 { let a = [1, 2]; return len(a[0..1]); }

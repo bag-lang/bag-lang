@@ -1,0 +1,6 @@
+// case: b8-001
+// expect: return 10
+// spec: B8-CORE §7.1
+// why: the body runs while i < 10
+// ---
+fn main() -> i64 { let mut i: i64 = 0; while i < 10 { i = i + 1; } return i; }

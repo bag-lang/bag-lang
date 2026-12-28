@@ -1,0 +1,10 @@
+// case: b10-c03-general-call-depth-1500
+// expect: return 1500
+// spec: proposed ADR-0026 §7; C-03 general call experiment
+// why: general execution must not inherit the bounded profile's exact 1,000-call trap.
+// ---
+fn descend(n: i64) -> i64 {
+    if n == 0 { return 0; }
+    return descend(n - 1) + 1;
+}
+fn main() -> i64 { return descend(1500); }

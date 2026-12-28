@@ -1,0 +1,15 @@
+// case: b302-066
+// expect: reject T019
+// spec: B3-02 §4.4
+// why: an owner argument must be a bare name
+// ---
+fn id(p: own []u8) -> own []u8 {
+    return p;
+}
+fn take(p: own []u8) -> i64 {
+    return len(p);
+}
+fn main() -> i64 {
+    let x: own []u8 = alloc [1; 2] else e { return 99; }
+    return take(id(x));
+}

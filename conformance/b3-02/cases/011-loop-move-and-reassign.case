@@ -1,0 +1,20 @@
+// case: b302-011
+// expect: return 5
+// spec: B3-02 §5.5
+// why: x moved and revived in each iteration: same state at body end
+// ---
+fn pass(p: own []u8) -> own []u8 {
+    return p;
+}
+fn body() -> i64 ! Alloc {
+    let mut x: own []u8 = try alloc [2; 3];
+    for i in 0..5 {
+        let y = pass(x);
+        x = y;
+    }
+    return (x[0] as i64) + len(x);
+}
+fn main() -> i64 {
+    let r = body() else e { return 0 - (e as i64); }
+    return r;
+}

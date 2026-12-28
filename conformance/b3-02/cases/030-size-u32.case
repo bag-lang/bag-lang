@@ -1,0 +1,14 @@
+// case: b302-030
+// expect: return 6
+// spec: B3-02 §6.1
+// why: 4 194 304 x 4 bytes = H; then 1 u8 fails
+// ---
+fn body() -> i64 ! Alloc {
+    let a: own []u32 = try alloc [0; 4194304];
+    let c: own []u8 = alloc [0; 1] else e { return 6; }
+    return 0;
+}
+fn main() -> i64 {
+    let r = body() else e { return 0 - (e as i64); }
+    return r;
+}

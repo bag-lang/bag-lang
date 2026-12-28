@@ -1,0 +1,11 @@
+// case: b8-082
+// expect: reject T020
+// spec: B8-CORE §6.4
+// why: after the loop b is the join of live (entry) and dead (break): maybe
+// ---
+fn main() -> i64 {
+    let b = alloc [0 as u8; 1] else e { return 1; }
+    for i in 0..3 { if i == 1 { drop b; break; } }
+    drop b;
+    return 0;
+}

@@ -1,0 +1,11 @@
+// case: b8-026
+// expect: return 6
+// spec: B8-CORE §4.4
+// ---
+struct P { x: i64 }
+fn fill(s: []mut P) -> i64 { for i in 0..len(s) { s[i].x = i + 1; } return 0; }
+fn main() -> i64 {
+    let mut a: [3]P = [P { x: 0 }; 3];
+    fill(mut a[..]);
+    return a[0].x + a[1].x + a[2].x;
+}

@@ -1,0 +1,9 @@
+// case: b302-076
+// expect: reject P001
+// spec: B3-02 §2.1
+// why: own is a keyword
+// ---
+fn main() -> i64 {
+    let own = 1;
+    return own;
+}

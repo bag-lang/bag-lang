@@ -1,0 +1,6 @@
+// case: b3-134
+// expect: trap BOUNDS
+// spec: B3-CORE §7.2: the slice is checked at its own position, before the later argument divides by zero
+// ---
+fn f(s: []i64, ok: bool) -> i64 { return 0; }
+fn main() -> i64 { let a = [1, 2, 3]; let z = 0; return f(a[0..5], 1 / z == 0 && true); }

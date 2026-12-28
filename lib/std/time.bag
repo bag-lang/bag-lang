@@ -1,0 +1,50 @@
+// std::time — Layer 2 monotonic duration arithmetic and clock wrappers over lib/sys/clock.bag.
+// Stability: Experimental (Campaign A7.5). Capabilities: --allow clock (ADR-0028).
+
+use std::num;
+
+pub error TimeErr {
+    OVERFLOW = 1,
+    INVALID = 2
+}
+
+pub fn us_to_ns(us: i64) -> i64 ! TimeErr {
+    let r: i64 = num::checked_mul_i64(us, 1000) else e { fail TimeErr.OVERFLOW; }
+    return r;
+}
+
+pub fn ms_to_ns(ms: i64) -> i64 ! TimeErr {
+    let r: i64 = num::checked_mul_i64(ms, 1000000) else e { fail TimeErr.OVERFLOW; }
+    return r;
+}
+
+pub fn sec_to_ns(sec: i64) -> i64 ! TimeErr {
+    let r: i64 = num::checked_mul_i64(sec, 1000000000) else e { fail TimeErr.OVERFLOW; }
+    return r;
+}
+
+pub fn ns_to_ms(ns: i64) -> i64 {
+    return ns / 1000000;
+}
+
+pub fn elapsed_ns(start_ns: i64, end_ns: i64) -> i64 ! TimeErr {
+    if end_ns < start_ns { fail TimeErr.INVALID; }
+    let r: i64 = num::checked_sub_i64(end_ns, start_ns) else e { fail TimeErr.OVERFLOW; }
+    return r;
+}
+
+pub fn deadline_ns(now: i64, dur_ns: i64) -> i64 ! TimeErr {
+    if dur_ns < 0 { fail TimeErr.INVALID; }
+    let r: i64 = num::checked_add_i64(now, dur_ns) else e { fail TimeErr.OVERFLOW; }
+    return r;
+}
+
+pub fn now_ns() -> i64 {
+    return clock_ns();
+}
+
+pub fn sleep_for_ns(dur_ns: i64) -> i64 ! TimeErr {
+    if dur_ns < 0 { fail TimeErr.INVALID; }
+    let target: i64 = try deadline_ns(clock_ns(), dur_ns);
+    return sleep_until_ns(target);
+}

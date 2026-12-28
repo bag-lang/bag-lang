@@ -1,0 +1,10 @@
+// case: b10-general-size-representation-top
+// expect: return 1
+// profile: general
+// spec: proposed ADR-0026; docs/spec/B10-GENERAL.md
+// why: the last value of the 64-bit cell works in every implementation
+// ---
+fn main() -> i64 {
+    let a: size = 18446744073709551615;
+    return (a - 18446744073709551614) as i64;
+}

@@ -1,0 +1,1 @@
+fn h() -> i64 { return 1; } pub fn g(x: i64) -> i64 { return h() + nope(); }

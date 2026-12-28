@@ -1,0 +1,7 @@
+// case: b3-013
+// expect: reject P001
+// spec: B3-CORE §3.6
+// ---
+error E { A = 1 }
+fn g() -> i64 ! E { let x = 1; return try x; }
+fn main() -> i64 { return 0; }

@@ -1,0 +1,6 @@
+// case: b8-086
+// expect: return 1
+// spec: B8-CORE §3.1
+// why: b is not a type name, so `b {` is the if's block, not a struct literal
+// ---
+fn main() -> i64 { let a: i64 = 1; let b: i64 = 1; if a == b { return 1; } return 0; }

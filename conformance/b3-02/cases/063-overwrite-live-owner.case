@@ -1,0 +1,14 @@
+// case: b302-063
+// expect: reject T020
+// spec: B3-02 §5.3
+// why: assignment to an owner that still holds a buffer
+// ---
+fn id(p: own []u8) -> own []u8 {
+    return p;
+}
+fn main() -> i64 {
+    let mut x: own []u8 = alloc [1; 2] else e { return 99; }
+    let y: own []u8 = alloc [1; 2] else e { return 98; }
+    x = id(y);
+    return 0;
+}

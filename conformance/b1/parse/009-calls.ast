@@ -1,0 +1,1 @@
+(fn main () i64 (block (do (call f)) (do (call g 1 (call h 2) (+ 3 4))) (return (call k a))))

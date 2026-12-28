@@ -1,0 +1,4 @@
+use lib;
+fn main() -> i64 {
+    return lib::one();
+}

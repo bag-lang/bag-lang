@@ -1,0 +1,15 @@
+// case: b10-c02-drop-reuse-budget
+// expect: return 2
+// spec: proposed ADR-0026 §6; B3-02-OWNERSHIP §6.3
+// why: releasing an allocation returns its abstract bytes to the budget so a later owner can reuse them.
+// ---
+fn main() -> i64 {
+    let first: own []u8 = alloc [1; 32] else e {
+        match e { Alloc.EXHAUSTED => { return 40; } }
+    }
+    drop first;
+    let second: own []u8 = alloc [2; 32] else e2 {
+        match e2 { Alloc.EXHAUSTED => { return 41; } }
+    }
+    return second[0] as i64;
+}

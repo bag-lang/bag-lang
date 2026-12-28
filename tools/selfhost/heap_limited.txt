@@ -1,0 +1,6 @@
+# Inputs that a self-hosted driver cannot process within the 16 MiB Bag-Lang
+# heap (B3-02 §6.1), which binds the self-hosted compiler like any other Bag
+# program. bagc (C++) has no such limit. For a listed MODE/input pair,
+# diff_selfhost.py requires the driver to fail with Alloc exhaustion (empty
+# stdout, `return 2` from main) and reports it as HEAP-LIMITED: it is neither a
+# pass nor hidden. Format: MODE PATH  # reason

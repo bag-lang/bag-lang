@@ -1,0 +1,33 @@
+// Structs are copied values; enums have no payloads; match must be exhaustive.
+enum Light { RED, GREEN, AMBER }
+struct Stop { light: Light, wait: i64 }
+
+fn next(l: Light) -> Light {
+    match l {
+        Light.RED => { return Light.GREEN; }
+        Light.GREEN => { return Light.AMBER; }
+        Light.AMBER => { return Light.RED; }
+    }
+}
+
+fn step(s: Stop) -> Stop {
+    if s.wait > 0 { return Stop { light: s.light, wait: s.wait - 1 }; }
+    let mut w: i64 = 2;
+    if s.light == Light.GREEN { w = 0; }
+    return Stop { wait: w, light: next(s.light) };   // fields in any order
+}
+
+fn main() -> i64 {
+    let mut s: Stop = Stop { light: Light.RED, wait: 1 };
+    let copy: Stop = s;           // a copy, not an alias
+    s.wait = 0;
+    if copy.wait != 1 { return 1; }
+    let mut changes: [4]Stop = [s; 4];
+    for i in 0..4 {
+        s = step(s);
+        changes[i] = s;
+    }
+    // RED,0 -> GREEN,2 -> GREEN,1 -> GREEN,0 -> AMBER,0
+    if changes[3].light != Light.AMBER { return 2; }
+    return changes[0].wait - 2;
+}

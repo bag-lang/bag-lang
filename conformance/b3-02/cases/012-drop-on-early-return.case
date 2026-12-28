@@ -1,0 +1,19 @@
+// case: b302-012
+// expect: return 40000000
+// spec: B3-02 §6.3
+// why: 10 MB per call; i = 1..4 return early with len. Without the drop, the second call would exhaust H
+// ---
+fn early(k: i64) -> i64 ! Alloc {
+    let big: own []u8 = try alloc [0; 10000000];
+    if k > 0 { return len(big); }
+    return 0;
+}
+fn body() -> i64 ! Alloc {
+    let mut t = 0;
+    for i in 0..5 { t = t + (try early(i)); }
+    return t;
+}
+fn main() -> i64 {
+    let r = body() else e { return 0 - (e as i64); }
+    return r;
+}

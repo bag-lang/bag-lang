@@ -1,0 +1,11 @@
+// case: b302-067
+// expect: reject P001
+// spec: B3-02 §3
+// why: a slice is not a result type
+// ---
+fn f(s: []u8) -> []u8 {
+    return s;
+}
+fn main() -> i64 {
+    return 0;
+}

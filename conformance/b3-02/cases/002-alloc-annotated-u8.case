@@ -1,0 +1,9 @@
+// case: b302-002
+// expect: return 258
+// spec: B3-02 §4.5, §4.6
+// why: 255 fits u8 by the annotation; 255 + 3
+// ---
+fn main() -> i64 {
+    let b: own []u8 = alloc [255; 3] else e { return 99; }
+    return (b[2] as i64) + len(b);
+}

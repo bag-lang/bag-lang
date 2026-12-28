@@ -1,0 +1,11 @@
+// case: b10-general-reject-len-as-size
+// expect: reject T003
+// profile: general
+// spec: proposed ADR-0026; docs/spec/B10-GENERAL.md
+// why: len stays i64; extent is the size
+// ---
+fn main() -> i64 {
+    let a: [2]u8 = [1, 2];
+    let n: size = len(a);
+    return n as i64;
+}

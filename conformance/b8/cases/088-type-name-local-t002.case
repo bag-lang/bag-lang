@@ -1,0 +1,6 @@
+// case: b8-088
+// expect: reject T002
+// spec: B8-CORE §5.1
+// ---
+struct P { x: i64 }
+fn main() -> i64 { let P: i64 = 1; return 0; }

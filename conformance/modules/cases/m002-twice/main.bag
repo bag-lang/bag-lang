@@ -1,0 +1,3 @@
+use lib;
+use lib as other;
+fn main() -> i64 { return 0; }

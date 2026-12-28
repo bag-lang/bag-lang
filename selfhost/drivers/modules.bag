@@ -1,0 +1,7 @@
+// Driver: the module elaborator (docs/spec/MODULES.md), `bagc modules` on directives read from
+// standard input (see run_modules). Built with --allow files, from selfhost/src/10-lex.bag,
+// selfhost/src/30-input.bag and selfhost/modules, by tools/selfhost/build_selfhost.sh.
+fn main() -> i64 {
+    let input: own []u8 = read_input() else e { return 2; }
+    return run_modules(input[..]);
+}

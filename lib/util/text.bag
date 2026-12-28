@@ -1,0 +1,65 @@
+// Optional text helpers, the module util::text. In a program:
+//     use util::text;
+//     text::print_i64(n);
+// The package's bagc searches lib/ for modules; with bagc in a checkout, add --module-path lib.
+// Concatenating this file with a program (bagc build main.bag PATH/lib/util/text.bag) also works,
+// but its `pub` makes the concatenation a module program (docs/spec/MODULES.md §1): its names join
+// your program's namespace, a clash with a name of yours is T002, and a name of yours containing
+// `__` is M006. Prefer `use util::text;`.
+
+// Writes v in decimal to standard output, with a leading - if negative.
+pub fn print_i64(v: i64) -> i64 {
+    let mut d: [24]u8 = [0; 24];
+    let mut k: i64 = 24;
+    if v == 0 {
+        write_stdout("0");
+        return 0;
+    }
+    // Digits from the negative side, so that the minimum value needs no special case.
+    let mut n: i64 = v;
+    if n > 0 { n = 0 - n; }
+    while n != 0 {
+        k = k - 1;
+        d[k] = (48 - (n % 10)) as u8;
+        n = n / 10;
+    }
+    if v < 0 {
+        k = k - 1;
+        d[k] = '-';
+    }
+    write_stdout(d[k..24]);
+    return 0;
+}
+
+fn is_decimal(c: u8) -> bool {
+    return c >= '0' && c <= '9';
+}
+
+pub fn bytes_equal(a: []u8, b: []u8) -> bool {
+    if len(a) != len(b) { return false; }
+    for i in 0..len(a) {
+        if a[i] != b[i] { return false; }
+    }
+    return true;
+}
+
+pub error ParseInt { EMPTY = 1, BAD_DIGIT = 2, OUT_OF_RANGE = 3 }
+
+// A decimal i64 with an optional leading -. Never traps.
+pub fn parse_i64(s: []u8) -> i64 ! ParseInt {
+    let mut at: i64 = 0;
+    let neg: bool = len(s) > 0 && s[0] == '-';
+    if neg { at = 1; }
+    if at == len(s) { fail ParseInt.EMPTY; }
+    let mut n: i64 = 0;
+    while at < len(s) {
+        if !is_decimal(s[at]) { fail ParseInt.BAD_DIGIT; }
+        let digit: i64 = (s[at] as i64) - 48;
+        if n < (-9223372036854775807 - 1 + digit) / 10 { fail ParseInt.OUT_OF_RANGE; }
+        n = n * 10 - digit;
+        at = at + 1;
+    }
+    if neg { return n; }
+    if n == -9223372036854775807 - 1 { fail ParseInt.OUT_OF_RANGE; }
+    return 0 - n;
+}

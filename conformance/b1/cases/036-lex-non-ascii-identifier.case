@@ -1,0 +1,8 @@
+// case: b1-036
+// expect: reject L001
+// spec: §1.1
+// ---
+fn main() -> i64 {
+    let café = 1;
+    return café;
+}

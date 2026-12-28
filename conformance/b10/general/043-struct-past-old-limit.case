@@ -1,0 +1,23 @@
+// case: b10-general-struct-past-old-limit
+// expect: return 3
+// profile: general
+// spec: proposed ADR-0026; docs/spec/B10-GENERAL.md
+// why: a struct larger than 64 KiB by value, as parameter and result
+// ---
+struct A { a: i64, b: i64, c: i64, d: i64 }
+struct B { a: A, b: A, c: A, d: A }
+struct C { a: B, b: B, c: B, d: B }
+struct D { a: C, b: C, c: C, d: C }
+struct E { a: D, b: D, c: D, d: D }
+struct F { a: E, b: E, c: E, d: E }
+fn am() -> A { return A { a: 1, b: 2, c: 3, d: 4 }; }
+fn bm() -> B { return B { a: am(), b: am(), c: am(), d: am() }; }
+fn cm() -> C { return C { a: bm(), b: bm(), c: bm(), d: bm() }; }
+fn dm() -> D { return D { a: cm(), b: cm(), c: cm(), d: cm() }; }
+fn em() -> E { return E { a: dm(), b: dm(), c: dm(), d: dm() }; }
+fn fm() -> F { return F { a: em(), b: em(), c: em(), d: em() }; }
+fn pass(x: F) -> F { return x; }
+fn main() -> i64 {
+    let v: F = pass(fm());
+    return v.d.d.d.d.d.c;
+}

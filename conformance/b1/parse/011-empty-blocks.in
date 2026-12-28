@@ -1,0 +1,5 @@
+fn e() -> i64 {
+    {}
+    if true {} else {}
+    return 0;
+}

@@ -1,0 +1,594 @@
+// AST -> IR lowering (B8-04a): compiler/src/lower.cpp, step for step, so that
+// slots, temporaries, blocks and instructions are numbered exactly as bagc
+// numbers them. One function is lowered at a time into the IR buffers (Inst,
+// IBlock, Slot and the i64 work array lw); later phases lower a function again
+// rather than keep the whole module (the B3-02 heap is 16 MiB).
+//
+// IR types (ir.hpp Ty) are i64 codes: base (0 i64, 1 u8, 2 u16, 3 u32, 4 u64,
+// 5 bool, 6 err, 7 struct) + 8 * slice + 16 * mut + 32 * own + 64 * (sid + 1).
+// Equal types have equal codes.
+//
+// lw layout: [0, 3 * nstructs + 3) the module's structs by id (and the DFS
+// stack that numbers them); [t0, t0 + cap_temp) temporary types; [p0, p0 +
+// cap_pool) operand and field-path lists; [k0, k0 + cap_stack) the scope stack;
+// [u0, u0 + cap_slot) the names whose use counts to reset; [x0, x0 + cap_temp) each
+// temporary's index in its frame array (C emission); [v0, ...) the validator's scratch
+// (55-validate.bag).
+//
+// Scope stack entries are kind + 4 * payload: 0 a scope (payload: the enclosing
+// scope's entry + 1), 1 a name bound in it (its sym), 2 an owner slot declared
+// in it, 3 a loop field (continue block + 1, break block + 1, enclosing loop + 1).
+
+fn it_base(t: i64) -> i64 { return t % 8; }
+fn it_slice(t: i64) -> bool { return (t / 8) % 2 == 1; }
+fn it_mut(t: i64) -> bool { return (t / 16) % 2 == 1; }
+fn it_own(t: i64) -> bool { return (t / 32) % 2 == 1; }
+fn it_sid(t: i64) -> i64 { return t / 64 - 1; }
+fn it_struct(sid: i64) -> i64 { return 7 + 64 * (sid + 1); }
+fn it_elem(t: i64) -> i64 { return t % 8 + (t / 64) * 64; }
+fn it_i64() -> i64 { return 0; }
+fn it_bool() -> i64 { return 5; }
+fn it_err() -> i64 { return 6; }
+fn it_str() -> i64 { return 9; }  // []u8
+
+// Operations (ir.hpp Op), in declaration order.
+fn op_const_i64() -> i64 { return 0; }
+fn op_const_bool() -> i64 { return 1; }
+fn op_load() -> i64 { return 2; }
+fn op_store() -> i64 { return 3; }
+fn op_add() -> i64 { return 4; }
+fn op_sub() -> i64 { return 5; }
+fn op_mul() -> i64 { return 6; }
+fn op_neg() -> i64 { return 7; }
+fn op_div() -> i64 { return 8; }
+fn op_rem() -> i64 { return 9; }
+fn op_lt() -> i64 { return 10; }
+fn op_le() -> i64 { return 11; }
+fn op_gt() -> i64 { return 12; }
+fn op_ge() -> i64 { return 13; }
+fn op_eq() -> i64 { return 14; }
+fn op_ne() -> i64 { return 15; }
+fn op_not() -> i64 { return 16; }
+fn op_call() -> i64 { return 17; }
+fn op_jmp() -> i64 { return 18; }
+fn op_br() -> i64 { return 19; }
+fn op_ret() -> i64 { return 20; }
+fn op_const_u() -> i64 { return 21; }
+fn op_const_err() -> i64 { return 22; }
+fn op_and() -> i64 { return 23; }
+fn op_or() -> i64 { return 24; }
+fn op_xor() -> i64 { return 25; }
+fn op_bitnot() -> i64 { return 26; }
+fn op_shl() -> i64 { return 27; }
+fn op_shr() -> i64 { return 28; }
+fn op_cast() -> i64 { return 29; }
+fn op_array_fill() -> i64 { return 30; }
+fn op_array_set() -> i64 { return 31; }
+fn op_len() -> i64 { return 32; }
+fn op_index_load() -> i64 { return 33; }
+fn op_index_store() -> i64 { return 34; }
+fn op_slice() -> i64 { return 35; }
+fn op_iserr() -> i64 { return 36; }
+fn op_fail() -> i64 { return 37; }
+fn op_alloc() -> i64 { return 38; }
+fn op_take() -> i64 { return 39; }
+fn op_drop() -> i64 { return 40; }
+fn op_struct_new() -> i64 { return 41; }
+fn op_field() -> i64 { return 42; }
+fn op_store_field() -> i64 { return 43; }
+fn op_index_store_field() -> i64 { return 44; }
+fn op_const_str() -> i64 { return 45; }
+fn op_io() -> i64 { return 46; }
+// ADR-0026 D3 (proposed), general profile only: compiler/src/ir.hpp.
+fn op_size_add() -> i64 { return 47; }
+fn op_size_mul() -> i64 { return 48; }
+fn op_size_sat() -> i64 { return 49; }
+fn op_match() -> i64 { return 50; }
+fn op_array_data() -> i64 { return 51; }
+fn op_call_foreign() -> i64 { return 52; }
+
+fn is_terminator(op: i64) -> bool {
+    return op == 18 || op == 19 || op == 20 || op == 37 || op == op_match();
+}
+
+struct Inst {
+    op: i64,
+    dst: i64,
+    dst2: i64,
+    a0: i64,       // operands: lw[p0 + a0 ..][0 .. na)
+    na: i64,
+    imm: i64,      // ConstI64
+    uimm: u64,     // ConstU, ConstErr, ArraySet index, Field index
+    ty: i64,       // ConstU, Cast: the result type; Alloc, StructNew: the type
+    slot: i64,
+    callee: i64,   // Call, Io: the callee's sym
+    str: i64,      // ConstStr: the string token's offset
+    target: i64,
+    target2: i64,
+    pos: i64,      // the source offset of the span start
+    q0: i64,       // field path, Match table (lower bits, upper bits, arm), or ArrayData values
+    nq: i64,       // number of field indices, Match ranges, or ArrayData values
+    next: i64      // the next instruction of the block
+}
+
+fn match_low(lw: []i64, at: i64) -> u64 { return unsigned_bits(lw[at]); }
+fn match_high(lw: []i64, at: i64) -> u64 { return unsigned_bits(lw[at + 1]); }
+
+fn empty_inst() -> Inst {
+    return Inst { op: 0, dst: 0 - 1, dst2: 0 - 1, a0: 0, na: 0, imm: 0, uimm: 0, ty: 0, slot: 0 - 1, callee: 0 - 1,
+                  str: 0 - 1, target: 0 - 1, target2: 0 - 1, pos: 0, q0: 0, nq: 0, next: 0 - 1 };
+}
+
+// Compact 45-byte instruction record stored in the per-function buffer `ins`.
+// Indices encode -1 as 0 and n >= 0 as n + 1.
+struct PInst {
+    op: u8,
+    imm: i64,
+    dst: u32,
+    dst2: u32,
+    a0: u32,
+    na: u32,
+    pos: u32,
+    next: u32,
+    x0: u32,
+    x1: u32,
+    x2: u32
+}
+
+fn enc_u32(v: i64) -> u32 {
+    if v < 0 { return 0; }
+    return (v + 1) as u32;
+}
+
+fn dec_u32(v: u32) -> i64 {
+    return (v as i64) - 1;
+}
+
+fn empty_pinst() -> PInst {
+    return PInst { op: 0, imm: 0, dst: 0, dst2: 0, a0: 0, na: 0, pos: 0, next: 0, x0: 0, x1: 0, x2: 0 };
+}
+
+fn inst_op(p: PInst) -> i64 { return p.op as i64; }
+fn inst_next(p: PInst) -> i64 { return dec_u32(p.next); }
+
+fn pack_inst(i: Inst) -> PInst {
+    let mut p: PInst = PInst {
+        op: i.op as u8, imm: 0, dst: enc_u32(i.dst), dst2: enc_u32(i.dst2),
+        a0: enc_u32(i.a0), na: enc_u32(i.na), pos: enc_u32(i.pos), next: enc_u32(i.next),
+        x0: 0, x1: 0, x2: 0
+    };
+    let op: i64 = i.op;
+    if op == op_const_i64() || op == op_const_bool() {
+        p.imm = i.imm;
+    } else if op == op_const_u() {
+        p.imm = signed_bits(i.uimm);
+        p.x0 = enc_u32(i.ty);
+    } else if op == op_const_err() || op == op_field() {
+        p.imm = signed_bits(i.uimm);
+    } else if op == op_cast() || op == op_alloc() || op == op_struct_new() {
+        p.x0 = enc_u32(i.ty);
+    } else if op == op_load() || op == op_store() || op == op_len() || op == op_index_load() ||
+              op == op_index_store() || op == op_slice() || op == op_take() || op == op_drop() {
+        p.x0 = enc_u32(i.slot);
+    } else if op == op_array_set() {
+        p.x0 = enc_u32(i.slot);
+        p.imm = signed_bits(i.uimm);
+    } else if op == op_array_fill() {
+        p.x0 = enc_u32(i.slot);
+        p.imm = signed_bits(i.uimm);
+        p.x1 = enc_u32(i.imm);
+    } else if op == op_array_data() {
+        p.x0 = enc_u32(i.slot);
+        p.imm = signed_bits(i.uimm);
+        p.x1 = enc_u32(i.q0);
+        p.x2 = enc_u32(i.nq);
+    } else if op == op_store_field() || op == op_index_store_field() {
+        p.x0 = enc_u32(i.slot);
+        p.x1 = enc_u32(i.q0);
+        p.x2 = enc_u32(i.nq);
+    } else if op == op_call() || op == op_io() || op == op_call_foreign() {
+        p.x0 = enc_u32(i.callee);
+    } else if op == op_const_str() {
+        p.x0 = enc_u32(i.str);
+    } else if op == op_jmp() {
+        p.x0 = enc_u32(i.target);
+    } else if op == op_br() {
+        p.x0 = enc_u32(i.target);
+        p.x1 = enc_u32(i.target2);
+    } else if op == op_match() {
+        p.x0 = enc_u32(i.target);
+        p.x1 = enc_u32(i.target2);
+        p.x2 = enc_u32(i.q0);
+        p.imm = signed_bits((enc_u32(i.imm) as u64) | ((enc_u32(i.nq) as u64) << 32));
+    }
+    return p;
+}
+
+fn unpack_inst(p: PInst) -> Inst {
+    let op: i64 = p.op as i64;
+    let mut i: Inst = empty_inst();
+    i.op = op;
+    i.dst = dec_u32(p.dst);
+    i.dst2 = dec_u32(p.dst2);
+    i.a0 = dec_u32(p.a0);
+    i.na = dec_u32(p.na);
+    i.pos = dec_u32(p.pos);
+    i.next = dec_u32(p.next);
+    if op == op_const_i64() || op == op_const_bool() {
+        i.imm = p.imm;
+    } else if op == op_const_u() {
+        i.uimm = unsigned_bits(p.imm);
+        i.ty = dec_u32(p.x0);
+    } else if op == op_const_err() || op == op_field() {
+        i.uimm = unsigned_bits(p.imm);
+    } else if op == op_cast() || op == op_alloc() || op == op_struct_new() {
+        i.ty = dec_u32(p.x0);
+    } else if op == op_load() || op == op_store() || op == op_len() || op == op_index_load() ||
+              op == op_index_store() || op == op_slice() || op == op_take() || op == op_drop() {
+        i.slot = dec_u32(p.x0);
+    } else if op == op_array_set() {
+        i.slot = dec_u32(p.x0);
+        i.uimm = unsigned_bits(p.imm);
+    } else if op == op_array_fill() {
+        i.slot = dec_u32(p.x0);
+        i.uimm = unsigned_bits(p.imm);
+        i.imm = dec_u32(p.x1);
+    } else if op == op_array_data() {
+        i.slot = dec_u32(p.x0);
+        i.uimm = unsigned_bits(p.imm);
+        i.q0 = dec_u32(p.x1);
+        i.nq = dec_u32(p.x2);
+    } else if op == op_store_field() || op == op_index_store_field() {
+        i.slot = dec_u32(p.x0);
+        i.q0 = dec_u32(p.x1);
+        i.nq = dec_u32(p.x2);
+    } else if op == op_call() || op == op_io() || op == op_call_foreign() {
+        i.callee = dec_u32(p.x0);
+    } else if op == op_const_str() {
+        i.str = dec_u32(p.x0);
+    } else if op == op_jmp() {
+        i.target = dec_u32(p.x0);
+    } else if op == op_br() {
+        i.target = dec_u32(p.x0);
+        i.target2 = dec_u32(p.x1);
+    } else if op == op_match() {
+        i.target = dec_u32(p.x0);
+        i.target2 = dec_u32(p.x1);
+        i.q0 = dec_u32(p.x2);
+        let bits: u64 = unsigned_bits(p.imm);
+        i.imm = dec_u32((bits & 4294967295) as u32);
+        i.nq = dec_u32((bits >> 32) as u32);
+    }
+    return i;
+}
+
+// Block label hints: 0 entry, then (with a counter) the names in block_hint_name.
+struct IBlock {
+    hint: i64,
+    num: i64,
+    first: i64,
+    last: i64,
+    target: bool
+}
+
+fn empty_block() -> IBlock {
+    return IBlock { hint: 0, num: 0 - 1, first: 0 - 1, last: 0 - 1, target: false };
+}
+
+// A slot's name: nk 0 a source name (sym na, made unique by suffix ".nb" when nb > 0),
+// 1 a hidden "$tag.nb" (tag na), 2 "$sc.na".
+struct Slot {
+    nk: i64,
+    na: i64,
+    nb: i64,
+    ty: i64,
+    array: bool,
+    alen: i64,
+    is_mut: bool,
+    pkey: i64,     // emit: storage key (base 0..6, or 7 + sid), and index in its array
+    pidx: i64
+}
+
+fn empty_slot() -> Slot {
+    return Slot { nk: 0, na: 0, nb: 0, ty: 0, array: false, alen: 0, is_mut: true, pkey: 0, pidx: 0 };
+}
+
+struct LState {
+    general: bool,   // ADR-0026 (proposed): the validator's limits
+    err: i64,
+    err_pos: i64,
+    fn_node: i64,
+    cur: i64,
+    labels: i64,
+    hidden: i64,
+    ninst: i64,
+    cap_inst: i64,
+    nblock: i64,
+    cap_block: i64,
+    nslot: i64,
+    cap_slot: i64,
+    nparams: i64,
+    ntemp: i64,
+    cap_temp: i64,
+    npool: i64,
+    cap_pool: i64,
+    t0: i64,
+    p0: i64,
+    k0: i64,
+    nstack: i64,
+    cap_stack: i64,
+    scope_top: i64,   // the innermost scope's entry on the stack, or -1
+    loop_top: i64,    // the innermost loop's first entry on the stack, or -1
+    u0: i64,          // [u0, u0 + cap_slot): syms whose use counts this function changed
+    ntouched: i64,
+    v_ok: i64,
+    reload_err: i64,
+    x0: i64,
+    v0: i64
+}
+
+fn l_fail(ls: []mut LState, code: i64, pos: i64) -> i64 {
+    if ls[0].err == 0 {
+        ls[0].err = code;
+        ls[0].err_pos = pos;
+    }
+    return 0 - 1;
+}
+
+fn l_failed(ls: []LState) -> bool {
+    return ls[0].err != 0;
+}
+
+// ---- types ----
+
+// The IR type of a value or element of source type t (ADR-0016 D2, ADR-0024 D1).
+fn value_ty(source: []u8, tn: []TName, sy: []Sym, wk: []i64, cs: []CheckState, t: i64) -> i64 {
+    let k: i64 = ty_kind(t);
+    if k == 0 {
+        if ty_scalar(t) == 6 { return 4; }  // size: a u64 cell with op_size_add and op_size_mul
+        return ty_scalar(t);
+    }
+    if k == 1 { return it_err(); }
+    if k == 6 { return 2; }  // enum ordinals are u16
+    return it_struct(sy[tsym(source[..], tn[..], sy[..], wk[..], cs[..], ty_name(t))].index);
+}
+
+// The IR type of a value of source type t (never an array).
+fn to_ty(source: []u8, tn: []TName, sy: []Sym, wk: []i64, cs: []CheckState, t: i64) -> i64 {
+    let k: i64 = ty_kind(t);
+    if k == 3 {
+        let mut r: i64 = value_ty(source[..], tn[..], sy[..], wk[..], cs[..], ty_element(t)) + 8;
+        if ty_is_mut(t) { r = r + 16; }
+        return r;
+    }
+    if k == 4 {
+        return value_ty(source[..], tn[..], sy[..], wk[..], cs[..], ty_element(t)) + 32;
+    }
+    return value_ty(source[..], tn[..], sy[..], wk[..], cs[..], t);
+}
+
+// ---- module declarations ----
+
+// ADR-0024 D1: struct ids in dependency order (an iterative post-order, as in
+// bagc). Sets Sym.index of every struct and of every function (its position).
+// by_sid: lw-like scratch of 2 * nstructs entries; the struct nodes by sid go
+// to sids[0 ..). Returns the number of structs.
+fn number_items(source: []u8, nd: []Node, tn: []TName, sy: []mut Sym, wk: []i64, cs: []CheckState,
+                sids: []mut i64, first: i64) -> i64 {
+    let mut k: i64 = 0;
+    while k < cs[0].nsyms {
+        if sy[k].item_kind == 3 { sy[k].index = 0 - 1; }
+        k = k + 1;
+    }
+    let nstructs: i64 = list_count_kind(nd[..], first, NodeKind.IStruct);
+    let stack: i64 = nstructs;  // the DFS stack lives in sids[nstructs .. 3 * nstructs)
+    let mut placed: i64 = 0;
+    let mut nfn: i64 = 0;
+    let mut i: i64 = first;
+    while i >= 0 {
+        if nd[i].kind == NodeKind.IFn {
+            sy[sym_at(source[..], sy[..], wk[..], cs[..], nd[i].pos)].index = nfn;
+            nfn = nfn + 1;
+        }
+        if nd[i].kind == NodeKind.IStruct {
+            let mut n: i64 = 1;
+            sids[stack] = i;
+            sids[stack + 1] = nd[i].a;
+            while n > 0 {
+                let top: i64 = stack + 2 * (n - 1);
+                let d: i64 = sids[top];
+                let ds: i64 = sym_at(source[..], sy[..], wk[..], cs[..], nd[d].pos);
+                if sy[ds].index >= 0 {
+                    n = n - 1;
+                } else if sids[top + 1] >= 0 {
+                    let f: i64 = sids[top + 1];
+                    sids[top + 1] = nd[f].next;
+                    if ty_kind(nd[f].b) == 5 {
+                        let fs: i64 = tsym(source[..], tn[..], sy[..], wk[..], cs[..], ty_name(nd[f].b));
+                        if sy[fs].index < 0 {
+                            sids[stack + 2 * n] = sy[fs].item;
+                            sids[stack + 2 * n + 1] = nd[sy[fs].item].a;
+                            n = n + 1;
+                        }
+                    }
+                } else {
+                    sy[ds].index = placed;
+                    sids[placed] = d;
+                    placed = placed + 1;
+                    n = n - 1;
+                }
+            }
+        }
+        i = nd[i].next;
+    }
+    return placed;
+}
+
+fn list_count_kind(nd: []Node, first: i64, kind: NodeKind) -> i64 {
+    let mut n: i64 = 0;
+    let mut i: i64 = first;
+    while i >= 0 {
+        if nd[i].kind == kind { n = n + 1; }
+        i = nd[i].next;
+    }
+    return n;
+}
+
+// B8-CORE §4.7, §4.9: a program that calls a standard-stream function or an allowed host primitive anywhere
+// (a primitive's name is its built-in sym, 4 .. 14, only when its service is allowed), or that allows
+// any host service (W5, D-19), is an I/O program.
+fn uses_io(source: []u8, nd: []Node, sy: []Sym, wk: []i64, cs: []CheckState, count: i64) -> bool {
+    if cs[0].allowed % 16 != 0 { return true; }  // bit 16 authorizes foreign calls, not host I/O
+    let mut k: i64 = 0;
+    while k < count {
+        if nd[k].kind == NodeKind.ECall {
+            let s: i64 = sym_at(source[..], sy[..], wk[..], cs[..], nd[k].ts);
+            if s >= 1 && s <= 14 {
+                return true;
+            }
+        }
+        k = k + 1;
+    }
+    return false;
+}
+
+// ADR-0016 D4a: does evaluating e open new blocks?
+fn branches(nd: []Node, e: i64) -> bool {
+    let k: NodeKind = nd[e].kind;
+    if k == NodeKind.ETry {
+        return true;
+    }
+    if k == NodeKind.EBinary && (nd[e].op == 1 || nd[e].op == 2) {
+        return true;
+    }
+    if k == NodeKind.EUnary || k == NodeKind.ECast || k == NodeKind.EField || k == NodeKind.ELen || k == NodeKind.EArrayRep {
+        return branches(nd[..], nd[e].a);
+    }
+    if k == NodeKind.EBinary || k == NodeKind.EIndex || k == NodeKind.EAlloc {
+        return branches(nd[..], nd[e].a) || branches(nd[..], nd[e].b);
+    }
+    if k == NodeKind.ESlice {
+        if branches(nd[..], nd[e].a) { return true; }
+        if has_flag(nd[e], f_full()) { return false; }
+        return branches(nd[..], nd[e].b) || branches(nd[..], nd[e].c);
+    }
+    if k == NodeKind.ECall || k == NodeKind.EArrayList || k == NodeKind.EStructLit {
+        let mut kid: i64 = nd[e].a;
+        while kid >= 0 {
+            let mut x: i64 = kid;
+            if k == NodeKind.EStructLit { x = nd[kid].a; }
+            if branches(nd[..], x) { return true; }
+            kid = nd[kid].next;
+        }
+    }
+    return false;
+}
+
+// ---- buffers ----
+
+fn new_temp(lw: []mut i64, ls: []mut LState, ty: i64) -> i64 {
+    let t: i64 = ls[0].ntemp;
+    if t >= ls[0].cap_temp {
+        return l_fail(mut ls[..], capacity_code(), 4);
+    }
+    lw[ls[0].t0 + t] = ty;
+    ls[0].ntemp = t + 1;
+    return t;
+}
+
+fn temp_ty(lw: []i64, ls: []LState, t: i64) -> i64 {
+    if t < 0 { return 0; }
+    return lw[ls[0].t0 + t];
+}
+
+fn new_block(bl: []mut IBlock, ls: []mut LState, hint: i64) -> i64 {
+    let b: i64 = ls[0].nblock;
+    if b >= ls[0].cap_block {
+        return l_fail(mut ls[..], capacity_code(), 2);
+    }
+    let mut blk: IBlock = empty_block();
+    blk.hint = hint;
+    if hint != 0 {
+        blk.num = ls[0].labels;
+        ls[0].labels = ls[0].labels + 1;
+    }
+    bl[b] = blk;
+    ls[0].nblock = b + 1;
+    return b;
+}
+
+fn add_slot(sl: []mut Slot, ls: []mut LState, nk: i64, na: i64, nb: i64, ty: i64) -> i64 {
+    let s: i64 = ls[0].nslot;
+    if s >= ls[0].cap_slot {
+        return l_fail(mut ls[..], capacity_code(), 3);
+    }
+    let mut x: Slot = empty_slot();
+    x.nk = nk;
+    x.na = na;
+    x.nb = nb;
+    x.ty = ty;
+    sl[s] = x;
+    ls[0].nslot = s + 1;
+    return s;
+}
+
+// Copies n operands into the pool; returns their start, or -1 if full.
+fn pool_reserve(ls: []mut LState, n: i64) -> i64 {
+    let at: i64 = ls[0].npool;
+    if at + n > ls[0].cap_pool {
+        return l_fail(mut ls[..], capacity_code(), 5);
+    }
+    ls[0].npool = at + n;
+    return at;
+}
+
+fn push_stack(lw: []mut i64, ls: []mut LState, v: i64) -> i64 {
+    if ls[0].nstack >= ls[0].cap_stack {
+        return l_fail(mut ls[..], capacity_code(), 6);
+    }
+    lw[ls[0].k0 + ls[0].nstack] = v;
+    ls[0].nstack = ls[0].nstack + 1;
+    return 0;
+}
+
+// Appends instruction x to the current block, with nargs (0 to 2) operands a, b.
+// nargs < 0: x.a0 and x.na already name operands in the pool.
+fn emit(ins: []mut PInst, bl: []mut IBlock, lw: []mut i64, ls: []mut LState, x: Inst, a: i64, b: i64, nargs: i64) -> i64 {
+    if ls[0].cur < 0 {
+        return l_fail(mut ls[..], 4000, x.pos);  // IR00: statement after a terminating statement
+    }
+    let k: i64 = ls[0].ninst;
+    if k >= ls[0].cap_inst {
+        return l_fail(mut ls[..], capacity_code(), 1);
+    }
+    let mut i: Inst = x;
+    if nargs > 0 {
+        let at: i64 = pool_reserve(mut ls[..], nargs);
+        if at < 0 { return 0 - 1; }
+        lw[ls[0].p0 + at] = a;
+        if nargs > 1 { lw[ls[0].p0 + at + 1] = b; }
+        i.a0 = at;
+        i.na = nargs;
+    }
+    i.next = 0 - 1;
+    ins[k] = pack_inst(i);
+    ls[0].ninst = k + 1;
+    let blk: i64 = ls[0].cur;
+    if bl[blk].first < 0 {
+        bl[blk].first = k;
+    } else {
+        ins[bl[blk].last].next = enc_u32(k);
+    }
+    bl[blk].last = k;
+    if is_terminator(i.op) {
+        ls[0].cur = 0 - 1;
+    }
+    return k;
+}
+
+fn mk(op: i64, pos: i64) -> Inst {
+    let mut i: Inst = empty_inst();
+    i.op = op;
+    i.pos = pos;
+    return i;
+}

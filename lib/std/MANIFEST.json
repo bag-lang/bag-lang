@@ -1,0 +1,29 @@
+{
+  "schema_version": 1,
+  "library_version": "0.1.0-a7",
+  "compiler_abi": "0x000100A2",
+  "owner_stability_accepted": false,
+  "packages": [
+    {"module": "std::bytes", "file": "lib/std/bytes.bag", "layer": 0, "stability": "preview", "capabilities": [], "depends": []},
+    {"module": "std::algo", "file": "lib/std/algo.bag", "layer": 0, "stability": "preview", "capabilities": [], "depends": []},
+    {"module": "std::num", "file": "lib/std/num.bag", "layer": 0, "stability": "preview", "capabilities": [], "depends": []},
+    {"module": "std::binary", "file": "lib/std/binary.bag", "layer": 0, "stability": "preview", "capabilities": [], "depends": []},
+    {"module": "std::text", "file": "lib/std/text.bag", "layer": 1, "stability": "preview", "capabilities": [], "depends": ["std::bytes", "std::num"]},
+    {"module": "std::utf8", "file": "lib/std/utf8.bag", "layer": 1, "stability": "preview", "capabilities": [], "depends": ["std::bytes"]},
+    {"module": "std::hash", "file": "lib/std/hash.bag", "layer": 1, "stability": "preview", "capabilities": [], "depends": ["std::bytes"]},
+    {"module": "std::path", "file": "lib/std/path.bag", "layer": 1, "stability": "preview", "capabilities": [], "depends": ["std::bytes", "std::text"]},
+    {"module": "std::collections", "file": "lib/std/collections.bag", "layer": 1, "stability": "preview", "capabilities": [], "depends": ["std::hash"]},
+    {"module": "std::json", "file": "lib/std/json.bag", "layer": 1, "stability": "experimental", "capabilities": [], "depends": ["std::bytes", "std::num", "std::utf8"]},
+    {"module": "std::io", "file": "lib/std/io.bag", "layer": 2, "stability": "experimental", "capabilities": ["stdio"], "depends": ["std::bytes", "std::num"]},
+    {"module": "std::fs", "file": "lib/std/fs.bag", "layer": 2, "stability": "experimental", "capabilities": ["files"], "depends": ["lib/sys/files"]},
+    {"module": "std::time", "file": "lib/std/time.bag", "layer": 2, "stability": "experimental", "capabilities": ["clock"], "depends": ["std::num", "lib/sys/clock"]}
+  ],
+  "preserved_legacy": [
+    {"module": "util::text", "file": "lib/util/text.bag", "stability": "experimental", "capabilities": ["stdio"]},
+    {"module": "sys::00-sys", "file": "lib/sys/00-sys.bag", "stability": "experimental", "capabilities": ["host"]},
+    {"module": "sys::files", "file": "lib/sys/files.bag", "stability": "experimental", "capabilities": ["files"]},
+    {"module": "sys::clock", "file": "lib/sys/clock.bag", "stability": "experimental", "capabilities": ["clock"]},
+    {"module": "sys::console", "file": "lib/sys/console.bag", "stability": "experimental", "capabilities": ["console"]},
+    {"module": "sys::window", "file": "lib/sys/window.bag", "stability": "experimental", "capabilities": ["window"]}
+  ]
+}

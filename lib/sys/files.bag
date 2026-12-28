@@ -1,0 +1,15 @@
+// B8-CORE §4.9.1 (B-03): whole-file operations (ADR-0028 variant H0: no handle
+// is open between calls).
+enum WriteMode { CREATE_NEW, REPLACE, APPEND }
+
+fn file_size(path: []u8) -> i64 ! Sys {
+    return try sys_result(sys_file_size(path[..]));
+}
+
+fn file_read(path: []u8, offset: i64, buf: []mut u8) -> i64 ! Sys {
+    return try sys_result(sys_file_read(path[..], offset, mut buf[..]));
+}
+
+fn file_write(path: []u8, bytes: []u8, mode: WriteMode) -> i64 ! Sys {
+    return try sys_result(sys_file_write(path[..], bytes[..], mode as i64));
+}

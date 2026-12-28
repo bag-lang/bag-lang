@@ -1,0 +1,3 @@
+path vendor
+check ok
+return 1

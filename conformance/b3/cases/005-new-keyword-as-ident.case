@@ -1,0 +1,5 @@
+// case: b3-005
+// expect: reject P001
+// spec: B3-CORE §2.1: len is a keyword
+// ---
+fn main() -> i64 { let len = 1; return len; }

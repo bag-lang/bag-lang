@@ -1,0 +1,1057 @@
+// B9 native backend: the runtime, emitted as machine code at the start of the
+// text (ADR-0025, docs/design/B9-NATIVE-ABI.md). It replaces the C runtime of
+// emit_c.cpp (kRuntime, kHeapRuntime, kIoRuntime) and uses no C library:
+// Linux system calls (read, write, mmap, munmap, exit_group) or kernel32.dll
+// imports on Windows. The optional VirtualFree import is used only by the
+// experimental general allocation profile.
+//
+// Internal convention: arguments in rdi, rsi, rdx; result in rax; rbx (the
+// generated code's frame) is preserved, every other general register may be
+// clobbered. Windows calls realign the stack and reserve the shadow area.
+
+fn bss_fcommit() -> i64 { return 24; }
+fn bss_freserve() -> i64 { return 32; }
+fn bss_used() -> i64 { return 40; }
+fn bss_hbump() -> i64 { return 48; }
+fn bss_hcommit() -> i64 { return 56; }
+fn bss_hend() -> i64 { return 64; }
+fn bss_erropen() -> i64 { return 72; }
+fn bss_hin() -> i64 { return 80; }
+fn bss_hout() -> i64 { return 88; }
+fn bss_herr() -> i64 { return 96; }
+fn bss_outlen() -> i64 { return 104; }
+fn bss_tmp() -> i64 { return 112; }
+fn bss_tmp2() -> i64 { return 120; }
+fn bss_free() -> i64 { return 128; }     // 26 free lists, one per size class 2^k
+fn bss_num() -> i64 { return 336; }      // 32 bytes for a decimal
+fn bss_budget() -> i64 { return 368; }   // -1 means no injected allocation budget
+fn bss_out() -> i64 { return 384; }      // the standard output buffer
+fn out_cap() -> i64 { return 65536; }
+// B-03: a program that allows a host service also has the scratch area of 64-nsys.bag.
+fn bss_size_of(sys: i64, target: i64) -> i64 {
+    if (sys / 8) % 2 == 1 && target == 0 { return 384 + 65536 + sx_scratch_size() + sw_size() + sl_size(); }  // B-05
+    if (sys / 8) % 2 == 1 { return 384 + 65536 + sx_scratch_size() + sw_size() + sw_win_size(); }  // B-04: and the window's
+    if sys % 16 != 0 { return 384 + 65536 + sx_scratch_size(); }
+    return 384 + 65536;
+}
+
+// B3-02 §6.1: the abstract heap capacity H.
+fn heap_capacity() -> i64 { return 16777216; }
+// Address space reserved for the frame stack and for owned buffers.
+fn frame_reserve() -> i64 { return 4294967296; }
+fn heap_reserve() -> i64 { return 4294967296; }
+
+// Windows imports (63-nimage.bag nx_imp_name ids): one IAT entry each, in the image's import order.
+fn imp_get_std_handle() -> i64 { return 0; }
+fn imp_write_file() -> i64 { return 1; }
+fn imp_read_file() -> i64 { return 2; }
+fn imp_exit_process() -> i64 { return 3; }
+fn imp_virtual_alloc() -> i64 { return 4; }
+fn imp_get_last_error() -> i64 { return 5; }
+fn imp_virtual_free() -> i64 { return 34; }
+
+// ---- read-only messages (rdata, before the string literals) ----
+
+fn nx_msg_do(s: []u8, w: bool) -> i64 {
+    if w { write_stdout(s[..]); }
+    return len(s);
+}
+
+fn nx_msgs(g: []NG) -> i64 {
+    if g[0].obj && g[0].sys >= 16 { return 12; }
+    if g[0].general { return 11; }
+    return 10;
+}
+
+// Message id's length, written to standard output when w.
+fn nx_msg(id: i64, w: bool) -> i64 {
+    match id {
+        0 => { return nx_msg_do("trap OVERFLOW\n", w); }
+        1 => { return nx_msg_do("trap DIV_ZERO\n", w); }
+        2 => { return nx_msg_do("trap BOUNDS\n", w); }
+        3 => { return nx_msg_do("trap STACK_LIMIT\n", w); }
+        4 => { return nx_msg_do("return ", w); }
+        5 => { return nx_msg_do("\n", w); }
+        6 => { return nx_msg_do("bag runtime: out of memory for a call frame\n", w); }
+        7 => { return nx_msg_do("bag runtime: the host could not supply memory for an owned buffer\n", w); }
+        8 => { return nx_msg_do("bag runtime: cannot write output\n", w); }
+        10 => { return nx_msg_do("bag runtime: a size value exceeds this implementation's 64-bit representation\n", w); }
+        11 => { return nx_msg_do("trap INVALID_FOREIGN_VALUE\n", w); }
+        else => { return nx_msg_do("bag runtime: cannot read standard input\n", w); }
+    }
+}
+
+fn nx_msg_off(id: i64) -> i64 {
+    let mut off: i64 = 0;
+    let mut k: i64 = 0;
+    while k < id {
+        off = off + nx_msg(k, false);
+        k = k + 1;
+    }
+    return off;
+}
+
+// rsi = message id, rdx = its length.
+fn nx_msg_arg(cb: []mut u8, g: []mut NG, id: i64) -> i64 {
+    x_riplea(mut cb[..], mut g[..], 6, g[0].rdata_va + nx_msg_off(id));
+    return x_imm(mut cb[..], mut g[..], 2, nx_msg(id, false));
+}
+
+// ---- runtime labels (fx ids; 0 .. 10 are the entries of 61-ncode.bag) ----
+
+fn rl_exit() -> i64 { return 11; }
+fn rl_raw() -> i64 { return 12; }
+fn rl_fail4() -> i64 { return 13; }
+fn rl_flush() -> i64 { return 14; }
+fn rl_out() -> i64 { return 15; }
+fn rl_fmt() -> i64 { return 16; }
+fn rl_trap() -> i64 { return 17; }
+fn rl_err_nl() -> i64 { return 18; }
+fn rl_commit() -> i64 { return 19; }
+fn rl_reserve() -> i64 { return 20; }
+fn rl_iofail() -> i64 { return 21; }
+fn rl_framefail() -> i64 { return 22; }
+fn rl_hostfail() -> i64 { return 23; }
+fn rl_readfail() -> i64 { return 24; }
+fn rl_map() -> i64 { return 38; }
+fn rl_unmap() -> i64 { return 39; }
+fn rl_count(g: []NG) -> i64 {
+    if g[0].obj && g[0].sys >= 16 { return 42; }
+    if g[0].general { return 41; }
+    return 38;
+}
+
+fn nx_win(g: []NG) -> bool {
+    return g[0].target == 1;
+}
+
+fn nx_b(g: []NG, off: i64) -> i64 {
+    return g[0].bss_va + off;
+}
+
+fn nx_iat(g: []NG, k: i64) -> i64 {
+    return g[0].idata_va + nx_iat_off(nx_import_sys(g[..])) + 8 * nx_imp_slot(nx_import_sys(g[..]), k);
+}
+
+// Windows: an aligned stack with the shadow area, around one import call.
+fn nx_wpro(cb: []mut u8, g: []mut NG) -> i64 {
+    x_push(mut cb[..], mut g[..], 5);
+    x_mov(mut cb[..], mut g[..], 5, 4);
+    x_alui(mut cb[..], mut g[..], 4, 4, 0 - 16);
+    x_alui(mut cb[..], mut g[..], 5, 4, 48);
+    return 0;
+}
+
+fn nx_wepi(cb: []mut u8, g: []mut NG) -> i64 {
+    x_mov(mut cb[..], mut g[..], 4, 5);
+    x_pop(mut cb[..], mut g[..], 5);
+    return 0;
+}
+
+fn nx_label(g: []NG, fx: []mut i64, l: i64) -> i64 {
+    return x_place(g[..], mut fx[..], l);
+}
+
+// ---- process exit, raw writes and reads ----
+
+// exit(edi).
+fn nx_rt_exit(cb: []mut u8, g: []mut NG, fx: []mut i64) -> i64 {
+    nx_label(g[..], mut fx[..], rl_exit());
+    if (g[0].sys / 4) % 2 == 1 {  // B-03 (ADR-0028 §7): every exit restores the console
+        x_call(mut cb[..], mut g[..], mut fx[..], rl_console_restore());
+    }
+    if (g[0].sys / 8) % 2 == 1 {  // B-04 (ADR-0028 §7): and closes the window
+        x_call(mut cb[..], mut g[..], mut fx[..], rl_window_cleanup());
+    }
+    if nx_win(g[..]) {
+        nx_wpro(mut cb[..], mut g[..]);
+        x_mov(mut cb[..], mut g[..], 1, 7);
+        x_call_ind(mut cb[..], mut g[..], nx_iat(g[..], imp_exit_process()));
+        return 0;
+    }
+    x_imm(mut cb[..], mut g[..], 0, 231);
+    return x_syscall(mut cb[..], mut g[..]);
+}
+
+// raw write of rdx bytes at rsi to fd edi (1 or 2), repeating short writes: eax 0, or 1 on failure.
+fn nx_rt_raw(cb: []mut u8, g: []mut NG, fx: []mut i64) -> i64 {
+    nx_label(g[..], mut fx[..], rl_raw());
+    let top: i64 = x_new_label(mut g[..], mut fx[..]);
+    let ok: i64 = x_new_label(mut g[..], mut fx[..]);
+    let bad: i64 = x_new_label(mut g[..], mut fx[..]);
+    if nx_win(g[..]) {
+        let small: i64 = x_new_label(mut g[..], mut fx[..]);
+        let have: i64 = x_new_label(mut g[..], mut fx[..]);
+        x_push(mut cb[..], mut g[..], 12);
+        x_push(mut cb[..], mut g[..], 13);
+        x_push(mut cb[..], mut g[..], 14);
+        x_mov(mut cb[..], mut g[..], 12, 6);
+        x_mov(mut cb[..], mut g[..], 13, 2);
+        x_ripld(mut cb[..], mut g[..], 14, nx_b(g[..], bss_hout()));
+        x_alui(mut cb[..], mut g[..], 7, 7, 1);
+        x_jcc(mut cb[..], mut g[..], mut fx[..], 4, have);
+        x_ripld(mut cb[..], mut g[..], 14, nx_b(g[..], bss_herr()));
+        x_place(g[..], mut fx[..], have);
+        x_place(g[..], mut fx[..], top);
+        x_alurr(mut cb[..], mut g[..], 133, 13, 13);
+        x_jcc(mut cb[..], mut g[..], mut fx[..], 4, ok);
+        x_mov(mut cb[..], mut g[..], 8, 13);
+        x_imm(mut cb[..], mut g[..], 0, 1073741824);
+        x_alurr(mut cb[..], mut g[..], 57, 8, 0);
+        x_jcc(mut cb[..], mut g[..], mut fx[..], 6, small);
+        x_mov(mut cb[..], mut g[..], 8, 0);
+        x_place(g[..], mut fx[..], small);
+        nx_wpro(mut cb[..], mut g[..]);
+        x_mov(mut cb[..], mut g[..], 1, 14);
+        x_mov(mut cb[..], mut g[..], 2, 12);
+        x_riplea(mut cb[..], mut g[..], 9, nx_b(g[..], bss_tmp()));
+        x_imm(mut cb[..], mut g[..], 0, 0);
+        x_st(mut cb[..], mut g[..], 4, 32, 0);
+        x_call_ind(mut cb[..], mut g[..], nx_iat(g[..], imp_write_file()));
+        nx_wepi(mut cb[..], mut g[..]);
+        x_rr(mut cb[..], mut g[..], false, 133, 0, 0);  // test eax, eax: FALSE is a failure
+        x_jcc(mut cb[..], mut g[..], mut fx[..], 4, bad);
+        x_rip(mut cb[..], mut g[..], false, 139, 0, nx_b(g[..], bss_tmp()), 0);  // eax = bytes written
+        x_alurr(mut cb[..], mut g[..], 133, 0, 0);
+        x_jcc(mut cb[..], mut g[..], mut fx[..], 4, bad);
+        x_alurr(mut cb[..], mut g[..], 1, 12, 0);
+        x_alurr(mut cb[..], mut g[..], 41, 13, 0);
+        x_jmp(mut cb[..], mut g[..], mut fx[..], top);
+        x_place(g[..], mut fx[..], ok);
+        x_imm(mut cb[..], mut g[..], 0, 0);
+        x_pop(mut cb[..], mut g[..], 14);
+        x_pop(mut cb[..], mut g[..], 13);
+        x_pop(mut cb[..], mut g[..], 12);
+        x_ret(mut cb[..], mut g[..]);
+        x_place(g[..], mut fx[..], bad);
+        x_imm(mut cb[..], mut g[..], 0, 1);
+        x_pop(mut cb[..], mut g[..], 14);
+        x_pop(mut cb[..], mut g[..], 13);
+        x_pop(mut cb[..], mut g[..], 12);
+        return x_ret(mut cb[..], mut g[..]);
+    }
+    x_mov(mut cb[..], mut g[..], 8, 6);
+    x_mov(mut cb[..], mut g[..], 9, 2);
+    x_mov(mut cb[..], mut g[..], 10, 7);
+    x_place(g[..], mut fx[..], top);
+    x_alurr(mut cb[..], mut g[..], 133, 9, 9);
+    x_jcc(mut cb[..], mut g[..], mut fx[..], 4, ok);
+    x_imm(mut cb[..], mut g[..], 0, 1);
+    x_mov(mut cb[..], mut g[..], 7, 10);
+    x_mov(mut cb[..], mut g[..], 6, 8);
+    x_mov(mut cb[..], mut g[..], 2, 9);
+    x_syscall(mut cb[..], mut g[..]);
+    x_alui(mut cb[..], mut g[..], 7, 0, 0 - 4);   // EINTR: again
+    x_jcc(mut cb[..], mut g[..], mut fx[..], 4, top);
+    x_alurr(mut cb[..], mut g[..], 133, 0, 0);
+    x_jcc(mut cb[..], mut g[..], mut fx[..], 14, bad);  // an error, or nothing written
+    x_alurr(mut cb[..], mut g[..], 1, 8, 0);
+    x_alurr(mut cb[..], mut g[..], 41, 9, 0);
+    x_jmp(mut cb[..], mut g[..], mut fx[..], top);
+    x_place(g[..], mut fx[..], ok);
+    x_imm(mut cb[..], mut g[..], 0, 0);
+    x_ret(mut cb[..], mut g[..]);
+    x_place(g[..], mut fx[..], bad);
+    x_imm(mut cb[..], mut g[..], 0, 1);
+    return x_ret(mut cb[..], mut g[..]);
+}
+
+// read_stdin (B8-CORE §7.5, emit_c.cpp bag_io_read): rdi buffer, rsi length; rax = bytes read.
+// Reads until the buffer is full or the input ends; a host error is a resource failure (exit 4).
+// B8-CORE §7.6 (B-01): a non-empty read first delivers the buffered standard output, so a
+// peer sees every byte written before the program can block for input.
+fn nx_rt_read(cb: []mut u8, g: []mut NG, fx: []mut i64) -> i64 {
+    nx_label(g[..], mut fx[..], rt_read());
+    let top: i64 = x_new_label(mut g[..], mut fx[..]);
+    let done: i64 = x_new_label(mut g[..], mut fx[..]);
+    // Only an I/O program can call read_stdin, so a plain program's image stays as before B-01.
+    if g[0].io {
+        let read: i64 = x_new_label(mut g[..], mut fx[..]);
+        x_alurr(mut cb[..], mut g[..], 133, 6, 6);
+        x_jcc(mut cb[..], mut g[..], mut fx[..], 4, read);
+        x_push(mut cb[..], mut g[..], 7);
+        x_push(mut cb[..], mut g[..], 6);
+        x_call(mut cb[..], mut g[..], mut fx[..], rl_flush());
+        x_pop(mut cb[..], mut g[..], 6);
+        x_pop(mut cb[..], mut g[..], 7);
+        x_place(g[..], mut fx[..], read);
+    }
+    if nx_win(g[..]) {
+        let small: i64 = x_new_label(mut g[..], mut fx[..]);
+        let got: i64 = x_new_label(mut g[..], mut fx[..]);
+        x_push(mut cb[..], mut g[..], 12);
+        x_push(mut cb[..], mut g[..], 13);
+        x_push(mut cb[..], mut g[..], 14);
+        x_mov(mut cb[..], mut g[..], 12, 7);
+        x_mov(mut cb[..], mut g[..], 13, 6);
+        x_imm(mut cb[..], mut g[..], 14, 0);
+        x_place(g[..], mut fx[..], top);
+        x_alurr(mut cb[..], mut g[..], 57, 14, 13);
+        x_jcc(mut cb[..], mut g[..], mut fx[..], 13, done);
+        x_mov(mut cb[..], mut g[..], 8, 13);
+        x_alurr(mut cb[..], mut g[..], 41, 8, 14);
+        x_imm(mut cb[..], mut g[..], 0, 1073741824);
+        x_alurr(mut cb[..], mut g[..], 57, 8, 0);
+        x_jcc(mut cb[..], mut g[..], mut fx[..], 6, small);
+        x_mov(mut cb[..], mut g[..], 8, 0);
+        x_place(g[..], mut fx[..], small);
+        nx_wpro(mut cb[..], mut g[..]);
+        x_ripld(mut cb[..], mut g[..], 1, nx_b(g[..], bss_hin()));
+        x_mov(mut cb[..], mut g[..], 2, 12);
+        x_alurr(mut cb[..], mut g[..], 1, 2, 14);
+        x_riplea(mut cb[..], mut g[..], 9, nx_b(g[..], bss_tmp()));
+        x_imm(mut cb[..], mut g[..], 0, 0);
+        x_st(mut cb[..], mut g[..], 4, 32, 0);
+        x_call_ind(mut cb[..], mut g[..], nx_iat(g[..], imp_read_file()));
+        nx_wepi(mut cb[..], mut g[..]);
+        x_rr(mut cb[..], mut g[..], false, 133, 0, 0);
+        x_jcc(mut cb[..], mut g[..], mut fx[..], 5, got);
+        nx_wpro(mut cb[..], mut g[..]);
+        x_call_ind(mut cb[..], mut g[..], nx_iat(g[..], imp_get_last_error()));
+        nx_wepi(mut cb[..], mut g[..]);
+        x_rr(mut cb[..], mut g[..], false, 129, 7, 0);  // cmp eax, ERROR_BROKEN_PIPE: the writer closed the pipe
+        x_d(mut cb[..], mut g[..], 109);
+        x_jcc(mut cb[..], mut g[..], mut fx[..], 4, done);
+        x_jmp(mut cb[..], mut g[..], mut fx[..], rl_readfail());
+        x_place(g[..], mut fx[..], got);
+        x_rip(mut cb[..], mut g[..], false, 139, 0, nx_b(g[..], bss_tmp()), 0);
+        x_alurr(mut cb[..], mut g[..], 133, 0, 0);
+        x_jcc(mut cb[..], mut g[..], mut fx[..], 4, done);
+        x_alurr(mut cb[..], mut g[..], 1, 14, 0);
+        x_jmp(mut cb[..], mut g[..], mut fx[..], top);
+        x_place(g[..], mut fx[..], done);
+        x_mov(mut cb[..], mut g[..], 0, 14);
+        x_pop(mut cb[..], mut g[..], 14);
+        x_pop(mut cb[..], mut g[..], 13);
+        x_pop(mut cb[..], mut g[..], 12);
+        return x_ret(mut cb[..], mut g[..]);
+    }
+    x_mov(mut cb[..], mut g[..], 8, 7);
+    x_mov(mut cb[..], mut g[..], 9, 6);
+    x_imm(mut cb[..], mut g[..], 10, 0);
+    x_place(g[..], mut fx[..], top);
+    x_alurr(mut cb[..], mut g[..], 57, 10, 9);
+    x_jcc(mut cb[..], mut g[..], mut fx[..], 13, done);
+    x_imm(mut cb[..], mut g[..], 0, 0);
+    x_imm(mut cb[..], mut g[..], 7, 0);
+    x_mov(mut cb[..], mut g[..], 6, 8);
+    x_alurr(mut cb[..], mut g[..], 1, 6, 10);
+    x_mov(mut cb[..], mut g[..], 2, 9);
+    x_alurr(mut cb[..], mut g[..], 41, 2, 10);
+    x_syscall(mut cb[..], mut g[..]);
+    x_alui(mut cb[..], mut g[..], 7, 0, 0 - 4);
+    x_jcc(mut cb[..], mut g[..], mut fx[..], 4, top);
+    x_alurr(mut cb[..], mut g[..], 133, 0, 0);
+    x_jcc(mut cb[..], mut g[..], mut fx[..], 8, rl_readfail());
+    x_jcc(mut cb[..], mut g[..], mut fx[..], 4, done);
+    x_alurr(mut cb[..], mut g[..], 1, 10, 0);
+    x_jmp(mut cb[..], mut g[..], mut fx[..], top);
+    x_place(g[..], mut fx[..], done);
+    x_mov(mut cb[..], mut g[..], 0, 10);
+    return x_ret(mut cb[..], mut g[..]);
+}
+
+// commit (rdi address, rsi length) of reserved memory: rax nonzero on success.
+// Linux maps the reservation with MAP_NORESERVE, so there is nothing to do.
+fn nx_rt_commit(cb: []mut u8, g: []mut NG, fx: []mut i64) -> i64 {
+    nx_label(g[..], mut fx[..], rl_commit());
+    if nx_win(g[..]) {
+        nx_wpro(mut cb[..], mut g[..]);
+        x_mov(mut cb[..], mut g[..], 1, 7);
+        x_mov(mut cb[..], mut g[..], 2, 6);
+        x_imm(mut cb[..], mut g[..], 8, 4096);  // MEM_COMMIT
+        x_imm(mut cb[..], mut g[..], 9, 4);     // PAGE_READWRITE
+        x_call_ind(mut cb[..], mut g[..], nx_iat(g[..], imp_virtual_alloc()));
+        nx_wepi(mut cb[..], mut g[..]);
+        return x_ret(mut cb[..], mut g[..]);
+    }
+    x_imm(mut cb[..], mut g[..], 0, 1);
+    return x_ret(mut cb[..], mut g[..]);
+}
+
+// reserve (rsi bytes) of address space: rax its base, or 0.
+fn nx_rt_reserve(cb: []mut u8, g: []mut NG, fx: []mut i64) -> i64 {
+    nx_label(g[..], mut fx[..], rl_reserve());
+    if nx_win(g[..]) {
+        nx_wpro(mut cb[..], mut g[..]);
+        x_imm(mut cb[..], mut g[..], 1, 0);
+        x_mov(mut cb[..], mut g[..], 2, 6);
+        x_imm(mut cb[..], mut g[..], 8, 8192);  // MEM_RESERVE
+        x_imm(mut cb[..], mut g[..], 9, 4);
+        x_call_ind(mut cb[..], mut g[..], nx_iat(g[..], imp_virtual_alloc()));
+        nx_wepi(mut cb[..], mut g[..]);
+        return x_ret(mut cb[..], mut g[..]);
+    }
+    let ok: i64 = x_new_label(mut g[..], mut fx[..]);
+    x_imm(mut cb[..], mut g[..], 0, 9);       // mmap
+    x_imm(mut cb[..], mut g[..], 7, 0);
+    x_imm(mut cb[..], mut g[..], 2, 3);       // PROT_READ | PROT_WRITE
+    x_imm(mut cb[..], mut g[..], 10, 16418);  // MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE
+    x_imm64(mut cb[..], mut g[..], 8, 0 - 1);
+    x_imm(mut cb[..], mut g[..], 9, 0);
+    x_syscall(mut cb[..], mut g[..]);
+    x_alui(mut cb[..], mut g[..], 7, 0, 0 - 4096);
+    x_jcc(mut cb[..], mut g[..], mut fx[..], 6, ok);  // below -4096 (unsigned): an address
+    x_imm(mut cb[..], mut g[..], 0, 0);
+    x_place(g[..], mut fx[..], ok);
+    return x_ret(mut cb[..], mut g[..]);
+}
+
+// ---- buffered standard output ----
+
+// flush: writes the buffer. A failure is a resource failure (bag_io_fail), in a plain program's
+// outcome line too (B8-CORE §7.5, §9.1; W5, D-18), as emit_c.cpp checks its printf.
+fn nx_rt_flush(cb: []mut u8, g: []mut NG, fx: []mut i64) -> i64 {
+    nx_label(g[..], mut fx[..], rl_flush());
+    let done: i64 = x_new_label(mut g[..], mut fx[..]);
+    x_ripld(mut cb[..], mut g[..], 2, nx_b(g[..], bss_outlen()));
+    x_alurr(mut cb[..], mut g[..], 133, 2, 2);
+    x_jcc(mut cb[..], mut g[..], mut fx[..], 4, done);
+    x_imm(mut cb[..], mut g[..], 7, 1);
+    x_riplea(mut cb[..], mut g[..], 6, nx_b(g[..], bss_out()));
+    x_call(mut cb[..], mut g[..], mut fx[..], rl_raw());
+    x_imm(mut cb[..], mut g[..], 1, 0);
+    x_ripst(mut cb[..], mut g[..], nx_b(g[..], bss_outlen()), 1);
+    x_alurr(mut cb[..], mut g[..], 133, 0, 0);
+    x_jcc(mut cb[..], mut g[..], mut fx[..], 5, rl_iofail());
+    x_place(g[..], mut fx[..], done);
+    return x_ret(mut cb[..], mut g[..]);
+}
+
+// out: appends rdx bytes at rsi to the standard output buffer.
+fn nx_rt_out(cb: []mut u8, g: []mut NG, fx: []mut i64) -> i64 {
+    nx_label(g[..], mut fx[..], rl_out());
+    let fits: i64 = x_new_label(mut g[..], mut fx[..]);
+    let done: i64 = x_new_label(mut g[..], mut fx[..]);
+    x_ripld(mut cb[..], mut g[..], 0, nx_b(g[..], bss_outlen()));
+    x_imm(mut cb[..], mut g[..], 1, out_cap());
+    x_alurr(mut cb[..], mut g[..], 41, 1, 0);
+    x_alurr(mut cb[..], mut g[..], 57, 2, 1);
+    x_jcc(mut cb[..], mut g[..], mut fx[..], 6, fits);
+    x_push(mut cb[..], mut g[..], 6);
+    x_push(mut cb[..], mut g[..], 2);
+    x_call(mut cb[..], mut g[..], mut fx[..], rl_flush());
+    x_pop(mut cb[..], mut g[..], 2);
+    x_pop(mut cb[..], mut g[..], 6);
+    x_alui(mut cb[..], mut g[..], 7, 2, out_cap());
+    x_jcc(mut cb[..], mut g[..], mut fx[..], 2, fits);
+    x_imm(mut cb[..], mut g[..], 7, 1);  // larger than the buffer: written directly
+    x_call(mut cb[..], mut g[..], mut fx[..], rl_raw());
+    if g[0].io {
+        x_alurr(mut cb[..], mut g[..], 133, 0, 0);
+        x_jcc(mut cb[..], mut g[..], mut fx[..], 5, rl_iofail());
+    }
+    x_jmp(mut cb[..], mut g[..], mut fx[..], done);
+    x_place(g[..], mut fx[..], fits);
+    x_ripld(mut cb[..], mut g[..], 0, nx_b(g[..], bss_outlen()));
+    x_riplea(mut cb[..], mut g[..], 7, nx_b(g[..], bss_out()));
+    x_alurr(mut cb[..], mut g[..], 1, 7, 0);
+    x_mov(mut cb[..], mut g[..], 1, 2);
+    x_rep_movsb(mut cb[..], mut g[..]);
+    x_alurr(mut cb[..], mut g[..], 1, 0, 2);
+    x_ripst(mut cb[..], mut g[..], nx_b(g[..], bss_outlen()), 0);
+    x_place(g[..], mut fx[..], done);
+    return x_ret(mut cb[..], mut g[..]);
+}
+
+// write_stdout (rdi, rsi) -> rax = rsi: buffered, like C's stdout.
+fn nx_rt_write_out(cb: []mut u8, g: []mut NG, fx: []mut i64) -> i64 {
+    nx_label(g[..], mut fx[..], rt_write_out());
+    x_push(mut cb[..], mut g[..], 6);
+    x_mov(mut cb[..], mut g[..], 2, 6);
+    x_mov(mut cb[..], mut g[..], 6, 7);
+    x_call(mut cb[..], mut g[..], mut fx[..], rl_out());
+    x_pop(mut cb[..], mut g[..], 0);
+    return x_ret(mut cb[..], mut g[..]);
+}
+
+// write_stderr (rdi, rsi) -> rax = rsi: unbuffered; records whether err ends without LF (bag_err_open).
+fn nx_rt_write_err(cb: []mut u8, g: []mut NG, fx: []mut i64) -> i64 {
+    nx_label(g[..], mut fx[..], rt_write_err());
+    let empty: i64 = x_new_label(mut g[..], mut fx[..]);
+    x_alurr(mut cb[..], mut g[..], 133, 6, 6);
+    x_jcc(mut cb[..], mut g[..], mut fx[..], 4, empty);
+    x_push(mut cb[..], mut g[..], 6);
+    x_push(mut cb[..], mut g[..], 7);
+    x_mov(mut cb[..], mut g[..], 2, 6);
+    x_mov(mut cb[..], mut g[..], 6, 7);
+    x_imm(mut cb[..], mut g[..], 7, 2);
+    x_call(mut cb[..], mut g[..], mut fx[..], rl_raw());
+    x_alurr(mut cb[..], mut g[..], 133, 0, 0);
+    x_jcc(mut cb[..], mut g[..], mut fx[..], 5, rl_iofail());
+    x_pop(mut cb[..], mut g[..], 7);
+    x_pop(mut cb[..], mut g[..], 6);
+    x_mov(mut cb[..], mut g[..], 1, 7);
+    x_alurr(mut cb[..], mut g[..], 1, 1, 6);
+    x_ldw(mut cb[..], mut g[..], 1, 0, 1, 0 - 1);
+    x_alui(mut cb[..], mut g[..], 7, 0, 10);
+    x_setcc(mut cb[..], mut g[..], 5);
+    x_ripst(mut cb[..], mut g[..], nx_b(g[..], bss_erropen()), 0);
+    x_place(g[..], mut fx[..], empty);
+    x_mov(mut cb[..], mut g[..], 0, 6);
+    return x_ret(mut cb[..], mut g[..]);
+}
+
+// err_nl: before an outcome line, an LF if err is open (B8-CORE §9.2).
+fn nx_rt_err_nl(cb: []mut u8, g: []mut NG, fx: []mut i64) -> i64 {
+    nx_label(g[..], mut fx[..], rl_err_nl());
+    let done: i64 = x_new_label(mut g[..], mut fx[..]);
+    x_ripld(mut cb[..], mut g[..], 0, nx_b(g[..], bss_erropen()));
+    x_alurr(mut cb[..], mut g[..], 133, 0, 0);
+    x_jcc(mut cb[..], mut g[..], mut fx[..], 4, done);
+    x_imm(mut cb[..], mut g[..], 7, 2);
+    nx_msg_arg(mut cb[..], mut g[..], 5);
+    x_call(mut cb[..], mut g[..], mut fx[..], rl_raw());
+    x_alurr(mut cb[..], mut g[..], 133, 0, 0);
+    x_jcc(mut cb[..], mut g[..], mut fx[..], 5, rl_iofail());
+    x_place(g[..], mut fx[..], done);
+    return x_ret(mut cb[..], mut g[..]);
+}
+
+// fmt: rax as a decimal in the number buffer; rsi its start, rdx its length.
+fn nx_rt_fmt(cb: []mut u8, g: []mut NG, fx: []mut i64) -> i64 {
+    nx_label(g[..], mut fx[..], rl_fmt());
+    let pos_l: i64 = x_new_label(mut g[..], mut fx[..]);
+    let digit: i64 = x_new_label(mut g[..], mut fx[..]);
+    let done: i64 = x_new_label(mut g[..], mut fx[..]);
+    x_riplea(mut cb[..], mut g[..], 7, nx_b(g[..], bss_num() + 32));
+    x_mov(mut cb[..], mut g[..], 8, 0);
+    x_alurr(mut cb[..], mut g[..], 133, 0, 0);
+    x_jcc(mut cb[..], mut g[..], mut fx[..], 9, pos_l);
+    x_f7(mut cb[..], mut g[..], 3, 0);  // INT64_MIN stays 2^63 as an unsigned value
+    x_place(g[..], mut fx[..], pos_l);
+    x_imm(mut cb[..], mut g[..], 1, 10);
+    x_place(g[..], mut fx[..], digit);
+    x_imm(mut cb[..], mut g[..], 2, 0);
+    x_f7(mut cb[..], mut g[..], 6, 1);
+    x_alui(mut cb[..], mut g[..], 0, 2, 48);
+    x_alui(mut cb[..], mut g[..], 5, 7, 1);
+    x_stw(mut cb[..], mut g[..], 1, 7, 0, 2);
+    x_alurr(mut cb[..], mut g[..], 133, 0, 0);
+    x_jcc(mut cb[..], mut g[..], mut fx[..], 5, digit);
+    x_alurr(mut cb[..], mut g[..], 133, 8, 8);
+    x_jcc(mut cb[..], mut g[..], mut fx[..], 9, done);
+    x_alui(mut cb[..], mut g[..], 5, 7, 1);
+    x_imm(mut cb[..], mut g[..], 2, 45);
+    x_stw(mut cb[..], mut g[..], 1, 7, 0, 2);
+    x_place(g[..], mut fx[..], done);
+    x_mov(mut cb[..], mut g[..], 6, 7);
+    x_riplea(mut cb[..], mut g[..], 2, nx_b(g[..], bss_num() + 32));
+    x_alurr(mut cb[..], mut g[..], 41, 2, 7);
+    return x_ret(mut cb[..], mut g[..]);
+}
+
+// ---- traps and outcomes ----
+
+// The trap entries (emit_c.cpp bag_trap): "trap KIND\n" on stdout (a plain program) or as the
+// outcome line on stderr (an I/O program), then exit status 3.
+fn nx_rt_traps(cb: []mut u8, g: []mut NG, fx: []mut i64) -> i64 {
+    let mut k: i64 = 0;
+    while k < 4 {
+        nx_label(g[..], mut fx[..], rt_trap_overflow() + k);
+        if g[0].general && rt_trap_overflow() + k == rt_trap_stack() {  // no language limit: only an injected budget gets here
+            x_jmp(mut cb[..], mut g[..], mut fx[..], rl_framefail());
+        } else {
+            nx_msg_arg(mut cb[..], mut g[..], k);
+            x_jmp(mut cb[..], mut g[..], mut fx[..], rl_trap());
+        }
+        k = k + 1;
+    }
+    if g[0].obj && g[0].sys >= 16 {
+        nx_label(g[..], mut fx[..], rt_invalid_foreign());
+        nx_msg_arg(mut cb[..], mut g[..], 11);
+        x_jmp(mut cb[..], mut g[..], mut fx[..], rl_trap());
+    }
+    nx_label(g[..], mut fx[..], rl_trap());
+    if g[0].io {
+        x_push(mut cb[..], mut g[..], 6);
+        x_push(mut cb[..], mut g[..], 2);
+        x_call(mut cb[..], mut g[..], mut fx[..], rl_flush());
+        x_call(mut cb[..], mut g[..], mut fx[..], rl_err_nl());
+        x_pop(mut cb[..], mut g[..], 2);
+        x_pop(mut cb[..], mut g[..], 6);
+        x_imm(mut cb[..], mut g[..], 7, 2);
+        x_call(mut cb[..], mut g[..], mut fx[..], rl_raw());
+        x_alurr(mut cb[..], mut g[..], 133, 0, 0);
+        x_jcc(mut cb[..], mut g[..], mut fx[..], 5, rl_iofail());
+    } else {
+        x_call(mut cb[..], mut g[..], mut fx[..], rl_out());
+        x_call(mut cb[..], mut g[..], mut fx[..], rl_flush());
+    }
+    x_imm(mut cb[..], mut g[..], 7, 3);
+    x_jmp(mut cb[..], mut g[..], mut fx[..], rl_exit());
+    // Resource failures (exit 4): a message on stderr.
+    nx_label(g[..], mut fx[..], rl_fail4());
+    x_imm(mut cb[..], mut g[..], 7, 2);
+    x_call(mut cb[..], mut g[..], mut fx[..], rl_raw());
+    x_imm(mut cb[..], mut g[..], 7, 4);
+    x_jmp(mut cb[..], mut g[..], mut fx[..], rl_exit());
+    nx_label(g[..], mut fx[..], rl_framefail());
+    nx_msg_arg(mut cb[..], mut g[..], 6);
+    x_jmp(mut cb[..], mut g[..], mut fx[..], rl_fail4());
+    nx_label(g[..], mut fx[..], rl_hostfail());
+    nx_msg_arg(mut cb[..], mut g[..], 7);
+    x_jmp(mut cb[..], mut g[..], mut fx[..], rl_fail4());
+    nx_label(g[..], mut fx[..], rl_iofail());
+    nx_msg_arg(mut cb[..], mut g[..], 8);
+    x_jmp(mut cb[..], mut g[..], mut fx[..], rl_fail4());
+    if g[0].general {
+        nx_label(g[..], mut fx[..], rt_size_fail());
+        nx_msg_arg(mut cb[..], mut g[..], 10);
+        x_jmp(mut cb[..], mut g[..], mut fx[..], rl_fail4());
+    }
+    nx_label(g[..], mut fx[..], rl_readfail());
+    nx_msg_arg(mut cb[..], mut g[..], 9);
+    return x_jmp(mut cb[..], mut g[..], mut fx[..], rl_fail4());
+}
+
+// The outcome after main returned rax (emit_c.cpp main): `return V`.
+fn nx_rt_outcome(cb: []mut u8, g: []mut NG, fx: []mut i64) -> i64 {
+    x_ripst(mut cb[..], mut g[..], nx_b(g[..], bss_tmp2()), 0);
+    if !g[0].io {  // stdout, exit status 0
+        nx_msg_arg(mut cb[..], mut g[..], 4);
+        x_call(mut cb[..], mut g[..], mut fx[..], rl_out());
+        x_ripld(mut cb[..], mut g[..], 0, nx_b(g[..], bss_tmp2()));
+        x_call(mut cb[..], mut g[..], mut fx[..], rl_fmt());
+        x_call(mut cb[..], mut g[..], mut fx[..], rl_out());
+        nx_msg_arg(mut cb[..], mut g[..], 5);
+        x_call(mut cb[..], mut g[..], mut fx[..], rl_out());
+        x_call(mut cb[..], mut g[..], mut fx[..], rl_flush());
+        x_imm(mut cb[..], mut g[..], 7, 0);
+        return x_jmp(mut cb[..], mut g[..], mut fx[..], rl_exit());
+    }
+    // B8-CORE §9.2: stdout first, then the outcome line on stderr; status 0 for `return 0`, else 1.
+    x_call(mut cb[..], mut g[..], mut fx[..], rl_flush());
+    x_call(mut cb[..], mut g[..], mut fx[..], rl_err_nl());
+    let mut part: i64 = 0;
+    while part < 3 {
+        if part == 0 { nx_msg_arg(mut cb[..], mut g[..], 4); }
+        if part == 1 {
+            x_ripld(mut cb[..], mut g[..], 0, nx_b(g[..], bss_tmp2()));
+            x_call(mut cb[..], mut g[..], mut fx[..], rl_fmt());
+        }
+        if part == 2 { nx_msg_arg(mut cb[..], mut g[..], 5); }
+        x_imm(mut cb[..], mut g[..], 7, 2);
+        x_call(mut cb[..], mut g[..], mut fx[..], rl_raw());
+        x_alurr(mut cb[..], mut g[..], 133, 0, 0);
+        x_jcc(mut cb[..], mut g[..], mut fx[..], 5, rl_iofail());
+        part = part + 1;
+    }
+    x_ripld(mut cb[..], mut g[..], 0, nx_b(g[..], bss_tmp2()));
+    x_alurr(mut cb[..], mut g[..], 133, 0, 0);
+    x_setcc(mut cb[..], mut g[..], 5);
+    x_mov(mut cb[..], mut g[..], 7, 0);
+    return x_jmp(mut cb[..], mut g[..], mut fx[..], rl_exit());
+}
+
+// ---- frames and owned buffers ----
+
+// frame_grow (rax = the new frame top): commits frame memory up to it plus the
+// largest parameter area (so a caller can always write its arguments), or exits 4.
+// D-38: skip rl_commit when rax + slack <= fcommit (for example, startup with
+// slack == 0 on a 1 MiB-aligned ASLR base) so Windows never sees a 0-byte commit.
+fn nx_rt_frame_grow(cb: []mut u8, g: []mut NG, fx: []mut i64) -> i64 {
+    nx_label(g[..], mut fx[..], rt_frame_grow());
+    let capped: i64 = x_new_label(mut g[..], mut fx[..]);
+    let setlimit: i64 = x_new_label(mut g[..], mut fx[..]);
+    x_imm64(mut cb[..], mut g[..], 1, g[0].slack);
+    x_alurr(mut cb[..], mut g[..], 1, 1, 0);
+    x_jcc(mut cb[..], mut g[..], mut fx[..], 2, rl_framefail());
+    x_rip(mut cb[..], mut g[..], true, 59, 1, nx_b(g[..], bss_freserve()), 0);
+    x_jcc(mut cb[..], mut g[..], mut fx[..], 7, rl_framefail());
+    x_push(mut cb[..], mut g[..], 12);
+    x_ripld(mut cb[..], mut g[..], 12, nx_b(g[..], bss_fcommit()));
+    x_alurr(mut cb[..], mut g[..], 57, 1, 12);
+    x_jcc(mut cb[..], mut g[..], mut fx[..], 6, setlimit);
+    x_alui(mut cb[..], mut g[..], 0, 1, 1048575);
+    x_alui(mut cb[..], mut g[..], 4, 1, 0 - 1048576);
+    x_rip(mut cb[..], mut g[..], true, 59, 1, nx_b(g[..], bss_freserve()), 0);
+    x_jcc(mut cb[..], mut g[..], mut fx[..], 6, capped);
+    x_ripld(mut cb[..], mut g[..], 1, nx_b(g[..], bss_freserve()));
+    x_place(g[..], mut fx[..], capped);
+    x_mov(mut cb[..], mut g[..], 7, 12);
+    x_mov(mut cb[..], mut g[..], 12, 1);
+    x_mov(mut cb[..], mut g[..], 6, 12);
+    x_alurr(mut cb[..], mut g[..], 41, 6, 7);
+    x_call(mut cb[..], mut g[..], mut fx[..], rl_commit());
+    x_alurr(mut cb[..], mut g[..], 133, 0, 0);
+    x_jcc(mut cb[..], mut g[..], mut fx[..], 4, rl_framefail());
+    x_ripst(mut cb[..], mut g[..], nx_b(g[..], bss_fcommit()), 12);
+    x_place(g[..], mut fx[..], setlimit);
+    x_imm64(mut cb[..], mut g[..], 0, g[0].slack);
+    x_mov(mut cb[..], mut g[..], 1, 12);
+    x_alurr(mut cb[..], mut g[..], 41, 1, 0);
+    x_ripst(mut cb[..], mut g[..], nx_b(g[..], bss_flimit()), 1);
+    x_pop(mut cb[..], mut g[..], 12);
+    return x_ret(mut cb[..], mut g[..]);
+}
+
+// rax = &free_list[rdx] in r10.
+fn nx_free_list(cb: []mut u8, g: []mut NG) -> i64 {
+    x_riplea(mut cb[..], mut g[..], 10, nx_b(g[..], bss_free()));
+    x_imuli(mut cb[..], mut g[..], 0, 2, 8);
+    x_alurr(mut cb[..], mut g[..], 1, 10, 0);
+    return 0;
+}
+
+// Map a private writable region of rsi bytes; return its base or zero.
+fn nx_rt_general_map(cb: []mut u8, g: []mut NG, fx: []mut i64) -> i64 {
+    nx_label(g[..], mut fx[..], rl_map());
+    if nx_win(g[..]) {
+        nx_wpro(mut cb[..], mut g[..]);
+        x_imm(mut cb[..], mut g[..], 1, 0);
+        x_mov(mut cb[..], mut g[..], 2, 6);
+        x_imm(mut cb[..], mut g[..], 8, 12288); // MEM_RESERVE | MEM_COMMIT
+        x_imm(mut cb[..], mut g[..], 9, 4);     // PAGE_READWRITE
+        x_call_ind(mut cb[..], mut g[..], nx_iat(g[..], imp_virtual_alloc()));
+        nx_wepi(mut cb[..], mut g[..]);
+        return x_ret(mut cb[..], mut g[..]);
+    }
+    let ok: i64 = x_new_label(mut g[..], mut fx[..]);
+    x_imm(mut cb[..], mut g[..], 0, 9);      // mmap
+    x_imm(mut cb[..], mut g[..], 7, 0);      // address hint
+    x_imm(mut cb[..], mut g[..], 2, 3);      // PROT_READ | PROT_WRITE
+    x_imm(mut cb[..], mut g[..], 10, 34);    // MAP_PRIVATE | MAP_ANONYMOUS
+    x_imm64(mut cb[..], mut g[..], 8, 0 - 1); // fd = -1
+    x_imm(mut cb[..], mut g[..], 9, 0);      // offset
+    x_syscall(mut cb[..], mut g[..]);
+    x_alui(mut cb[..], mut g[..], 7, 0, 0 - 4096);
+    x_jcc(mut cb[..], mut g[..], mut fx[..], 6, ok);
+    x_imm(mut cb[..], mut g[..], 0, 0);
+    x_place(g[..], mut fx[..], ok);
+    return x_ret(mut cb[..], mut g[..]);
+}
+
+// Unmap rdi base and rsi length. Result is Windows BOOL or Linux 0/-errno.
+fn nx_rt_general_unmap(cb: []mut u8, g: []mut NG, fx: []mut i64) -> i64 {
+    nx_label(g[..], mut fx[..], rl_unmap());
+    if nx_win(g[..]) {
+        nx_wpro(mut cb[..], mut g[..]);
+        x_mov(mut cb[..], mut g[..], 1, 7);
+        x_imm(mut cb[..], mut g[..], 2, 0);
+        x_imm(mut cb[..], mut g[..], 8, 32768); // MEM_RELEASE
+        x_call_ind(mut cb[..], mut g[..], nx_iat(g[..], imp_virtual_free()));
+        nx_wepi(mut cb[..], mut g[..]);
+        return x_ret(mut cb[..], mut g[..]);
+    }
+    x_imm(mut cb[..], mut g[..], 0, 11); // munmap
+    x_syscall(mut cb[..], mut g[..]);
+    return x_ret(mut cb[..], mut g[..]);
+}
+
+// alloc (rdi = n elements, rsi = element size) -> rax, or 0 for Alloc.EXHAUSTED
+// (emit_c.cpp bag_heap_alloc): n < 0 traps BOUNDS; the capacity check divides,
+// so nothing overflows. Blocks are size classes of 2^k bytes with a 16-byte
+// header (class, element bytes), reused through one free list per class.
+fn nx_rt_alloc(cb: []mut u8, g: []mut NG, fx: []mut i64) -> i64 {
+    nx_label(g[..], mut fx[..], rt_alloc());
+    if g[0].general {
+        let exhausted: i64 = x_new_label(mut g[..], mut fx[..]);
+        let unlimited: i64 = x_new_label(mut g[..], mut fx[..]);
+        let mapped: i64 = x_new_label(mut g[..], mut fx[..]);
+        x_alurr(mut cb[..], mut g[..], 133, 7, 7);
+        x_jcc(mut cb[..], mut g[..], mut fx[..], 8, rt_trap_bounds());
+        x_mov(mut cb[..], mut g[..], 0, 7);
+        x_f7(mut cb[..], mut g[..], 4, 6); // unsigned RDX:RAX = n * element_size
+        x_alurr(mut cb[..], mut g[..], 133, 2, 2);
+        x_jcc(mut cb[..], mut g[..], mut fx[..], 5, exhausted);
+        x_alurr(mut cb[..], mut g[..], 133, 0, 0);
+        x_jcc(mut cb[..], mut g[..], mut fx[..], 8, exhausted);
+        x_ripst(mut cb[..], mut g[..], nx_b(g[..], bss_tmp2()), 0); // requested abstract bytes
+        x_alui(mut cb[..], mut g[..], 0, 0, 16);
+        x_jcc(mut cb[..], mut g[..], mut fx[..], 2, exhausted);
+        x_alurr(mut cb[..], mut g[..], 133, 0, 0);
+        x_jcc(mut cb[..], mut g[..], mut fx[..], 8, exhausted);
+        x_alui(mut cb[..], mut g[..], 0, 0, 4095);
+        x_jcc(mut cb[..], mut g[..], mut fx[..], 2, exhausted);
+        x_alurr(mut cb[..], mut g[..], 133, 0, 0);
+        x_jcc(mut cb[..], mut g[..], mut fx[..], 8, exhausted);
+        x_alui(mut cb[..], mut g[..], 4, 0, 0 - 4096);
+        x_ripst(mut cb[..], mut g[..], nx_b(g[..], bss_tmp()), 0); // page-rounded mapping size
+        x_ripld(mut cb[..], mut g[..], 0, nx_b(g[..], bss_budget()));
+        x_imm64(mut cb[..], mut g[..], 1, 0 - 1);
+        x_alurr(mut cb[..], mut g[..], 57, 0, 1);
+        x_jcc(mut cb[..], mut g[..], mut fx[..], 4, unlimited);
+        x_ripld(mut cb[..], mut g[..], 1, nx_b(g[..], bss_used()));
+        x_alurr(mut cb[..], mut g[..], 57, 0, 1);
+        x_jcc(mut cb[..], mut g[..], mut fx[..], 2, exhausted);
+        x_alurr(mut cb[..], mut g[..], 41, 0, 1);
+        x_ripld(mut cb[..], mut g[..], 2, nx_b(g[..], bss_tmp2()));
+        x_alurr(mut cb[..], mut g[..], 57, 2, 0);
+        x_jcc(mut cb[..], mut g[..], mut fx[..], 7, exhausted);
+        x_place(g[..], mut fx[..], unlimited);
+        x_ripld(mut cb[..], mut g[..], 0, nx_b(g[..], bss_used()));
+        x_ripld(mut cb[..], mut g[..], 2, nx_b(g[..], bss_tmp2()));
+        x_alurr(mut cb[..], mut g[..], 1, 0, 2);
+        x_jcc(mut cb[..], mut g[..], mut fx[..], 0, exhausted);
+        x_ripld(mut cb[..], mut g[..], 6, nx_b(g[..], bss_tmp()));
+        x_call(mut cb[..], mut g[..], mut fx[..], rl_map());
+        x_alurr(mut cb[..], mut g[..], 133, 0, 0);
+        x_jcc(mut cb[..], mut g[..], mut fx[..], 4, exhausted);
+        x_ripld(mut cb[..], mut g[..], 1, nx_b(g[..], bss_tmp()));
+        x_st(mut cb[..], mut g[..], 0, 0, 1);
+        x_ripld(mut cb[..], mut g[..], 1, nx_b(g[..], bss_tmp2()));
+        x_st(mut cb[..], mut g[..], 0, 8, 1);
+        x_ripld(mut cb[..], mut g[..], 1, nx_b(g[..], bss_used()));
+        x_ripld(mut cb[..], mut g[..], 2, nx_b(g[..], bss_tmp2()));
+        x_alurr(mut cb[..], mut g[..], 1, 1, 2);
+        x_ripst(mut cb[..], mut g[..], nx_b(g[..], bss_used()), 1);
+        x_alui(mut cb[..], mut g[..], 0, 0, 16);
+        x_ret(mut cb[..], mut g[..]);
+        x_place(g[..], mut fx[..], exhausted);
+        x_imm(mut cb[..], mut g[..], 0, 0);
+        return x_ret(mut cb[..], mut g[..]);
+    }
+    let exhausted: i64 = x_new_label(mut g[..], mut fx[..]);
+    let cls: i64 = x_new_label(mut g[..], mut fx[..]);
+    let found: i64 = x_new_label(mut g[..], mut fx[..]);
+    let bump: i64 = x_new_label(mut g[..], mut fx[..]);
+    let hdr: i64 = x_new_label(mut g[..], mut fx[..]);
+    let nocommit: i64 = x_new_label(mut g[..], mut fx[..]);
+    let capped: i64 = x_new_label(mut g[..], mut fx[..]);
+    x_alurr(mut cb[..], mut g[..], 133, 7, 7);
+    x_jcc(mut cb[..], mut g[..], mut fx[..], 8, rt_trap_bounds());
+    x_imm(mut cb[..], mut g[..], 0, heap_capacity());
+    x_rip(mut cb[..], mut g[..], true, 43, 0, nx_b(g[..], bss_used()), 0);
+    x_imm(mut cb[..], mut g[..], 2, 0);
+    x_f7(mut cb[..], mut g[..], 6, 6);           // rax = (H - used) / size
+    x_alurr(mut cb[..], mut g[..], 57, 7, 0);
+    x_jcc(mut cb[..], mut g[..], mut fx[..], 7, exhausted);
+    x_mov(mut cb[..], mut g[..], 0, 7);
+    x_f7(mut cb[..], mut g[..], 4, 6);           // rax = n * size <= H
+    x_mov(mut cb[..], mut g[..], 8, 0);
+    x_lea(mut cb[..], mut g[..], 1, 0, 16);
+    x_imm(mut cb[..], mut g[..], 2, 5);
+    x_imm(mut cb[..], mut g[..], 9, 32);
+    x_place(g[..], mut fx[..], cls);
+    x_alurr(mut cb[..], mut g[..], 57, 9, 1);
+    x_jcc(mut cb[..], mut g[..], mut fx[..], 3, found);
+    x_alurr(mut cb[..], mut g[..], 1, 9, 9);
+    x_alui(mut cb[..], mut g[..], 0, 2, 1);
+    x_jmp(mut cb[..], mut g[..], mut fx[..], cls);
+    x_place(g[..], mut fx[..], found);
+    nx_free_list(mut cb[..], mut g[..]);
+    x_ld(mut cb[..], mut g[..], 0, 10, 0);
+    x_alurr(mut cb[..], mut g[..], 133, 0, 0);
+    x_jcc(mut cb[..], mut g[..], mut fx[..], 4, bump);
+    x_ld(mut cb[..], mut g[..], 1, 0, 8);
+    x_st(mut cb[..], mut g[..], 10, 0, 1);
+    x_jmp(mut cb[..], mut g[..], mut fx[..], hdr);
+    x_place(g[..], mut fx[..], bump);
+    x_ripld(mut cb[..], mut g[..], 0, nx_b(g[..], bss_hbump()));
+    x_mov(mut cb[..], mut g[..], 1, 0);
+    x_alurr(mut cb[..], mut g[..], 1, 1, 9);
+    x_jcc(mut cb[..], mut g[..], mut fx[..], 2, rl_hostfail());
+    x_rip(mut cb[..], mut g[..], true, 59, 1, nx_b(g[..], bss_hend()), 0);
+    x_jcc(mut cb[..], mut g[..], mut fx[..], 7, rl_hostfail());
+    x_rip(mut cb[..], mut g[..], true, 59, 1, nx_b(g[..], bss_hcommit()), 0);
+    x_jcc(mut cb[..], mut g[..], mut fx[..], 6, nocommit);
+    x_push(mut cb[..], mut g[..], 0);
+    x_push(mut cb[..], mut g[..], 1);
+    x_push(mut cb[..], mut g[..], 2);
+    x_push(mut cb[..], mut g[..], 8);
+    x_push(mut cb[..], mut g[..], 9);
+    x_push(mut cb[..], mut g[..], 12);
+    x_alui(mut cb[..], mut g[..], 0, 1, 1048575);
+    x_alui(mut cb[..], mut g[..], 4, 1, 0 - 1048576);
+    x_rip(mut cb[..], mut g[..], true, 59, 1, nx_b(g[..], bss_hend()), 0);
+    x_jcc(mut cb[..], mut g[..], mut fx[..], 6, capped);
+    x_ripld(mut cb[..], mut g[..], 1, nx_b(g[..], bss_hend()));
+    x_place(g[..], mut fx[..], capped);
+    x_mov(mut cb[..], mut g[..], 12, 1);
+    x_ripld(mut cb[..], mut g[..], 7, nx_b(g[..], bss_hcommit()));
+    x_mov(mut cb[..], mut g[..], 6, 12);
+    x_alurr(mut cb[..], mut g[..], 41, 6, 7);
+    x_call(mut cb[..], mut g[..], mut fx[..], rl_commit());
+    x_alurr(mut cb[..], mut g[..], 133, 0, 0);
+    x_jcc(mut cb[..], mut g[..], mut fx[..], 4, rl_hostfail());
+    x_ripst(mut cb[..], mut g[..], nx_b(g[..], bss_hcommit()), 12);
+    x_pop(mut cb[..], mut g[..], 12);
+    x_pop(mut cb[..], mut g[..], 9);
+    x_pop(mut cb[..], mut g[..], 8);
+    x_pop(mut cb[..], mut g[..], 2);
+    x_pop(mut cb[..], mut g[..], 1);
+    x_pop(mut cb[..], mut g[..], 0);
+    x_place(g[..], mut fx[..], nocommit);
+    x_ripst(mut cb[..], mut g[..], nx_b(g[..], bss_hbump()), 1);
+    x_place(g[..], mut fx[..], hdr);
+    x_st(mut cb[..], mut g[..], 0, 0, 2);
+    x_st(mut cb[..], mut g[..], 0, 8, 8);
+    x_ripld(mut cb[..], mut g[..], 1, nx_b(g[..], bss_used()));
+    x_alurr(mut cb[..], mut g[..], 1, 1, 8);
+    x_ripst(mut cb[..], mut g[..], nx_b(g[..], bss_used()), 1);
+    x_alui(mut cb[..], mut g[..], 0, 0, 16);
+    x_ret(mut cb[..], mut g[..]);
+    x_place(g[..], mut fx[..], exhausted);
+    x_imm(mut cb[..], mut g[..], 0, 0);
+    return x_ret(mut cb[..], mut g[..]);
+}
+
+// free (rdi): emit_c.cpp bag_heap_free; a null pointer (an empty owner) does nothing.
+fn nx_rt_free(cb: []mut u8, g: []mut NG, fx: []mut i64) -> i64 {
+    nx_label(g[..], mut fx[..], rt_free());
+    if g[0].general {
+        let done_general: i64 = x_new_label(mut g[..], mut fx[..]);
+        x_alurr(mut cb[..], mut g[..], 133, 7, 7);
+        x_jcc(mut cb[..], mut g[..], mut fx[..], 4, done_general);
+        x_alui(mut cb[..], mut g[..], 5, 7, 16);
+        x_ld(mut cb[..], mut g[..], 0, 7, 0);
+        x_ripst(mut cb[..], mut g[..], nx_b(g[..], bss_tmp()), 0);
+        x_ld(mut cb[..], mut g[..], 0, 7, 8);
+        x_ripst(mut cb[..], mut g[..], nx_b(g[..], bss_tmp2()), 0);
+        x_ripld(mut cb[..], mut g[..], 6, nx_b(g[..], bss_tmp()));
+        x_call(mut cb[..], mut g[..], mut fx[..], rl_unmap());
+        x_alurr(mut cb[..], mut g[..], 133, 0, 0);
+        if nx_win(g[..]) {
+            x_jcc(mut cb[..], mut g[..], mut fx[..], 4, rl_hostfail());
+        } else {
+            x_jcc(mut cb[..], mut g[..], mut fx[..], 5, rl_hostfail());
+        }
+        x_ripld(mut cb[..], mut g[..], 1, nx_b(g[..], bss_used()));
+        x_ripld(mut cb[..], mut g[..], 0, nx_b(g[..], bss_tmp2()));
+        x_alurr(mut cb[..], mut g[..], 41, 1, 0);
+        x_ripst(mut cb[..], mut g[..], nx_b(g[..], bss_used()), 1);
+        x_place(g[..], mut fx[..], done_general);
+        return x_ret(mut cb[..], mut g[..]);
+    }
+    let done: i64 = x_new_label(mut g[..], mut fx[..]);
+    x_alurr(mut cb[..], mut g[..], 133, 7, 7);
+    x_jcc(mut cb[..], mut g[..], mut fx[..], 4, done);
+    x_alui(mut cb[..], mut g[..], 5, 7, 16);
+    x_ld(mut cb[..], mut g[..], 0, 7, 8);
+    x_ripld(mut cb[..], mut g[..], 1, nx_b(g[..], bss_used()));
+    x_alurr(mut cb[..], mut g[..], 41, 1, 0);
+    x_ripst(mut cb[..], mut g[..], nx_b(g[..], bss_used()), 1);
+    x_ld(mut cb[..], mut g[..], 2, 7, 0);
+    nx_free_list(mut cb[..], mut g[..]);
+    x_ld(mut cb[..], mut g[..], 1, 10, 0);
+    x_st(mut cb[..], mut g[..], 7, 8, 1);
+    x_st(mut cb[..], mut g[..], 10, 0, 7);
+    x_place(g[..], mut fx[..], done);
+    return x_ret(mut cb[..], mut g[..]);
+}
+
+// ---- the entry point ----
+
+fn nx_rt_start(cb: []mut u8, g: []mut NG, fx: []mut i64) -> i64 {
+    nx_label(g[..], mut fx[..], rt_start());
+    if g[0].general {
+        x_imm64(mut cb[..], mut g[..], 1, g[0].budget);
+        x_ripst(mut cb[..], mut g[..], nx_b(g[..], bss_budget()), 1);
+    }
+    if !nx_win(g[..]) && (g[0].sys / 8) % 2 == 1 {  // B-05: envp, for the display (64-nsys.bag), from the initial stack
+        x_ld(mut cb[..], mut g[..], 0, 4, 0);
+        x_imuli(mut cb[..], mut g[..], 0, 0, 8);
+        x_alurr(mut cb[..], mut g[..], 1, 0, 4);
+        x_alui(mut cb[..], mut g[..], 0, 0, 16);
+        x_ripst(mut cb[..], mut g[..], sl_at(g[..], sl_env()), 0);
+    }
+    if nx_win(g[..]) {
+        let mut k: i64 = 0;
+        while k < 3 {  // STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE
+            nx_wpro(mut cb[..], mut g[..]);
+            x_imm64(mut cb[..], mut g[..], 1, 0 - 10 - k);
+            x_call_ind(mut cb[..], mut g[..], nx_iat(g[..], imp_get_std_handle()));
+            nx_wepi(mut cb[..], mut g[..]);
+            x_ripst(mut cb[..], mut g[..], nx_b(g[..], bss_hin() + 8 * k), 0);
+            k = k + 1;
+        }
+    }
+    if !nx_win(g[..]) {
+        // B8-CORE §7.5 (B-01): a write to a closed pipe (SIGPIPE) or past the file-size
+        // limit (SIGXFSZ) must be a host write failure, exit 4, not a signal death; for a
+        // plain program too, whose outcome line is written to stdout (§9.1; W5, D-18):
+        // rt_sigaction(sig, {SIG_IGN}, 0, 8). The 32-byte sigaction is the still-unused
+        // number buffer (bss, zero), with handler 1 = SIG_IGN; it is cleared again after.
+        x_imm(mut cb[..], mut g[..], 1, 1);
+        x_ripst(mut cb[..], mut g[..], nx_b(g[..], bss_num()), 1);
+        let mut s: i64 = 0;
+        while s < 2 {
+            x_imm(mut cb[..], mut g[..], 0, 13);
+            x_imm(mut cb[..], mut g[..], 7, 13 + 12 * s);  // SIGPIPE 13, SIGXFSZ 25
+            x_riplea(mut cb[..], mut g[..], 6, nx_b(g[..], bss_num()));
+            x_imm(mut cb[..], mut g[..], 2, 0);
+            x_imm(mut cb[..], mut g[..], 10, 8);
+            x_syscall(mut cb[..], mut g[..]);
+            s = s + 1;
+        }
+        x_imm(mut cb[..], mut g[..], 1, 0);
+        x_ripst(mut cb[..], mut g[..], nx_b(g[..], bss_num()), 1);
+    }
+    if g[0].general {
+        // ADR-0026: as much address space for frames as this host grants, from 2^46 bytes down.
+        // Nothing is committed yet, so what ends the call depth is the host's memory.
+        let retry: i64 = x_new_label(mut g[..], mut fx[..]);
+        let got: i64 = x_new_label(mut g[..], mut fx[..]);
+        x_imm64(mut cb[..], mut g[..], 12, 70368744177664);
+        x_place(g[..], mut fx[..], retry);
+        x_mov(mut cb[..], mut g[..], 6, 12);
+        x_call(mut cb[..], mut g[..], mut fx[..], rl_reserve());
+        x_alurr(mut cb[..], mut g[..], 133, 0, 0);
+        x_jcc(mut cb[..], mut g[..], mut fx[..], 5, got);
+        x_imm(mut cb[..], mut g[..], 1, 1);
+        x_shcl(mut cb[..], mut g[..], 5, 12);  // shr r12, 1
+        x_alui(mut cb[..], mut g[..], 7, 12, 16777216);
+        x_jcc(mut cb[..], mut g[..], mut fx[..], 2, rl_framefail());
+        x_jmp(mut cb[..], mut g[..], mut fx[..], retry);
+        x_place(g[..], mut fx[..], got);
+        x_ripst(mut cb[..], mut g[..], nx_b(g[..], bss_ftop()), 0);
+        x_ripst(mut cb[..], mut g[..], nx_b(g[..], bss_fcommit()), 0);
+        x_alurr(mut cb[..], mut g[..], 1, 12, 0);
+        x_ripst(mut cb[..], mut g[..], nx_b(g[..], bss_freserve()), 12);
+    } else {
+        x_imm64(mut cb[..], mut g[..], 6, frame_reserve());
+        x_call(mut cb[..], mut g[..], mut fx[..], rl_reserve());
+        x_alurr(mut cb[..], mut g[..], 133, 0, 0);
+        x_jcc(mut cb[..], mut g[..], mut fx[..], 4, rl_framefail());
+        x_ripst(mut cb[..], mut g[..], nx_b(g[..], bss_ftop()), 0);
+        x_ripst(mut cb[..], mut g[..], nx_b(g[..], bss_fcommit()), 0);
+        x_imm64(mut cb[..], mut g[..], 1, frame_reserve());
+        x_alurr(mut cb[..], mut g[..], 1, 1, 0);
+        x_ripst(mut cb[..], mut g[..], nx_b(g[..], bss_freserve()), 1);
+    }
+    if !g[0].general {
+        x_imm64(mut cb[..], mut g[..], 6, heap_reserve());
+        x_call(mut cb[..], mut g[..], mut fx[..], rl_reserve());
+        x_alurr(mut cb[..], mut g[..], 133, 0, 0);
+        x_jcc(mut cb[..], mut g[..], mut fx[..], 4, rl_hostfail());
+        x_ripst(mut cb[..], mut g[..], nx_b(g[..], bss_hbump()), 0);
+        x_ripst(mut cb[..], mut g[..], nx_b(g[..], bss_hcommit()), 0);
+        x_imm64(mut cb[..], mut g[..], 1, heap_reserve());
+        x_alurr(mut cb[..], mut g[..], 1, 1, 0);
+        x_ripst(mut cb[..], mut g[..], nx_b(g[..], bss_hend()), 1);
+    }
+    x_ripld(mut cb[..], mut g[..], 0, nx_b(g[..], bss_ftop()));
+    x_call(mut cb[..], mut g[..], mut fx[..], rt_frame_grow());
+    x_call_va(mut cb[..], mut g[..], g[0].text_va + g[0].main_off);
+    return nx_rt_outcome(mut cb[..], mut g[..], mut fx[..]);
+}
+
+// The whole runtime, at the start of the text. Returns 0, or 2 for an unresolved label.
+fn nx_runtime(cb: []mut u8, g: []mut NG, fx: []mut i64) -> i64 {
+    x_begin(mut g[..], mut fx[..], g[0].text_va, rl_count(g[..]));
+    nx_rt_start(mut cb[..], mut g[..], mut fx[..]);
+    nx_rt_traps(mut cb[..], mut g[..], mut fx[..]);
+    nx_rt_exit(mut cb[..], mut g[..], mut fx[..]);
+    nx_rt_raw(mut cb[..], mut g[..], mut fx[..]);
+    nx_rt_read(mut cb[..], mut g[..], mut fx[..]);
+    nx_rt_commit(mut cb[..], mut g[..], mut fx[..]);
+    nx_rt_reserve(mut cb[..], mut g[..], mut fx[..]);
+    nx_rt_flush(mut cb[..], mut g[..], mut fx[..]);
+    nx_rt_out(mut cb[..], mut g[..], mut fx[..]);
+    nx_rt_write_out(mut cb[..], mut g[..], mut fx[..]);
+    nx_rt_write_err(mut cb[..], mut g[..], mut fx[..]);
+    nx_rt_err_nl(mut cb[..], mut g[..], mut fx[..]);
+    nx_rt_fmt(mut cb[..], mut g[..], mut fx[..]);
+    nx_rt_frame_grow(mut cb[..], mut g[..], mut fx[..]);
+    nx_rt_alloc(mut cb[..], mut g[..], mut fx[..]);
+    nx_rt_free(mut cb[..], mut g[..], mut fx[..]);
+    if g[0].general {
+        nx_rt_general_map(mut cb[..], mut g[..], mut fx[..]);
+        nx_rt_general_unmap(mut cb[..], mut g[..], mut fx[..]);
+    }
+    nx_sys_runtime(mut cb[..], mut g[..], mut fx[..]);
+    x_align16(mut cb[..], mut g[..]);
+    if x_patch(mut cb[..], g[..], fx[..]) != 0 { return 2; }
+    return 0;
+}

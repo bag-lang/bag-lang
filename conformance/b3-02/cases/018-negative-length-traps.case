@@ -1,0 +1,14 @@
+// case: b302-018
+// expect: trap BOUNDS
+// spec: B3-02 §6.2
+// why: n < 0 traps before any capacity check
+// ---
+fn body() -> i64 ! Alloc {
+    let n = 0 - 3;
+    let b: own []u8 = try alloc [0; n];
+    return len(b);
+}
+fn main() -> i64 {
+    let r = body() else e { return 0 - (e as i64); }
+    return r;
+}

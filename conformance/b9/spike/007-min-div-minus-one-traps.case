@@ -1,0 +1,8 @@
+// case: b9-spike-007
+// expect: trap OVERFLOW
+// spec: B1-CORE §7.5: INT64_MIN / -1 has no i64 result (a hardware idiv would fault; the check must come first)
+// ---
+fn main() -> i64 {
+    let m: i64 = 0 - 9223372036854775807 - 1;
+    return m / (0 - 1);
+}

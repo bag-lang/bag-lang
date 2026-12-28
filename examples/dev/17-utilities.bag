@@ -1,0 +1,23 @@
+// Using the optional helpers in lib/util/text.bag: bagc build 17-utilities.bag .../lib/util/text.bag
+// Reads whitespace-free integers, one per line, and prints their sum.
+fn main() -> i64 {
+    let mut input: own []u8 = alloc [0; 4096] else e0 { return 90; }
+    let n: i64 = read_stdin(mut input[..]);
+    let mut total: i64 = 0;
+    let mut start: i64 = 0;
+    for i in 0..n {
+        if input[i] == '\n' {
+            let v: i64 = parse_i64(input[start..i]) else bad {
+                write_stdout("bad line: ");
+                write_stdout(input[start..i]);
+                write_stdout("\n");
+                return 1;
+            }
+            total = total + v;
+            start = i + 1;
+        }
+    }
+    print_i64(total);
+    write_stdout("\n");
+    return 0;
+}

@@ -1,0 +1,15 @@
+// case: b302-028
+// expect: return 9000000
+// spec: B3-02 §6.3
+// why: drop a returns its 9 MB before b is allocated
+// ---
+fn body() -> i64 ! Alloc {
+    let a: own []u8 = try alloc [0; 9000000];
+    drop a;
+    let b: own []u8 = try alloc [0; 9000000];
+    return len(b);
+}
+fn main() -> i64 {
+    let r = body() else e { return 0 - (e as i64); }
+    return r;
+}

@@ -1,0 +1,12 @@
+// case: b302-070
+// expect: reject T004
+// spec: B3-02 §4.6
+// why: owned parameters are not mut
+// ---
+fn f(p: own []u8) -> i64 {
+    p[0] = 5;
+    return 0;
+}
+fn main() -> i64 {
+    return 0;
+}

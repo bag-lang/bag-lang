@@ -1,0 +1,5 @@
+// case: b3-098
+// expect: return 1
+// spec: B3-CORE §7.4: 3 >> 1 = 1
+// ---
+fn main() -> i64 { let x: u8 = 3; return (x >> 1) as i64; }

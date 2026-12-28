@@ -1,0 +1,3 @@
+use a::b;
+use b as c;
+fn main() -> i64 { return b::n() * 10 + c::n(); }

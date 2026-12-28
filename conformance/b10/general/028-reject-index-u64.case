@@ -1,0 +1,11 @@
+// case: b10-general-reject-index-u64
+// expect: reject T003
+// profile: general
+// spec: proposed ADR-0026; docs/spec/B10-GENERAL.md
+// why: an index is i64 or size, not any other integer
+// ---
+fn main() -> i64 {
+    let a: [2]u8 = [1, 2];
+    let i: u64 = 1;
+    return a[i] as i64;
+}

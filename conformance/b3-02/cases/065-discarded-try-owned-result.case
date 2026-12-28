@@ -1,0 +1,16 @@
+// case: b302-065
+// expect: reject T019
+// spec: B3-02 §4.4
+// why: try make(3); as a statement
+// ---
+fn make(n: i64) -> own []u8 ! Alloc {
+    return try alloc [0; n];
+}
+fn body() -> i64 ! Alloc {
+    try make(3);
+    return 0;
+}
+fn main() -> i64 {
+    let r = body() else e { return 0 - (e as i64); }
+    return r;
+}

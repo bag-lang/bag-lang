@@ -1,0 +1,6 @@
+// case: b3-057
+// expect: reject T003
+// spec: B3-CORE §5.4
+// ---
+fn f(s: []mut i64) -> i64 { return 0; }
+fn main() -> i64 { let mut a = [1, 2]; return f(a[..]); }

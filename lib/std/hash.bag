@@ -1,0 +1,196 @@
+// std::hash — Layer 1 deterministic non-cryptographic fingerprints, checksums, and SHA-256 digest.
+// Stability: Preview (Campaign A7.4). Capabilities: none.
+//
+// CONTRACT DISTINCTION:
+// - fnv1a_64 / adler32 are NON-CRYPTOGRAPHIC fingerprints/checksums for hash tables and framing.
+//   A finite hash NEVER proves byte equality; always verify with std::bytes::equal on key lookup.
+// - sha256_bytes / sha256_hex implement FIPS 180-4 SHA-256 for content addressing and digests.
+//   This pure Bag-Lang implementation is NOT qualified for constant-time or side-channel-hardened security use.
+
+use std::bytes;
+
+pub error HashErr {
+    CAPACITY = 1
+}
+
+// --- FNV-1a 64-bit (non-cryptographic, incremental value state) ---
+
+pub fn fnv1a_64_init() -> u64 {
+    return 14695981039346656037;
+}
+
+// Wrapping 64-bit multiplication via 32-bit limbs (Bag-Lang `*` traps on overflow).
+fn mul_wrap_u64(a: u64, b: u64) -> u64 {
+    let mask32: u64 = 4294967295;
+    let a0: u64 = a & mask32;
+    let a1: u64 = a >> 32;
+    let b0: u64 = b & mask32;
+    let b1: u64 = b >> 32;
+    let lo: u64 = a0 * b0;
+    let mid1: u64 = (a1 * b0) & mask32;
+    let mid2: u64 = (a0 * b1) & mask32;
+    let hi_sum: u64 = ((lo >> 32) + mid1 + mid2) & mask32;
+    return (hi_sum << 32) | (lo & mask32);
+}
+
+pub fn fnv1a_64_update(state: u64, data: []u8) -> u64 {
+    let prime: u64 = 1099511628211;
+    let mut h: u64 = state;
+    for i in 0..len(data) {
+        h = h ^ (data[i] as u64);
+        h = mul_wrap_u64(h, prime);
+    }
+    return h;
+}
+
+pub fn fnv1a_64(data: []u8) -> u64 {
+    return fnv1a_64_update(fnv1a_64_init(), data[..]);
+}
+
+pub fn mix_u64(x: u64) -> u64 {
+    let mut h: u64 = x ^ (x >> 30);
+    h = mul_wrap_u64(h, 13787848793156543929);
+    h = h ^ (h >> 27);
+    h = mul_wrap_u64(h, 10723151780598845931);
+    return h ^ (h >> 31);
+}
+
+// --- Adler-32 checksum (RFC 1950, incremental value state) ---
+
+pub fn adler32_init() -> u32 {
+    return 1;
+}
+
+pub fn adler32_update(state: u32, data: []u8) -> u32 {
+    let mut a: u64 = (state as u64) & 65535;
+    let mut b: u64 = ((state as u64) >> 16) & 65535;
+    for i in 0..len(data) {
+        a = (a + (data[i] as u64)) % 65521;
+        b = (b + a) % 65521;
+    }
+    return ((b << 16) | a) as u32;
+}
+
+pub fn adler32(data: []u8) -> u32 {
+    return adler32_update(adler32_init(), data[..]);
+}
+
+// --- SHA-256 (FIPS 180-4, pure Bag-Lang, non-constant-time) ---
+
+fn sha_k(i: i64) -> u64 {
+    let k: [64]u64 = [
+        1116352408, 1899447441, 3049323471, 3921009573, 961987163, 1508970993, 2453635748, 2870763221,
+        3624381080, 310598401, 607225278, 1426881987, 1925078388, 2162078206, 2614888103, 3248222580,
+        3835390401, 4022224774, 264347078, 604807628, 770255983, 1249150122, 1555081692, 1996064986,
+        2554220882, 2821834349, 2952996808, 3210313671, 3336571891, 3584528711, 113926993, 338241895,
+        666307205, 773529912, 1294757372, 1396182291, 1695183700, 1986661051, 2177026350, 2456956037,
+        2730485921, 2820302411, 3259730800, 3345764771, 3516065817, 3600352804, 4094571909, 275423344,
+        430227734, 506948616, 659060556, 883997877, 958139571, 1322822218, 1537002063, 1747873779,
+        1955562222, 2024104815, 2227730452, 2361852424, 2428436474, 2756734187, 3204031479, 3329325298
+    ];
+    return k[i];
+}
+
+fn sha_rotr(x: u64, n: u32) -> u64 {
+    return ((x >> n) | (x << (32 - n))) & 4294967295;
+}
+
+fn sha_pad_byte(data: []u8, mlen: i64, plen: i64, i: i64) -> u64 {
+    if i < mlen { return data[i] as u64; }
+    if i == mlen { return 128; }
+    if i >= plen - 8 {
+        let bits: u64 = (mlen as u64) * 8;
+        let shift: u32 = ((plen - 1 - i) * 8) as u32;
+        return (bits >> shift) & 255;
+    }
+    return 0;
+}
+
+fn sha256_compute(data: []u8, h: []mut u64) -> i64 {
+    let mask32: u64 = 4294967295;
+    h[0] = 1779033703; h[1] = 3144134277; h[2] = 1013904242; h[3] = 2773480762;
+    h[4] = 1359893119; h[5] = 2600822924; h[6] = 528734635;  h[7] = 1541459225;
+    let mlen: i64 = len(data);
+    let plen: i64 = ((mlen + 9 + 63) / 64) * 64;
+    let mut w: [64]u64 = [0; 64];
+    let mut blk: i64 = 0;
+    while blk < plen {
+        let mut t: i64 = 0;
+        while t < 16 {
+            let p: i64 = blk + t * 4;
+            w[t] = (sha_pad_byte(data[..], mlen, plen, p) << 24)
+                 | (sha_pad_byte(data[..], mlen, plen, p + 1) << 16)
+                 | (sha_pad_byte(data[..], mlen, plen, p + 2) << 8)
+                 | sha_pad_byte(data[..], mlen, plen, p + 3);
+            t = t + 1;
+        }
+        while t < 64 {
+            let x15: u64 = w[t - 15];
+            let x2: u64 = w[t - 2];
+            let s0: u64 = sha_rotr(x15, 7) ^ sha_rotr(x15, 18) ^ (x15 >> 3);
+            let s1: u64 = sha_rotr(x2, 17) ^ sha_rotr(x2, 19) ^ (x2 >> 10);
+            w[t] = (w[t - 16] + s0 + w[t - 7] + s1) & mask32;
+            t = t + 1;
+        }
+        let mut a: u64 = h[0]; let mut b: u64 = h[1]; let mut c: u64 = h[2]; let mut d: u64 = h[3];
+        let mut e: u64 = h[4]; let mut f: u64 = h[5]; let mut g: u64 = h[6]; let mut hh: u64 = h[7];
+        t = 0;
+        while t < 64 {
+            let s1: u64 = sha_rotr(e, 6) ^ sha_rotr(e, 11) ^ sha_rotr(e, 25);
+            let ch: u64 = (e & f) ^ (((e ^ mask32)) & g);
+            let temp1: u64 = (hh + s1 + ch + sha_k(t) + w[t]) & mask32;
+            let s0: u64 = sha_rotr(a, 2) ^ sha_rotr(a, 13) ^ sha_rotr(a, 22);
+            let maj: u64 = (a & b) ^ (a & c) ^ (b & c);
+            let temp2: u64 = (s0 + maj) & mask32;
+            hh = g; g = f; f = e; e = (d + temp1) & mask32;
+            d = c; c = b; b = a; a = (temp1 + temp2) & mask32;
+            t = t + 1;
+        }
+        h[0] = (h[0] + a) & mask32; h[1] = (h[1] + b) & mask32;
+        h[2] = (h[2] + c) & mask32; h[3] = (h[3] + d) & mask32;
+        h[4] = (h[4] + e) & mask32; h[5] = (h[5] + f) & mask32;
+        h[6] = (h[6] + g) & mask32; h[7] = (h[7] + hh) & mask32;
+        blk = blk + 64;
+    }
+    return 0;
+}
+
+pub fn sha256_bytes(data: []u8, out32: []mut u8) -> i64 ! HashErr {
+    if len(out32) < 32 { fail HashErr.CAPACITY; }
+    let mut h: [8]u64 = [0; 8];
+    let _r: i64 = sha256_compute(data[..], mut h[..]);
+    for i in 0..8 {
+        let w: u64 = h[i];
+        out32[i * 4]     = ((w >> 24) & 255) as u8;
+        out32[i * 4 + 1] = ((w >> 16) & 255) as u8;
+        out32[i * 4 + 2] = ((w >> 8) & 255) as u8;
+        out32[i * 4 + 3] = (w & 255) as u8;
+    }
+    return 32;
+}
+
+fn hex_nibble(n: u64) -> u8 {
+    if n < 10 { return (48 + n) as u8; }
+    return (87 + n) as u8;
+}
+
+pub fn sha256_hex(data: []u8, out64: []mut u8) -> i64 ! HashErr {
+    if len(out64) < 64 { fail HashErr.CAPACITY; }
+    let mut h: [8]u64 = [0; 8];
+    let _r: i64 = sha256_compute(data[..], mut h[..]);
+    for i in 0..8 {
+        let w: u64 = h[i];
+        let mut j: i64 = 0;
+        while j < 8 {
+            let sh: u32 = ((7 - j) * 4) as u32;
+            out64[i * 8 + j] = hex_nibble((w >> sh) & 15);
+            j = j + 1;
+        }
+    }
+    return 64;
+}
+
+// Re-export convenience reminder: exact byte equality is in std::bytes::equal.
+pub fn bytes_equal(a: []u8, b: []u8) -> bool {
+    return bytes::equal(a[..], b[..]);
+}

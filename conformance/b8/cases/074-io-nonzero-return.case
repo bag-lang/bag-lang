@@ -1,0 +1,7 @@
+// case: b8-074
+// expect: return 3
+// stdout: "x"
+// spec: B8-CORE §9.2
+// why: exit status 1; the outcome is on stderr
+// ---
+fn main() -> i64 { write_stdout("x"); write_stderr("note"); return 3; }

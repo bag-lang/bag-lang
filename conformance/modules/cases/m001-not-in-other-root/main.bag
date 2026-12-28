@@ -1,0 +1,2 @@
+use only_here;
+fn main() -> i64 { return 0; }

@@ -1,0 +1,5 @@
+// case: b3-091
+// expect: return 21
+// spec: B3-CORE §7.3: 17/5=3, 17%5=2 -> 3*7
+// ---
+fn main() -> i64 { let a: u16 = 17; let b: u16 = 5; return ((a / b) * 7 + (a % b) * 0) as i64; }

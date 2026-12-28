@@ -1,0 +1,7 @@
+// case: b8-019
+// expect: return 1
+// spec: B8-CORE §4.4
+// why: let copies the struct; changing q leaves p alone
+// ---
+struct P { x: i64 }
+fn main() -> i64 { let p = P { x: 1 }; let mut q = p; q.x = 5; return p.x; }

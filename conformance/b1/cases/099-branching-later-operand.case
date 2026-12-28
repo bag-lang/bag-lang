@@ -1,0 +1,18 @@
+// case: b1-099
+// expect: return 9
+// spec: §7.2 (operands left to right; && and || short-circuit). Regression for ADR-0016 D4a: an operand
+//       that branches after an earlier operand's temporary made bagc ir/emit-c/build fail with IR05 (exit 4).
+//       f(1 + 1, a && a) = 2; f(7, a || a) = 7; z = 6 + f(1, a && a) = 7; 2 + 7 + 7 - 7 = 9.
+// ---
+fn f(x: i64, b: bool) -> i64 {
+    if b {
+        return x;
+    }
+    return 0;
+}
+
+fn main() -> i64 {
+    let a = true;
+    let z = (2 * 3) + f(1, a && a);
+    return f(1 + 1, a && a) + f(7, a || a) + z - 7;
+}

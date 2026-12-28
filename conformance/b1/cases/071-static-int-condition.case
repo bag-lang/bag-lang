@@ -1,0 +1,10 @@
+// case: b1-071
+// expect: reject T010
+// spec: §6.4
+// ---
+fn main() -> i64 {
+    if 1 {
+        return 1;
+    }
+    return 0;
+}

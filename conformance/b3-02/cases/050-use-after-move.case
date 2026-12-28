@@ -1,0 +1,10 @@
+// case: b302-050
+// expect: reject T020
+// spec: B3-02 §5.2
+// why: x is dead after let y = x
+// ---
+fn main() -> i64 {
+    let x: own []u8 = alloc [1; 2] else e { return 99; }
+    let y = x;
+    return x[0] as i64;
+}

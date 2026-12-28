@@ -1,0 +1,12 @@
+// case: b10-general-reject-use-after-move
+// expect: reject T020
+// profile: general
+// spec: proposed ADR-0026; docs/spec/B10-GENERAL.md
+// why: the ownership rules are the same in both profiles
+// ---
+fn take(b: own []u8) -> i64 { drop b; return 0; }
+fn main() -> i64 {
+    let b: own []u8 = alloc [1; 1] else e { return 0; }
+    take(b);
+    return extent(b) as i64;
+}

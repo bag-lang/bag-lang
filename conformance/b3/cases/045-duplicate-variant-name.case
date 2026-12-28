@@ -1,0 +1,6 @@
+// case: b3-045
+// expect: reject T002
+// spec: B3-CORE §5.1
+// ---
+error E { A = 1, A = 2 }
+fn main() -> i64 { return 0; }

@@ -1,0 +1,13 @@
+// case: b10-general-large-frame-recursion
+// expect: return 2001
+// profile: general
+// spec: proposed ADR-0026; docs/spec/B10-GENERAL.md
+// why: frames larger than the old local-array limit, many of them
+// ---
+fn go(n: i64) -> i64 {
+    let mut a: [600000]u8 = [0; 600000];
+    a[599999] = 1;
+    if n == 0 { return a[599999] as i64; }
+    return go(n - 1) + a[599999] as i64;
+}
+fn main() -> i64 { return go(2000); }

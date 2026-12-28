@@ -1,0 +1,256 @@
+// A6.5: Project file identity table, bidirectional composed <-> original source map
+// with explicit COPY / REWRITE / SYNTH segment kinds, per-file line tables, and
+// module-mode name demangling matching compiler/src/{project,modules}.cpp.
+
+fn sm_kind_copy() -> i64 { return 0; }
+fn sm_kind_rewrite() -> i64 { return 1; }
+fn sm_kind_synth() -> i64 { return 2; }
+
+struct ProjFile {
+    file_id: i64,
+    path_off: i64,
+    path_len: i64,
+    uri_off: i64,
+    uri_len: i64,
+    disp_off: i64,
+    disp_len: i64,
+    osrc_off: i64,
+    osrc_len: i64,
+    src_hash: i64,
+    doc_id: i64,
+    doc_gen: i64,
+    is_overlay: bool,
+    is_sys_lib: bool,
+    line_off: i64,
+    nlines: i64
+}
+
+struct SrcMapSeg {
+    comp_start: i64,
+    comp_end: i64,
+    file_id: i64,
+    orig_start: i64,
+    orig_end: i64,
+    kind: i64
+}
+
+struct OrigLoc {
+    valid: bool,
+    file_id: i64,
+    orig_byte: i64,
+    is_synth: bool
+}
+
+struct OrigSpan {
+    valid: bool,
+    file_id: i64,
+    orig_start: i64,
+    orig_end: i64,
+    is_synth: bool
+}
+
+fn empty_proj_file() -> ProjFile {
+    return ProjFile {
+        file_id: 0, path_off: 0, path_len: 0, uri_off: 0, uri_len: 0,
+        disp_off: 0, disp_len: 0, osrc_off: 0, osrc_len: 0, src_hash: 0,
+        doc_id: 0 - 1, doc_gen: 0 - 1, is_overlay: false, is_sys_lib: false,
+        line_off: 0, nlines: 0
+    };
+}
+
+fn empty_src_seg() -> SrcMapSeg {
+    return SrcMapSeg { comp_start: 0, comp_end: 0, file_id: 0, orig_start: 0, orig_end: 0, kind: 0 };
+}
+
+// Binary search for the last segment in segs[seg0..seg0+nsegs] with comp_start <= comp_byte.
+// Returns relative index [0..nsegs-1] or -1 if comp_byte < segs[seg0].comp_start.
+fn sm_find_seg_idx(segs: []SrcMapSeg, seg0: i64, nsegs: i64, comp_byte: i64) -> i64 {
+    if nsegs <= 0 { return 0 - 1; }
+    if comp_byte < segs[seg0].comp_start { return 0 - 1; }
+    let mut lo: i64 = 0;
+    let mut hi: i64 = nsegs;
+    while lo + 1 < hi {
+        let mid: i64 = lo + (hi - lo) / 2;
+        if segs[seg0 + mid].comp_start <= comp_byte {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+
+// Maps a composed byte offset to its original file and byte offset.
+fn sm_comp_to_orig(segs: []SrcMapSeg, seg0: i64, nsegs: i64, files: []ProjFile, file0: i64, nfiles: i64,
+                   root_file_id: i64, comp_byte: i64) -> OrigLoc {
+    if nfiles <= 0 {
+        return OrigLoc { valid: false, file_id: 0, orig_byte: 0, is_synth: false };
+    }
+    let mut rfid: i64 = root_file_id;
+    if rfid < 0 || rfid >= nfiles { rfid = nfiles - 1; }
+    if nsegs <= 0 {
+        return OrigLoc { valid: true, file_id: rfid, orig_byte: 0, is_synth: false };
+    }
+    let idx: i64 = sm_find_seg_idx(segs[..], seg0, nsegs, comp_byte);
+    if idx < 0 {
+        // Before first segment: whole-program diagnostic (e.g. T009) belongs to root at offset 0.
+        return OrigLoc { valid: true, file_id: rfid, orig_byte: 0, is_synth: false };
+    }
+    let s: SrcMapSeg = segs[seg0 + idx];
+    // Past end of last segment: EOF of root file (or last file).
+    if idx == nsegs - 1 && comp_byte >= s.comp_end {
+        if s.file_id == rfid || comp_byte > s.comp_end {
+            return OrigLoc { valid: true, file_id: rfid, orig_byte: files[file0 + rfid].osrc_len, is_synth: false };
+        }
+        return OrigLoc { valid: true, file_id: s.file_id, orig_byte: s.orig_end, is_synth: s.kind == sm_kind_synth() };
+    }
+    let fid: i64 = s.file_id;
+    let flen: i64 = files[file0 + fid].osrc_len;
+    if s.kind == sm_kind_synth() {
+        let mut ob: i64 = s.orig_start;
+        if ob > flen { ob = flen; }
+        return OrigLoc { valid: true, file_id: fid, orig_byte: ob, is_synth: true };
+    }
+    if s.kind == sm_kind_rewrite() {
+        let mut ob: i64 = s.orig_start;
+        if comp_byte >= s.comp_end {
+            ob = s.orig_end;
+        } else if comp_byte > s.comp_start {
+            ob = s.orig_start + (comp_byte - s.comp_start);
+            if ob > s.orig_end { ob = s.orig_end; }
+        }
+        if ob > flen { ob = flen; }
+        return OrigLoc { valid: true, file_id: fid, orig_byte: ob, is_synth: false };
+    }
+    // SEG_COPY: 1:1 affine mapping
+    let mut ob: i64 = s.orig_start + (comp_byte - s.comp_start);
+    if ob > s.orig_end { ob = s.orig_end; }
+    if ob > flen { ob = flen; }
+    return OrigLoc { valid: true, file_id: fid, orig_byte: ob, is_synth: false };
+}
+
+// Maps a composed byte span [comp_start, comp_end) to an original-file span.
+// Never crosses file boundaries; preserves exact original token spans for rewritten identifiers.
+fn sm_comp_span_to_orig(segs: []SrcMapSeg, seg0: i64, nsegs: i64, files: []ProjFile, file0: i64, nfiles: i64,
+                        root_file_id: i64, comp_start: i64, comp_end: i64) -> OrigSpan {
+    let mut cend: i64 = comp_end;
+    if cend < comp_start { cend = comp_start; }
+    let idx: i64 = sm_find_seg_idx(segs[..], seg0, nsegs, comp_start);
+    if idx >= 0 {
+        let s: SrcMapSeg = segs[seg0 + idx];
+        if s.kind == sm_kind_rewrite() && comp_start == s.comp_start && cend == s.comp_end {
+            return OrigSpan { valid: true, file_id: s.file_id, orig_start: s.orig_start, orig_end: s.orig_end, is_synth: false };
+        }
+        if s.kind == sm_kind_copy() && comp_start >= s.comp_start && cend <= s.comp_end {
+            let o0: i64 = s.orig_start + (comp_start - s.comp_start);
+            let o1: i64 = s.orig_start + (cend - s.comp_start);
+            return OrigSpan { valid: true, file_id: s.file_id, orig_start: o0, orig_end: o1, is_synth: false };
+        }
+    }
+    let sloc: OrigLoc = sm_comp_to_orig(segs[..], seg0, nsegs, files[..], file0, nfiles, root_file_id, comp_start);
+    if !sloc.valid {
+        return OrigSpan { valid: false, file_id: 0, orig_start: 0, orig_end: 0, is_synth: false };
+    }
+    if cend == comp_start {
+        return OrigSpan { valid: true, file_id: sloc.file_id, orig_start: sloc.orig_byte, orig_end: sloc.orig_byte, is_synth: sloc.is_synth };
+    }
+    // Check if cend lands exactly at the end of a segment in the same file
+    let eidx: i64 = sm_find_seg_idx(segs[..], seg0, nsegs, cend - 1);
+    if eidx >= 0 {
+        let es: SrcMapSeg = segs[seg0 + eidx];
+        if es.file_id == sloc.file_id && cend == es.comp_end {
+            let mut o1: i64 = es.orig_end;
+            if o1 < sloc.orig_byte { o1 = sloc.orig_byte; }
+            return OrigSpan { valid: true, file_id: sloc.file_id, orig_start: sloc.orig_byte, orig_end: o1, is_synth: sloc.is_synth };
+        }
+    }
+    let eloc: OrigLoc = sm_comp_to_orig(segs[..], seg0, nsegs, files[..], file0, nfiles, root_file_id, cend);
+    let mut o1: i64 = eloc.orig_byte;
+    if !eloc.valid || eloc.file_id != sloc.file_id {
+        o1 = files[file0 + sloc.file_id].osrc_len;
+    }
+    if o1 < sloc.orig_byte { o1 = sloc.orig_byte; }
+    return OrigSpan { valid: true, file_id: sloc.file_id, orig_start: sloc.orig_byte, orig_end: o1, is_synth: sloc.is_synth };
+}
+
+// Maps an original (file_id, orig_byte) position to its composed byte offset, or -1 if unmapped (e.g. stripped `use`/`pub`).
+fn sm_orig_to_comp(segs: []SrcMapSeg, seg0: i64, nsegs: i64, file_id: i64, orig_byte: i64) -> i64 {
+    let mut k: i64 = 0;
+    let mut eof_match: i64 = 0 - 1;
+    while k < nsegs {
+        let s: SrcMapSeg = segs[seg0 + k];
+        if s.file_id == file_id && s.kind != sm_kind_synth() {
+            if orig_byte >= s.orig_start && orig_byte < s.orig_end {
+                if s.kind == sm_kind_rewrite() {
+                    return s.comp_start;
+                }
+                return s.comp_start + (orig_byte - s.orig_start);
+            }
+            if orig_byte == s.orig_end {
+                eof_match = s.comp_end;
+            }
+        }
+        k = k + 1;
+    }
+    return eof_match;
+}
+
+// Builds per-file line-start byte offset table into p_lines[line_off..]. Returns nlines or -1 on overflow.
+fn sm_build_file_lines(src: []u8, p_lines: []mut i64, line_off: i64, line_cap: i64) -> i64 {
+    if line_off >= line_cap { return 0 - 1; }
+    p_lines[line_off] = 0;
+    let mut nl: i64 = 1;
+    let mut k: i64 = 0;
+    let slen: i64 = len(src);
+    while k < slen {
+        if src[k] == 10 {
+            if line_off + nl >= line_cap { return 0 - 1; }
+            p_lines[line_off + nl] = k + 1;
+            nl = nl + 1;
+        }
+        k = k + 1;
+    }
+    return nl;
+}
+
+fn sm_is_ident_char(c: u8) -> bool {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+}
+
+// Demangles module-elaborated names in messages, signatures, and symbols (matching compiler/src/modules.cpp:477-505):
+// - strips `main__` when not preceded by an ident char and followed by an ident char
+// - replaces `__` with `::` when flanked by ident chars
+fn sm_demangle(src: []u8, out: []mut u8, limit: i64) -> i64 {
+    let slen: i64 = len(src);
+    let mut n: i64 = 0;
+    let mut i: i64 = 0;
+    while i < slen {
+        // Check for "main__"
+        if i + 6 < slen && src[i] == 'm' && src[i + 1] == 'a' && src[i + 2] == 'i' &&
+           src[i + 3] == 'n' && src[i + 4] == '_' && src[i + 5] == '_' {
+            let before_id: bool = i > 0 && sm_is_ident_char(src[i - 1]);
+            let after_id: bool = sm_is_ident_char(src[i + 6]);
+            if !before_id && after_id {
+                i = i + 6;
+                continue;
+            }
+        }
+        // Check for "__" flanked by ident chars
+        if i > 0 && i + 2 < slen && src[i] == '_' && src[i + 1] == '_' &&
+           sm_is_ident_char(src[i - 1]) && sm_is_ident_char(src[i + 2]) {
+            if n + 2 <= limit {
+                out[n] = ':';
+                out[n + 1] = ':';
+                n = n + 2;
+            }
+            i = i + 2;
+            continue;
+        }
+        if n + 1 <= limit {
+            out[n] = src[i];
+            n = n + 1;
+        }
+        i = i + 1;
+    }
+    return n;
+}

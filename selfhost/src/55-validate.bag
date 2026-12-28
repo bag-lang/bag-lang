@@ -1,0 +1,884 @@
+// The IR validator (B8-04c): compiler/src/ir.cpp validate and owner_flow, run
+// on each function after it is lowered. A valid lowering never fails it; a
+// failure is an internal error (IR01–IR21; the driver returns 4), as in bagc.
+//
+// Scratch in lw, [v0, ...): per block the owner-flow state, a mark and the work
+// list; per owner slot the start of its references; the referencing blocks; per
+// temporary its defining block, its owned-use count, the err temporary of a
+// fallible owned result, and the err temporary an iserr tests.
+//
+// owner_flow is computed one owner slot at a time: the states of different
+// slots never interact, so each slot reaches the same fixed point as in ir.cpp,
+// with memory linear in the blocks. If an invalid function has several IR20
+// faults, this order can report a different one first.
+
+fn v_ty_integer(t: i64) -> bool {
+    return !it_slice(t) && !it_own(t) && it_base(t) <= 4;
+}
+
+fn v_ty_unsigned(t: i64) -> bool {
+    return v_ty_integer(t) && it_base(t) != 0;
+}
+
+fn v_bits(b: i64) -> i64 {
+    if b == 1 { return 8; }
+    if b == 2 { return 16; }
+    if b == 3 { return 32; }
+    return 64;
+}
+
+struct VLayout {
+    st: i64,      // per block: the owner state on entry (-1 not reached)
+    mark: i64,    // per block: the owner slot whose references it holds, or -1
+    mpos: i64,    // per block: where its references start in refs
+    top: i64,     // per block: the terminator's op, and its targets
+    t1: i64,
+    t2: i64,
+    tpos: i64,    // per block: the terminator's source offset
+    tc: i64,      // per block: the terminator's first operand (a br's condition), or -1
+    work: i64,
+    rstart: i64,  // per slot: the start of its references
+    refs: i64,    // the owner-slot references, by slot, then in block order: block * 2^31 + instruction
+    tdef: i64,    // in transient u32 vt: [0, ntemp)
+    tuse: i64,    // [ntemp, 2*ntemp)
+    fe: i64,      // [2*ntemp, 3*ntemp)
+    ise: i64,     // [3*ntemp, 4*ntemp)
+    end: i64      // size of vo (owner-flow i64 scratch)
+}
+
+fn v_layout(ls: []LState, nrefs: i64) -> VLayout {
+    let n: i64 = ls[0].nblock;
+    let st: i64 = 0;
+    let work: i64 = 8 * n;
+    let rstart: i64 = work + 2 * n + 2;
+    let refs: i64 = rstart + ls[0].nslot + 1;
+    let t: i64 = ls[0].ntemp;
+    return VLayout { st: st, mark: st + n, mpos: st + 2 * n, top: st + 3 * n, t1: st + 4 * n, t2: st + 5 * n,
+                     tpos: st + 6 * n, tc: st + 7 * n, work: work, rstart: rstart, refs: refs,
+                     tdef: 0, tuse: t, fe: 2 * t, ise: 3 * t, end: refs + nrefs };
+}
+
+// The type at field path [q0, q0 + nq) of lw's pool (or the single field `one` when nq < 0) inside t, or -1.
+fn v_at_path(source: []u8, nd: []Node, tn: []TName, sy: []Sym, wk: []i64, cs: []CheckState, lw: []i64, ls: []LState,
+             nstructs: i64, start: i64, q0: i64, nq: i64, one: i64) -> i64 {
+    let mut t: i64 = start;
+    let mut n: i64 = nq;
+    if nq < 0 { n = 1; }
+    if n == 0 { return 0 - 1; }
+    let mut q: i64 = 0;
+    while q < n {
+        if it_base(t) != 7 || it_slice(t) || it_own(t) || it_sid(t) >= nstructs {
+            return 0 - 1;
+        }
+        let mut fk: i64 = one;
+        if nq >= 0 { fk = lw[ls[0].p0 + q0 + q]; }
+        if fk < 0 { return 0 - 1; }
+        let mut f: i64 = nd[lw[it_sid(t)]].a;
+        let mut j: i64 = 0;
+        while f >= 0 && j < fk {
+            f = nd[f].next;
+            j = j + 1;
+        }
+        if f < 0 { return 0 - 1; }
+        t = value_ty(source[..], tn[..], sy[..], wk[..], cs[..], nd[f].b);
+        q = q + 1;
+    }
+    return t;
+}
+
+fn v_sid_ok(t: i64, nstructs: i64) -> bool {
+    return it_base(t) != 7 || it_sid(t) < nstructs;
+}
+
+fn v_writable(x: Slot) -> bool {
+    if x.array || it_own(x.ty) { return x.is_mut; }
+    return it_mut(x.ty);
+}
+
+fn v_is_seq(x: Slot) -> bool {
+    return x.array || it_slice(x.ty) || it_own(x.ty);
+}
+
+// want_dst: IR06 or IR14 unless the result temporary has type t.
+fn v_want(lw: []i64, ls: []mut LState, i: Inst, t: i64) -> i64 {
+    if i.dst < 0 || i.dst >= ls[0].ntemp {
+        return l_fail(mut ls[..], 4006, i.pos);
+    }
+    if temp_ty(lw[..], ls[..], i.dst) != t {
+        return l_fail(mut ls[..], 4014, i.pos);
+    }
+    return 0;
+}
+
+fn v_arg_ty(lw: []i64, ls: []LState, i: Inst, n: i64) -> i64 {
+    return temp_ty(lw[..], ls[..], lw[ls[0].p0 + i.a0 + n]);
+}
+
+fn v_c_ir_value(nd: []Node, lw: []i64, nstructs: i64, t: i64) -> bool {
+    if it_slice(t) || it_own(t) || it_base(t) == 6 { return false; }
+    if it_base(t) == 7 {
+        let sid: i64 = it_sid(t);
+        if sid < 0 || sid >= nstructs { return false; }
+        return has_flag(nd[lw[sid]], f_extern_c());
+    }
+    return true;
+}
+
+fn v_c_ir_param(nd: []Node, lw: []i64, nstructs: i64, t: i64) -> bool {
+    if v_c_ir_value(nd[..], lw[..], nstructs, t) { return true; }
+    return it_slice(t) && !it_own(t) && it_base(t) == 1;
+}
+
+// The function-level checks before the instructions (IR01, IR15, IR21, IR16, IR23).
+fn v_function(source: []u8, nd: []Node, tn: []TName, sy: []Sym, wk: []i64, cs: []CheckState, sl: []Slot, lw: []i64,
+              ls: []mut LState, nstructs: i64) -> i64 {
+    let fn_node: i64 = ls[0].fn_node;
+    let is_imp: bool = has_flag(nd[fn_node], f_extern_import());
+    let is_exp: bool = has_flag(nd[fn_node], f_extern_export());
+    if is_imp || is_exp {
+        if ls[0].nparams > 12 { return l_fail(mut ls[..], 4023, 0); }
+        if ls[0].nparams > ls[0].nslot { return l_fail(mut ls[..], 4015, 0); }
+        let ret_t: i64 = to_ty(source[..], tn[..], sy[..], wk[..], cs[..], nd[fn_node].b);
+        if !v_c_ir_value(nd[..], lw[..], nstructs, ret_t) { return l_fail(mut ls[..], 4023, 0); }
+        let mut pi: i64 = 0;
+        while pi < ls[0].nparams {
+            if sl[pi].array || !v_c_ir_param(nd[..], lw[..], nstructs, sl[pi].ty) {
+                return l_fail(mut ls[..], 4023, 0);
+            }
+            pi = pi + 1;
+        }
+        if is_imp {
+            if (cs[0].allowed / 16) % 2 == 0 || !has_flag(nd[fn_node], f_extern_authorized()) {
+                return l_fail(mut ls[..], 4023, 0);
+            }
+            if nd[fn_node].c >= 0 { return l_fail(mut ls[..], 4023, 0); }
+            if ls[0].nblock != 0 { return l_fail(mut ls[..], 4023, 0); }
+            return 0;
+        }
+    }
+    if ls[0].nblock == 0 { return l_fail(mut ls[..], 4001, 0); }
+    if ls[0].nparams > ls[0].nslot { return l_fail(mut ls[..], 4015, 0); }
+    let mut s: i64 = 0;
+    while s < ls[0].nslot {
+        if !v_sid_ok(sl[s].ty, nstructs) { return l_fail(mut ls[..], 4021, 0); }
+        s = s + 1;
+    }
+    let mut t: i64 = 0;
+    while t < ls[0].ntemp {
+        if !v_sid_ok(temp_ty(lw[..], ls[..], t), nstructs) { return l_fail(mut ls[..], 4021, 0); }
+        t = t + 1;
+    }
+    if !v_sid_ok(to_ty(source[..], tn[..], sy[..], wk[..], cs[..], nd[ls[0].fn_node].b), nstructs) {
+        return l_fail(mut ls[..], 4021, 0);
+    }
+    s = 0;
+    while s < ls[0].nslot {
+        let x: Slot = sl[s];
+        if x.array && (it_slice(x.ty) || it_base(x.ty) == 6) { return l_fail(mut ls[..], 4016, 0); }
+        if it_slice(x.ty) && it_base(x.ty) == 6 { return l_fail(mut ls[..], 4016, 0); }
+        if it_own(x.ty) && (x.array || it_slice(x.ty) || it_base(x.ty) == 6) { return l_fail(mut ls[..], 4016, 0); }
+        s = s + 1;
+    }
+    t = 0;
+    while t < ls[0].ntemp {
+        let tt: i64 = temp_ty(lw[..], ls[..], t);
+        if (it_slice(tt) || it_own(tt)) && it_base(tt) == 6 { return l_fail(mut ls[..], 4016, 0); }
+        t = t + 1;
+    }
+    return 0;
+}
+
+// The operand rules shared by every instruction (IR05, IR18, IR19 uses).
+fn v_operands(lw: []i64, vt: []mut u32, ls: []mut LState, i: Inst, b: i64, vl: VLayout) -> i64 {
+    let mut a: i64 = 0;
+    while a < i.na {
+        let t: i64 = lw[ls[0].p0 + i.a0 + a];
+        if t < 0 || t >= ls[0].ntemp || dec_u32(vt[vl.tdef + t]) != b {
+            return l_fail(mut ls[..], 4005, i.pos);
+        }
+        a = a + 1;
+    }
+    a = 0;
+    while a < i.na {
+        let t: i64 = lw[ls[0].p0 + i.a0 + a];
+        let tt: i64 = temp_ty(lw[..], ls[..], t);
+        if it_slice(tt) && i.op != op_call() && i.op != op_io() && i.op != op_call_foreign() {
+            return l_fail(mut ls[..], 4018, i.pos);
+        }
+        a = a + 1;
+    }
+    a = 0;
+    while a < i.na {
+        let t: i64 = lw[ls[0].p0 + i.a0 + a];
+        if it_own(temp_ty(lw[..], ls[..], t)) {
+            if i.op != op_store() && i.op != op_call() && i.op != op_ret() {
+                return l_fail(mut ls[..], 4019, i.pos);
+            }
+            let next_use: i64 = dec_u32(vt[vl.tuse + t]) + 1;
+            vt[vl.tuse + t] = enc_u32(next_use);
+            if next_use > 1 {
+                return l_fail(mut ls[..], 4019, i.pos);
+            }
+        }
+        a = a + 1;
+    }
+    return 0;
+}
+
+// Slot instructions: Load, Store, ArrayFill, ArraySet, Len, IndexLoad, IndexStore, Slice, Take, Drop.
+fn v_slot_inst(lw: []i64, ls: []mut LState, sl: []Slot, i: Inst) -> i64 {
+    let op: i64 = i.op;
+    if i.slot < 0 || i.slot >= ls[0].nslot {
+        return l_fail(mut ls[..], 4015, i.pos);
+    }
+    let s: Slot = sl[i.slot];
+    let el: i64 = it_elem(s.ty);
+    if op == op_load() || op == op_store() {
+        if v_is_seq(s) && !(op == op_store() && it_own(s.ty)) { return l_fail(mut ls[..], 4016, i.pos); }
+        if op == op_load() {
+            if i.na != 0 { return l_fail(mut ls[..], 4015, i.pos); }
+            return v_want(lw[..], mut ls[..], i, s.ty);
+        }
+        if i.na != 1 { return l_fail(mut ls[..], 4015, i.pos); }
+        if v_arg_ty(lw[..], ls[..], i, 0) != s.ty { return l_fail(mut ls[..], 4008, i.pos); }
+        return 0;
+    }
+    if op == op_array_fill() || op == op_array_set() {
+        if !s.array { return l_fail(mut ls[..], 4016, i.pos); }
+        if i.na != 1 { return l_fail(mut ls[..], 4015, i.pos); }
+        if v_arg_ty(lw[..], ls[..], i, 0) != el { return l_fail(mut ls[..], 4007, i.pos); }
+        if op == op_array_fill() {
+            if i.imm < 0 || (i.imm == 0 && i.uimm != 0) ||
+               (i.imm > 0 && (i.uimm > (s.alen as u64) || (i.imm as u64) > (s.alen as u64) - i.uimm)) {
+                return l_fail(mut ls[..], 4016, i.pos);
+            }
+        }
+        if op == op_array_set() && i.uimm >= (s.alen as u64) { return l_fail(mut ls[..], 4016, i.pos); }
+        return 0;
+    }
+    if op == op_array_data() {
+        if i.na != 0 || i.dst >= 0 || i.dst2 >= 0 || i.q0 < 0 || i.q0 > ls[0].npool ||
+           i.nq <= 0 || i.nq > ls[0].npool - i.q0 { return l_fail(mut ls[..], 4015, i.pos); }
+        if !s.array || i.uimm > (s.alen as u64) || (i.nq as u64) > (s.alen as u64) - i.uimm {
+            return l_fail(mut ls[..], 4016, i.pos);
+        }
+        if s.ty < 0 || s.ty > 5 { return l_fail(mut ls[..], 4007, i.pos); }
+        let mut max: u64 = 18446744073709551615;
+        if s.ty == 1 { max = 255; }
+        if s.ty == 2 { max = 65535; }
+        if s.ty == 3 { max = 4294967295; }
+        if s.ty == 5 { max = 1; }
+        let mut elem: i64 = 0;
+        while elem < i.nq {
+            if unsigned_bits(lw[ls[0].p0 + i.q0 + elem]) > max { return l_fail(mut ls[..], 4007, i.pos); }
+            elem = elem + 1;
+        }
+        return 0;
+    }
+    if op == op_len() {
+        if !v_is_seq(s) { return l_fail(mut ls[..], 4016, i.pos); }
+        if i.na != 0 { return l_fail(mut ls[..], 4015, i.pos); }
+        return v_want(lw[..], mut ls[..], i, it_i64());
+    }
+    if op == op_index_load() || op == op_index_store() {
+        if !v_is_seq(s) { return l_fail(mut ls[..], 4016, i.pos); }
+        let mut want: i64 = 2;
+        if op == op_index_load() { want = 1; }
+        if i.na != want { return l_fail(mut ls[..], 4015, i.pos); }
+        if v_arg_ty(lw[..], ls[..], i, 0) != it_i64() { return l_fail(mut ls[..], 4007, i.pos); }
+        if op == op_index_load() {
+            return v_want(lw[..], mut ls[..], i, el);
+        }
+        if v_arg_ty(lw[..], ls[..], i, 1) != el { return l_fail(mut ls[..], 4007, i.pos); }
+        if !v_writable(s) { return l_fail(mut ls[..], 4016, i.pos); }
+        return 0;
+    }
+    if op == op_slice() {
+        if !v_is_seq(s) { return l_fail(mut ls[..], 4016, i.pos); }
+        if i.na != 0 && i.na != 2 { return l_fail(mut ls[..], 4015, i.pos); }
+        let mut a: i64 = 0;
+        while a < i.na {
+            if v_arg_ty(lw[..], ls[..], i, a) != it_i64() { return l_fail(mut ls[..], 4007, i.pos); }
+            a = a + 1;
+        }
+        if i.dst < 0 || i.dst >= ls[0].ntemp { return l_fail(mut ls[..], 4014, i.pos); }
+        let d: i64 = temp_ty(lw[..], ls[..], i.dst);
+        if !it_slice(d) || it_base(d) != it_base(s.ty) { return l_fail(mut ls[..], 4014, i.pos); }
+        if it_mut(d) && !v_writable(s) { return l_fail(mut ls[..], 4016, i.pos); }
+        return 0;
+    }
+    // Take, Drop
+    if !it_own(s.ty) { return l_fail(mut ls[..], 4016, i.pos); }
+    if i.na != 0 { return l_fail(mut ls[..], 4015, i.pos); }
+    if op == op_take() {
+        return v_want(lw[..], mut ls[..], i, s.ty);
+    }
+    if i.dst >= 0 { return l_fail(mut ls[..], 4014, i.pos); }
+    return 0;
+}
+
+fn v_is_value_op(op: i64) -> bool {
+    if op == op_const_i64() || op == op_const_bool() || op == op_iserr() { return true; }
+    if op >= op_add() && op <= op_not() { return true; }  // add .. not, which includes neg and the comparisons
+    if op >= op_size_add() && op <= op_size_sat() { return true; }
+    return op >= op_const_u() && op <= op_cast();
+}
+
+// Value instructions: constants, arithmetic, comparisons, casts and iserr.
+fn v_value_inst(lw: []i64, ls: []mut LState, i: Inst) -> i64 {
+    let op: i64 = i.op;
+    if op == op_const_i64() || op == op_const_bool() || op == op_const_u() || op == op_const_err() {
+        if i.na != 0 { return l_fail(mut ls[..], 4015, i.pos); }
+        if op == op_const_i64() { return v_want(lw[..], mut ls[..], i, it_i64()); }
+        if op == op_const_bool() { return v_want(lw[..], mut ls[..], i, it_bool()); }
+        if op == op_const_u() {
+            if !v_ty_unsigned(i.ty) { return l_fail(mut ls[..], 4007, i.pos); }
+            let bits: i64 = v_bits(it_base(i.ty));
+            if bits < 64 && (i.uimm >> (bits as u32)) != 0 { return l_fail(mut ls[..], 4007, i.pos); }
+            return v_want(lw[..], mut ls[..], i, i.ty);
+        }
+        if i.uimm < 1 || i.uimm > 255 { return l_fail(mut ls[..], 4007, i.pos); }
+        return v_want(lw[..], mut ls[..], i, it_err());
+    }
+    if op >= op_size_add() && op <= op_size_sat() {
+        if !ls[0].general { return l_fail(mut ls[..], 4022, i.pos); }
+        if op == op_size_sat() {
+            if i.na != 1 { return l_fail(mut ls[..], 4015, i.pos); }
+            if v_arg_ty(lw[..], ls[..], i, 0) != 4 { return l_fail(mut ls[..], 4022, i.pos); }
+            return v_want(lw[..], mut ls[..], i, it_i64());
+        }
+        if i.na != 2 { return l_fail(mut ls[..], 4015, i.pos); }
+        if v_arg_ty(lw[..], ls[..], i, 0) != 4 || v_arg_ty(lw[..], ls[..], i, 1) != 4 { return l_fail(mut ls[..], 4022, i.pos); }
+        return v_want(lw[..], mut ls[..], i, 4);
+    }
+    let arith: bool = op == op_add() || op == op_sub() || op == op_mul() || op == op_div() || op == op_rem();
+    if arith || (op >= op_lt() && op <= op_ge()) {
+        if i.na != 2 { return l_fail(mut ls[..], 4015, i.pos); }
+        let t: i64 = v_arg_ty(lw[..], ls[..], i, 0);
+        if !v_ty_integer(t) || v_arg_ty(lw[..], ls[..], i, 1) != t { return l_fail(mut ls[..], 4007, i.pos); }
+        if arith { return v_want(lw[..], mut ls[..], i, t); }
+        return v_want(lw[..], mut ls[..], i, it_bool());
+    }
+    if op == op_and() || op == op_or() || op == op_xor() || op == op_shl() || op == op_shr() {
+        if i.na != 2 { return l_fail(mut ls[..], 4015, i.pos); }
+        let t: i64 = v_arg_ty(lw[..], ls[..], i, 0);
+        let mut count: i64 = t;
+        if op == op_shl() || op == op_shr() { count = 3; }
+        if !v_ty_unsigned(t) || v_arg_ty(lw[..], ls[..], i, 1) != count { return l_fail(mut ls[..], 4007, i.pos); }
+        return v_want(lw[..], mut ls[..], i, t);
+    }
+    if op == op_eq() || op == op_ne() {
+        if i.na != 2 { return l_fail(mut ls[..], 4015, i.pos); }
+        let t: i64 = v_arg_ty(lw[..], ls[..], i, 0);
+        if t != v_arg_ty(lw[..], ls[..], i, 1) { return l_fail(mut ls[..], 4007, i.pos); }
+        if it_base(t) == 7 || it_slice(t) || it_own(t) { return l_fail(mut ls[..], 4007, i.pos); }
+        return v_want(lw[..], mut ls[..], i, it_bool());
+    }
+    if op == op_neg() || op == op_not() || op == op_bitnot() {
+        if i.na != 1 { return l_fail(mut ls[..], 4015, i.pos); }
+        let t: i64 = v_arg_ty(lw[..], ls[..], i, 0);
+        let mut ok: bool = v_ty_unsigned(t);
+        if op == op_neg() { ok = t == it_i64(); }
+        if op == op_not() { ok = t == it_bool(); }
+        if !ok { return l_fail(mut ls[..], 4007, i.pos); }
+        return v_want(lw[..], mut ls[..], i, t);
+    }
+    if op == op_cast() {
+        if i.na != 1 { return l_fail(mut ls[..], 4015, i.pos); }
+        let t: i64 = v_arg_ty(lw[..], ls[..], i, 0);
+        if !(v_ty_integer(t) || t == it_err()) || !v_ty_integer(i.ty) { return l_fail(mut ls[..], 4007, i.pos); }
+        return v_want(lw[..], mut ls[..], i, i.ty);
+    }
+    // IsErr
+    if i.na != 1 { return l_fail(mut ls[..], 4015, i.pos); }
+    if v_arg_ty(lw[..], ls[..], i, 0) != it_err() { return l_fail(mut ls[..], 4017, i.pos); }
+    return v_want(lw[..], mut ls[..], i, it_bool());
+}
+
+fn v_call(source: []u8, nd: []Node, tn: []TName, sy: []Sym, wk: []i64, cs: []CheckState, lw: []i64, ls: []mut LState,
+          nstructs: i64, i: Inst) -> i64 {
+    let is_foreign: bool = i.op == op_call_foreign();
+    if is_foreign && (cs[0].allowed / 16) % 2 == 0 {
+        return l_fail(mut ls[..], 4023, i.pos);
+    }
+    if i.callee < 0 || i.callee >= len(sy) || sy[i.callee].item_kind != 1 ||
+       sy[i.callee].item < 0 || sy[i.callee].item >= len(nd) {
+        return l_fail(mut ls[..], 4010, i.pos);
+    }
+    let c: i64 = sy[i.callee].item;
+    let callee_imp: bool = has_flag(nd[c], f_extern_import());
+    if is_foreign && (!callee_imp || !has_flag(nd[c], f_extern_authorized())) {
+        return l_fail(mut ls[..], 4023, i.pos);
+    }
+    if !is_foreign && callee_imp { return l_fail(mut ls[..], 4023, i.pos); }
+    if is_foreign && i.dst2 >= 0 { return l_fail(mut ls[..], 4023, i.pos); }
+    if i.na != list_count(nd[..], nd[c].a) { return l_fail(mut ls[..], 4011, i.pos); }
+    let mut p: i64 = nd[c].a;
+    let mut a: i64 = 0;
+    while p >= 0 {
+        let pt: i64 = to_ty(source[..], tn[..], sy[..], wk[..], cs[..], nd[p].b);
+        if v_arg_ty(lw[..], ls[..], i, a) != pt {
+            return l_fail(mut ls[..], 4012, i.pos);
+        }
+        if is_foreign && !v_c_ir_param(nd[..], lw[..], nstructs, pt) {
+            return l_fail(mut ls[..], 4023, i.pos);
+        }
+        p = nd[p].next;
+        a = a + 1;
+    }
+    if !is_foreign {
+        if (nd[c].c >= 0) != (i.dst2 >= 0) { return l_fail(mut ls[..], 4017, i.pos); }
+        if i.dst2 >= 0 && (i.dst2 >= ls[0].ntemp || temp_ty(lw[..], ls[..], i.dst2) != it_err()) {
+            return l_fail(mut ls[..], 4017, i.pos);
+        }
+    }
+    let rt: i64 = to_ty(source[..], tn[..], sy[..], wk[..], cs[..], nd[c].b);
+    if is_foreign && !v_c_ir_value(nd[..], lw[..], nstructs, rt) {
+        return l_fail(mut ls[..], 4023, i.pos);
+    }
+    return v_want(lw[..], mut ls[..], i, rt);
+}
+
+// Control, allocation, struct and stream instructions.
+fn v_other_inst(source: []u8, nd: []Node, tn: []TName, sy: []Sym, wk: []i64, cs: []CheckState, ins: []PInst, bl: []IBlock, sl: []Slot, lw: []mut i64, ls: []mut LState, nstructs: i64, io: bool, i: Inst) -> i64 {
+    let op: i64 = i.op;
+    if op == op_call() || op == op_call_foreign() {
+        return v_call(source[..], nd[..], tn[..], sy[..], wk[..], cs[..], lw[..], mut ls[..], nstructs, i);
+    }
+    if op == op_jmp() {
+        if i.na != 0 { return l_fail(mut ls[..], 4015, i.pos); }
+        if i.target < 0 || i.target >= ls[0].nblock { return l_fail(mut ls[..], 4004, i.pos); }
+        return 0;
+    }
+    if op == op_br() {
+        if i.na != 1 { return l_fail(mut ls[..], 4015, i.pos); }
+        if v_arg_ty(lw[..], ls[..], i, 0) != it_bool() { return l_fail(mut ls[..], 4007, i.pos); }
+        if i.target < 0 || i.target >= ls[0].nblock || i.target2 < 0 || i.target2 >= ls[0].nblock {
+            return l_fail(mut ls[..], 4004, i.pos);
+        }
+        return 0;
+    }
+    if op == op_match() {
+        return v_match(lw[..], mut ls[..], i);
+    }
+    if op == op_ret() {
+        if i.na != 1 { return l_fail(mut ls[..], 4015, i.pos); }
+        if v_arg_ty(lw[..], ls[..], i, 0) != to_ty(source[..], tn[..], sy[..], wk[..], cs[..], nd[ls[0].fn_node].b) {
+            return l_fail(mut ls[..], 4009, i.pos);
+        }
+        return 0;
+    }
+    if op == op_fail() {
+        if nd[ls[0].fn_node].c < 0 { return l_fail(mut ls[..], 4017, i.pos); }
+        if i.na != 1 || v_arg_ty(lw[..], ls[..], i, 0) != it_err() { return l_fail(mut ls[..], 4017, i.pos); }
+        return 0;
+    }
+    if op == op_alloc() {
+        if i.na != 2 { return l_fail(mut ls[..], 4015, i.pos); }
+        if !it_own(i.ty) || it_base(i.ty) == 6 { return l_fail(mut ls[..], 4007, i.pos); }
+        if v_arg_ty(lw[..], ls[..], i, 0) != it_elem(i.ty) || v_arg_ty(lw[..], ls[..], i, 1) != it_i64() {
+            return l_fail(mut ls[..], 4007, i.pos);
+        }
+        if i.dst2 < 0 || i.dst2 >= ls[0].ntemp || temp_ty(lw[..], ls[..], i.dst2) != it_err() {
+            return l_fail(mut ls[..], 4017, i.pos);
+        }
+        return v_want(lw[..], mut ls[..], i, i.ty);
+    }
+    if op == op_struct_new() {
+        if it_base(i.ty) != 7 || it_slice(i.ty) || it_own(i.ty) || !v_sid_ok(i.ty, nstructs) {
+            return l_fail(mut ls[..], 4021, i.pos);
+        }
+        let d: i64 = lw[it_sid(i.ty)];
+        if i.na != list_count(nd[..], nd[d].a) { return l_fail(mut ls[..], 4021, i.pos); }
+        let mut f: i64 = nd[d].a;
+        let mut a: i64 = 0;
+        while f >= 0 {
+            if v_arg_ty(lw[..], ls[..], i, a) != value_ty(source[..], tn[..], sy[..], wk[..], cs[..], nd[f].b) {
+                return l_fail(mut ls[..], 4021, i.pos);
+            }
+            f = nd[f].next;
+            a = a + 1;
+        }
+        return v_want(lw[..], mut ls[..], i, i.ty);
+    }
+    if op == op_field() {
+        if i.na != 1 { return l_fail(mut ls[..], 4015, i.pos); }
+        let mut t: i64 = 0 - 1;
+        if ls[0].general || i.uimm <= 1023 {
+            t = v_at_path(source[..], nd[..], tn[..], sy[..], wk[..], cs[..], lw[..], ls[..], nstructs,
+                          v_arg_ty(lw[..], ls[..], i, 0), 0, 0 - 1, i.uimm as i64);
+        }
+        if t < 0 { return l_fail(mut ls[..], 4021, i.pos); }
+        return v_want(lw[..], mut ls[..], i, t);
+    }
+    if op == op_store_field() || op == op_index_store_field() {
+        if i.slot < 0 || i.slot >= ls[0].nslot { return l_fail(mut ls[..], 4015, i.pos); }
+        let s: Slot = sl[i.slot];
+        let indexed: bool = op == op_index_store_field();
+        let mut want: i64 = 1;
+        if indexed { want = 2; }
+        if i.na != want { return l_fail(mut ls[..], 4015, i.pos); }
+        let mut base: i64 = s.ty;
+        if indexed {
+            if !v_is_seq(s) { return l_fail(mut ls[..], 4016, i.pos); }
+            if v_arg_ty(lw[..], ls[..], i, 0) != it_i64() { return l_fail(mut ls[..], 4007, i.pos); }
+            if !v_writable(s) { return l_fail(mut ls[..], 4016, i.pos); }
+            base = it_elem(s.ty);
+        } else if v_is_seq(s) {
+            return l_fail(mut ls[..], 4016, i.pos);
+        }
+        let t: i64 = v_at_path(source[..], nd[..], tn[..], sy[..], wk[..], cs[..], lw[..], ls[..], nstructs, base, i.q0,
+                               i.nq, 0);
+        if t < 0 { return l_fail(mut ls[..], 4021, i.pos); }
+        if v_arg_ty(lw[..], ls[..], i, i.na - 1) != t { return l_fail(mut ls[..], 4021, i.pos); }
+        if i.dst >= 0 { return l_fail(mut ls[..], 4014, i.pos); }
+        return 0;
+    }
+    if op == op_const_str() {
+        if i.na != 0 { return l_fail(mut ls[..], 4015, i.pos); }
+        if !ls[0].general && str_len(source[..], i.str) > 65536 { return l_fail(mut ls[..], 4021, i.pos); }
+        return v_want(lw[..], mut ls[..], i, it_str());
+    }
+    // Io
+    if cs[0].library { return l_fail(mut ls[..], 4023, i.pos); }
+    if i.callee >= 4 && i.callee <= 14 {  // B8-CORE §4.9 (ir.cpp): a host primitive's operands, an i64 result
+        let item: i64 = 0 - 1 - i.callee;
+        if i.na != builtin_param_count(item) { return l_fail(mut ls[..], 4021, i.pos); }
+        let mut k: i64 = 0;
+        while k < i.na {
+            let pt: i64 = builtin_param(item, k);
+            let mut want: i64 = it_i64();
+            if pt == ty_sequence(3, ty_of(1)) { want = it_str(); }
+            if pt == ty_with_mut(ty_sequence(3, ty_of(1))) { want = it_str() + 16; }
+            if pt == ty_sequence(3, ty_of(3)) { want = 11; }  // []u32
+            if v_arg_ty(lw[..], ls[..], i, k) != want { return l_fail(mut ls[..], 4021, i.pos); }
+            k = k + 1;
+        }
+        if !io { return l_fail(mut ls[..], 4021, i.pos); }
+        return v_want(lw[..], mut ls[..], i, it_i64());
+    }
+    let rd: bool = i.callee == 1;
+    if !rd && i.callee != 2 && i.callee != 3 { return l_fail(mut ls[..], 4021, i.pos); }
+    let mut want_ty: i64 = it_str();
+    if rd { want_ty = it_str() + 16; }  // []mut u8
+    if i.na != 1 || v_arg_ty(lw[..], ls[..], i, 0) != want_ty { return l_fail(mut ls[..], 4021, i.pos); }
+    if !io { return l_fail(mut ls[..], 4021, i.pos); }
+    return v_want(lw[..], mut ls[..], i, it_i64());
+}
+
+// ---- IR20: owner slots over the control-flow graph ----
+
+fn own_empty() -> i64 { return 0; }
+fn own_full() -> i64 { return 1; }
+fn own_unknown() -> i64 { return 2; }
+
+// flow_to for one owner: block t's entry state joins s.
+fn v_flow(vo: []mut i64, vl: VLayout, top: []mut i64, t: i64, s: i64) -> i64 {
+    let at: i64 = vl.st + t;
+    if vo[at] < 0 {
+        vo[at] = s;
+        vo[vl.work + top[0]] = t;
+        top[0] = top[0] + 1;
+        return 0;
+    }
+    if vo[at] != s && vo[at] != own_unknown() {
+        vo[at] = own_unknown();
+        vo[vl.work + top[0]] = t;
+        top[0] = top[0] + 1;
+    }
+    return 0;
+}
+
+// Owner slot `o` through block b, which names it: its references, then the terminator. 0, or IR20.
+fn v_owner_block(ins: []PInst, lw: []i64, vt: []u32, vo: []mut i64, ls: []mut LState, vl: VLayout, top: []mut i64, o: i64, b: i64, term: Inst) -> i64 {
+    let mut s: i64 = vo[vl.st + b];
+    let mut pending: i64 = 0 - 1;
+    let mut r: i64 = vo[vl.mpos + b];
+    while r < vo[vl.rstart + o + 1] && vo[vl.refs + r] / 2147483648 == b {
+        let i: Inst = unpack_inst(ins[vo[vl.refs + r] % 2147483648]);
+        let op: i64 = i.op;
+        if op == op_store() {
+            if s != own_empty() { return l_fail(mut ls[..], 4020, i.pos); }
+            let mut fe: i64 = 0 - 1;
+            if i.na > 0 { fe = dec_u32(vt[vl.fe + lw[ls[0].p0 + i.a0]]); }
+            if fe >= 0 {
+                s = own_unknown();
+                pending = fe;
+            } else {
+                s = own_full();
+            }
+        } else if op == op_take() {
+            if s != own_full() { return l_fail(mut ls[..], 4020, i.pos); }
+            s = own_empty();
+        } else if op == op_drop() {
+            s = own_empty();
+        } else if op == op_len() || op == op_index_load() || op == op_index_store() || op == op_index_store_field() ||
+                  op == op_slice() {
+            if s != own_full() { return l_fail(mut ls[..], 4020, i.pos); }
+        }
+        r = r + 1;
+    }
+    let top_op: i64 = vo[vl.top + b];
+    if top_op == op_ret() || top_op == op_fail() {
+        if s != own_empty() { return l_fail(mut ls[..], 4020, vo[vl.tpos + b]); }
+        return 0;
+    }
+    if top_op == op_jmp() {
+        return v_flow(mut vo[..], vl, mut top[..], vo[vl.t1 + b], s);
+    }
+    if top_op == op_match() {
+        return v_match_flow(mut vo[..], vl, mut top[..], term, s);
+    }
+    let mut on_false: i64 = s;
+    if pending >= 0 && vo[vl.tc + b] >= 0 && dec_u32(vt[vl.ise + vo[vl.tc + b]]) == pending {
+        on_false = own_full();
+    }
+    v_flow(mut vo[..], vl, mut top[..], vo[vl.t1 + b], s);
+    return v_flow(mut vo[..], vl, mut top[..], vo[vl.t2 + b], on_false);
+}
+
+fn v_owner_flow_run(ins: []PInst, bl: []IBlock, sl: []Slot, lw: []i64, vt: []u32, vo: []mut i64, ls: []mut LState, vl: VLayout) -> i64 {
+    // References of each owner slot in block order: counts, then starts, then the lists.
+    let mut s: i64 = 0;
+    while s <= ls[0].nslot {
+        vo[vl.rstart + s] = 0;
+        s = s + 1;
+    }
+    let mut b: i64 = 0;
+    while b < ls[0].nblock {
+        let last: Inst = unpack_inst(ins[bl[b].last]);
+        vo[vl.top + b] = last.op;
+        vo[vl.t1 + b] = last.target;
+        vo[vl.t2 + b] = last.target2;
+        vo[vl.tpos + b] = last.pos;
+        vo[vl.tc + b] = 0 - 1;
+        if last.na > 0 { vo[vl.tc + b] = lw[ls[0].p0 + last.a0]; }
+        let mut k: i64 = bl[b].first;
+        while k >= 0 {
+            let i: Inst = unpack_inst(ins[k]);
+            let x: i64 = i.slot;
+            if x >= 0 && it_own(sl[x].ty) {
+                vo[vl.rstart + x + 1] = vo[vl.rstart + x + 1] + 1;
+            }
+            k = i.next;
+        }
+        vo[vl.mark + b] = 0 - 1;
+        b = b + 1;
+    }
+    s = 0;
+    while s < ls[0].nslot {
+        vo[vl.rstart + s + 1] = vo[vl.rstart + s + 1] + vo[vl.rstart + s];
+        s = s + 1;
+    }
+    b = 0;
+    while b < ls[0].nblock {  // fill, using the starts as cursors, then restore them
+        let mut k: i64 = bl[b].first;
+        while k >= 0 {
+            let i: Inst = unpack_inst(ins[k]);
+            let x: i64 = i.slot;
+            if x >= 0 && it_own(sl[x].ty) {
+                vo[vl.refs + vo[vl.rstart + x]] = b * 2147483648 + k;
+                vo[vl.rstart + x] = vo[vl.rstart + x] + 1;
+            }
+            k = i.next;
+        }
+        b = b + 1;
+    }
+    s = ls[0].nslot;
+    while s > 0 {
+        vo[vl.rstart + s] = vo[vl.rstart + s - 1];
+        s = s - 1;
+    }
+    vo[vl.rstart] = 0;
+    let k_ret: i64 = op_ret();
+    let k_fail: i64 = op_fail();
+    let k_br: i64 = op_br();
+    let mut o: i64 = 0;
+    while o < ls[0].nslot {
+        if it_own(sl[o].ty) {
+            let mut r: i64 = vo[vl.rstart + o + 1] - 1;
+            while r >= vo[vl.rstart + o] {  // backwards, so each block's mpos is its first reference
+                let rb: i64 = vo[vl.refs + r] / 2147483648;
+                vo[vl.mark + rb] = o;
+                vo[vl.mpos + rb] = r;
+                r = r - 1;
+            }
+            b = 0;
+            while b < ls[0].nblock {
+                vo[vl.st + b] = 0 - 1;
+                b = b + 1;
+            }
+            vo[vl.st] = own_empty();
+            if o < ls[0].nparams { vo[vl.st] = own_full(); }
+            let mut top: [1]i64 = [1];
+            vo[vl.work] = 0;
+            while top[0] > 0 {
+                top[0] = top[0] - 1;
+                let blk: i64 = vo[vl.work + top[0]];
+                if vo[vl.mark + blk] == o {
+                    v_owner_block(ins[..], lw[..], vt[..], mut vo[..], mut ls[..], vl, mut top[..], o, blk, unpack_inst(ins[bl[blk].last]));
+                    if l_failed(ls[..]) { return 0 - 1; }
+                } else {  // the block does not name the slot: only its terminator matters (inline: the hot path)
+                    let cur: i64 = vo[vl.st + blk];
+                    let lop: i64 = vo[vl.top + blk];
+                    if lop == k_ret || lop == k_fail {
+                        if cur != 0 { return l_fail(mut ls[..], 4020, vo[vl.tpos + blk]); }
+                    } else if lop == op_match() {
+                        v_match_flow(mut vo[..], vl, mut top[..], unpack_inst(ins[bl[blk].last]), cur);
+                    } else {
+                        let mut e: i64 = 0;
+                        while e < 2 {
+                            let mut t: i64 = vo[vl.t1 + blk];
+                            if e == 1 { t = vo[vl.t2 + blk]; }
+                            if e == 0 || lop == k_br {
+                                let at: i64 = vl.st + t;
+                                if vo[at] < 0 {
+                                    vo[at] = cur;
+                                    vo[vl.work + top[0]] = t;
+                                    top[0] = top[0] + 1;
+                                } else if vo[at] != cur && vo[at] != 2 {
+                                    vo[at] = 2;
+                                    vo[vl.work + top[0]] = t;
+                                    top[0] = top[0] + 1;
+                                }
+                            }
+                            e = e + 1;
+                        }
+                    }
+                }
+            }
+        }
+        o = o + 1;
+    }
+    return 0;
+}
+
+fn v_owner_flow(ins: []PInst, bl: []IBlock, sl: []Slot, lw: []i64, vt: []u32, ls: []mut LState) -> i64 {
+    let mut has_owner: bool = false;
+    let mut s: i64 = 0;
+    while s < ls[0].nslot {
+        if it_own(sl[s].ty) { has_owner = true; }
+        s = s + 1;
+    }
+    if !has_owner { return 0; }
+    let mut nrefs: i64 = 0;
+    let mut b: i64 = 0;
+    while b < ls[0].nblock {
+        let mut k: i64 = bl[b].first;
+        while k >= 0 {
+            let i: Inst = unpack_inst(ins[k]);
+            if i.slot >= 0 && it_own(sl[i.slot].ty) { nrefs = nrefs + 1; }
+            k = i.next;
+        }
+        b = b + 1;
+    }
+    let vl: VLayout = v_layout(ls[..], nrefs);
+    let mut vo: own []i64 = alloc [0; vl.end] else e { return 0 - 2; }
+    let rc: i64 = v_owner_flow_run(ins[..], bl[..], sl[..], lw[..], vt[..], mut vo[..], mut ls[..], vl);
+    drop vo;
+    return rc;
+}
+
+fn v_match(lw: []i64, ls: []mut LState, i: Inst) -> i64 {
+    if i.na != 1 || i.dst >= 0 || i.dst2 >= 0 || i.nq <= 0 ||
+       i.q0 < 0 || i.q0 > ls[0].npool || i.nq > (ls[0].npool - i.q0) / 3 {
+        return l_fail(mut ls[..], 4015, i.pos);
+    }
+    let t: i64 = v_arg_ty(lw[..], ls[..], i, 0);
+    if t < 0 || t > it_err() || t == it_bool() { return l_fail(mut ls[..], 4007, i.pos); }
+    if i.target2 < 0 || i.target2 >= ls[0].nblock || i.imm <= 0 || i.imm > ls[0].nblock - i.target2 {
+        return l_fail(mut ls[..], 4004, i.pos);
+    }
+    let end: i64 = i.target2 + i.imm;
+    if i.target < i.target2 || i.target >= end { return l_fail(mut ls[..], 4004, i.pos); }
+    let mut max: u64 = 18446744073709551615;
+    if t == 1 || t == it_err() { max = 255; }
+    if t == 2 { max = 65535; }
+    if t == 3 { max = 4294967295; }
+    let mut prev: u64 = 0;
+    let mut k: i64 = 0;
+    while k < i.nq {
+        let at: i64 = ls[0].p0 + i.q0 + 3 * k;
+        let lo: u64 = match_low(lw[..], at);
+        let hi: u64 = match_high(lw[..], at);
+        let target: i64 = lw[at + 2];
+        if target < i.target2 || target >= end { return l_fail(mut ls[..], 4004, i.pos); }
+        if lo > hi || hi > max || (t == it_err() && lo == 0) || (k > 0 && prev >= lo) { return l_fail(mut ls[..], 4007, i.pos); }
+        prev = hi;
+        k = k + 1;
+    }
+    return 0;
+}
+
+fn v_match_flow(vo: []mut i64, vl: VLayout, top: []mut i64, i: Inst, state: i64) -> i64 {
+    let mut arm: i64 = i.target2;
+    while arm < i.target2 + i.imm {
+        v_flow(mut vo[..], vl, mut top[..], arm, state);
+        arm = arm + 1;
+    }
+    return 0;
+}
+
+// ---- validate ----
+
+fn v_validate_blocks(source: []u8, nd: []Node, tn: []TName, sy: []Sym, wk: []i64, cs: []CheckState, ins: []PInst, bl: []IBlock, sl: []Slot, lw: []mut i64, vt: []mut u32, ls: []mut LState, nstructs: i64, io: bool, vl: VLayout) -> i64 {
+    let mut b: i64 = 0;
+    while b < ls[0].nblock {
+        let last: i64 = bl[b].last;
+        if last < 0 { return l_fail(mut ls[..], 4002, 0); }
+        let last_i: Inst = unpack_inst(ins[last]);
+        if !is_terminator(last_i.op) { return l_fail(mut ls[..], 4002, last_i.pos); }
+        let mut k: i64 = bl[b].first;
+        while k >= 0 {
+            let i: Inst = unpack_inst(ins[k]);
+            let op: i64 = i.op;
+            if i.pos < 0 { return l_fail(mut ls[..], 4013, 0); }
+            if is_terminator(op) && k != last { return l_fail(mut ls[..], 4003, i.pos); }
+            v_operands(lw[..], mut vt[..], mut ls[..], i, b, vl);
+            if l_failed(ls[..]) { return 0 - 1; }
+            if op == op_load() || op == op_store() || op == op_array_fill() || op == op_array_set() || op == op_array_data() || op == op_len() ||
+               op == op_index_load() || op == op_index_store() || op == op_slice() || op == op_take() || op == op_drop() {
+                v_slot_inst(lw[..], mut ls[..], sl[..], i);
+            } else if v_is_value_op(op) {
+                v_value_inst(lw[..], mut ls[..], i);
+            } else {
+                v_other_inst(source[..], nd[..], tn[..], sy[..], wk[..], cs[..], ins[..], bl[..], sl[..], mut lw[..], mut ls[..], nstructs, io, i);
+            }
+            if l_failed(ls[..]) { return 0 - 1; }
+            if i.dst >= 0 {
+                if i.dst >= ls[0].ntemp || dec_u32(vt[vl.tdef + i.dst]) >= 0 { return l_fail(mut ls[..], 4006, i.pos); }
+                vt[vl.tdef + i.dst] = enc_u32(b);
+                if it_own(temp_ty(lw[..], ls[..], i.dst)) { vt[vl.tuse + i.dst] = enc_u32(0); }
+            }
+            if i.dst2 >= 0 {
+                if i.dst2 >= ls[0].ntemp || dec_u32(vt[vl.tdef + i.dst2]) >= 0 { return l_fail(mut ls[..], 4006, i.pos); }
+                vt[vl.tdef + i.dst2] = enc_u32(b);
+                if it_own(temp_ty(lw[..], ls[..], i.dst2)) { vt[vl.tuse + i.dst2] = enc_u32(0); }
+            }
+            if i.dst2 >= 0 && i.dst >= 0 && it_own(temp_ty(lw[..], ls[..], i.dst)) { vt[vl.fe + i.dst] = enc_u32(i.dst2); }
+            if op == op_iserr() && i.dst >= 0 && i.na > 0 { vt[vl.ise + i.dst] = enc_u32(lw[ls[0].p0 + i.a0]); }
+            k = i.next;
+        }
+        k = bl[b].first;  // IR19: every owned temporary of this block consumed exactly once
+        while k >= 0 {
+            let d: i64 = dec_u32(ins[k].dst);
+            if d >= 0 && dec_u32(vt[vl.tuse + d]) >= 0 && dec_u32(vt[vl.tuse + d]) != 1 { return l_fail(mut ls[..], 4019, last_i.pos); }
+            let d2: i64 = dec_u32(ins[k].dst2);
+            if d2 >= 0 && dec_u32(vt[vl.tuse + d2]) >= 0 && dec_u32(vt[vl.tuse + d2]) != 1 { return l_fail(mut ls[..], 4019, last_i.pos); }
+            k = inst_next(ins[k]);
+        }
+        b = b + 1;
+    }
+    return v_owner_flow(ins[..], bl[..], sl[..], lw[..], vt[..], mut ls[..]);
+}
+
+fn validate_function(source: []u8, nd: []Node, tn: []TName, sy: []Sym, wk: []i64, cs: []CheckState, ins: []PInst, bl: []IBlock, sl: []Slot, lw: []mut i64, ls: []mut LState, nstructs: i64, io: bool) -> i64 {
+    v_function(source[..], nd[..], tn[..], sy[..], wk[..], cs[..], sl[..], lw[..], mut ls[..], nstructs);
+    if l_failed(ls[..]) { return 0 - 1; }
+    if has_flag(nd[ls[0].fn_node], f_extern_import()) { return 0; }
+    let vl: VLayout = v_layout(ls[..], 0);
+    let mut vt: own []u32 = alloc [0; 4 * ls[0].ntemp] else e { return 0 - 2; }
+    let rc: i64 = v_validate_blocks(source[..], nd[..], tn[..], sy[..], wk[..], cs[..], ins[..], bl[..], sl[..], mut lw[..], mut vt[..], mut ls[..], nstructs, io, vl);
+    drop vt;
+    return rc;
+}

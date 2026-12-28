@@ -1,0 +1,7 @@
+// case: b1-040
+// expect: reject L004
+// spec: §2.5
+// ---
+fn main() -> i64 {
+    return 007;
+}

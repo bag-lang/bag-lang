@@ -1,0 +1,2 @@
+fn helper__ok() -> i64 { return 8; }
+fn main() -> i64 { return helper__ok(); }

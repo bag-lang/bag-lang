@@ -1,0 +1,10 @@
+// case: b10-general-reject-extent-of-value
+// expect: reject T003
+// profile: general
+// spec: proposed ADR-0026; docs/spec/B10-GENERAL.md
+// why: extent, like len, measures a name
+// ---
+fn main() -> i64 {
+    let n: size = extent(3);
+    return n as i64;
+}

@@ -1,0 +1,2853 @@
+// B-03 (B8-CORE §4.9, ADR-0028 D1-D7): the host-service primitives of the
+// native runtime, as machine code, emitted only for the services a program
+// allows (g.sys: 1 files, 2 clock, 4 console, 8 window). A program that allows
+// none gets none of this, so its image is byte-identical to one built before B-03.
+//
+// Entry k (runtime label 25 + k, 61-ncode.bag) is primitive sys id 4 + k:
+// 25 file_size, 26 file_read, 27 file_write, 28 clock_ns, 29 sleep_until_ns,
+// 30 console_raw, 31 console_poll. Label 32 restores the console (every exit).
+// B-04: 33 window_open, 34 window_present, 35 window_poll, 36 window_close (sys
+// ids 11-14), label 37 destroys a window still open (every exit). B-05: the same
+// labels on Linux, a raw X11 client.
+// Arguments arrive flattened in rdi, rsi, rdx, rcx, r8 (a slice is pointer,
+// length); the result is in rax: a value >= 0, or minus a Sys category
+// (emit_c.cpp kSysCommon; 1 NOT_FOUND .. 9 IO). rbx is preserved; r12-r15 are
+// scratch (Windows calls and Linux system calls preserve them).
+//
+// Host boundary (ADR-0028 §8). Linux: open 2, close 3, stat 4, fstat 5 (W5), poll 7,
+// lseek 8, ioctl 16 (TCGETS, TCSETS), clock_gettime 228, clock_nanosleep 230;
+// for window, open 2, close 3, poll 7, socket 41, connect 42, getsockopt 55, geteuid 107.
+// Windows: the KERNEL32 imports 6-20 and 40 (GetFullPathNameW, W5) of 63-nimage.bag; for window, imports 11,
+// 21-33 and 35-38 (KERNEL32, USER32, GDI32). The window procedure is runtime machine code
+// (ADR-0028 §5): Windows calls it, Bag-Lang code never runs as a callback.
+
+fn sx_scratch_size() -> i64 { return 8448 + 512 + 16 + 65536; }
+fn sx_path_base() -> i64 { return 384 + 65536; }   // 4097 bytes (Linux) or 4097 UTF-16 units (Windows)
+fn sx_misc_base() -> i64 { return 384 + 65536 + 8448; }
+fn sx_full_base() -> i64 { return 384 + 65536 + 8448 + 512; }
+
+fn sx_m(g: []NG, off: i64) -> i64 { return nx_b(g[..], sx_misc_base() + off); }
+fn sx_path(g: []NG) -> i64 { return nx_b(g[..], sx_path_base()); }
+// Windows (W5, D-40): the path the file routines pass to Windows, 8 bytes: sx_path, or a \\?\ form
+// in sx_full, a 32 768-unit buffer whose first 8 units leave room for the prefix.
+fn sx_fp(g: []NG) -> i64 { return nx_b(g[..], sx_full_base()); }
+fn sx_full(g: []NG) -> i64 { return nx_b(g[..], sx_full_base() + 16); }
+fn imp_get_full_path_name() -> i64 { return 40; }
+fn sx_stat() -> i64 { return 0; }       // struct stat (144) / WIN32_FILE_ATTRIBUTE_DATA (36)
+fn sx_ts() -> i64 { return 144; }       // struct timespec
+fn sx_saved() -> i64 { return 160; }    // termios (36) / console mode, before the first raw call
+fn sx_work() -> i64 { return 208; }     // termios being changed
+fn sx_flag() -> i64 { return 248; }     // the console is raw
+fn sx_pfd() -> i64 { return 256; }      // struct pollfd
+fn sx_qa() -> i64 { return 264; }       // QueryPerformanceCounter
+fn sx_qb() -> i64 { return 272; }       // QueryPerformanceFrequency
+fn sx_rec() -> i64 { return 280; }      // INPUT_RECORD (20)
+fn sx_nev() -> i64 { return 304; }      // a DWORD count
+fn sx_tmpd() -> i64 { return 312; }     // bytes read or written
+fn sx_code() -> i64 { return 320; }     // an error code
+
+fn rt_sys(k: i64) -> i64 {
+    if k >= 7 { return 26 + k; }  // label 32 is the console restore
+    return 25 + k;
+}
+
+// The register of flattened operand cell r: rdi, rsi, rdx, rcx, r8.
+fn sx_argreg(r: i64) -> i64 {
+    match r {
+        0 => { return 7; }
+        1 => { return 6; }
+        2 => { return 2; }
+        3 => { return 1; }
+        else => { return 8; }
+    }
+}
+fn rl_console_restore() -> i64 { return 32; }
+
+fn sx_win_call(cb: []mut u8, g: []mut NG, id: i64) -> i64 {
+    return x_call_ind(mut cb[..], mut g[..], nx_iat(g[..], id));
+}
+
+// Windows: an aligned frame with the shadow area and three stack arguments ([rsp+32], [rsp+40], [rsp+48]).
+fn sx_wpro(cb: []mut u8, g: []mut NG) -> i64 {
+    x_push(mut cb[..], mut g[..], 5);
+    x_mov(mut cb[..], mut g[..], 5, 4);
+    x_alui(mut cb[..], mut g[..], 4, 4, 0 - 16);
+    return x_alui(mut cb[..], mut g[..], 5, 4, 64);
+}
+
+fn sx_wepi(cb: []mut u8, g: []mut NG) -> i64 {
+    x_mov(mut cb[..], mut g[..], 4, 5);
+    return x_pop(mut cb[..], mut g[..], 5);
+}
+
+// test r, r; jcc l.
+fn sx_tj(cb: []mut u8, g: []mut NG, fx: []mut i64, r: i64, cc: i64, l: i64) -> i64 {
+    x_alurr(mut cb[..], mut g[..], 133, r, r);
+    return x_jcc(mut cb[..], mut g[..], mut fx[..], cc, l);
+}
+
+// test eax, eax (32 bits); jcc l.
+fn sx_tj32(cb: []mut u8, g: []mut NG, fx: []mut i64, cc: i64, l: i64) -> i64 {
+    x_rr(mut cb[..], mut g[..], false, 133, 0, 0);
+    return x_jcc(mut cb[..], mut g[..], mut fx[..], cc, l);
+}
+
+// cmp r, imm; jcc l.
+fn sx_cj(cb: []mut u8, g: []mut NG, fx: []mut i64, r: i64, v: i64, cc: i64, l: i64) -> i64 {
+    x_alui(mut cb[..], mut g[..], 7, r, v);
+    return x_jcc(mut cb[..], mut g[..], mut fx[..], cc, l);
+}
+
+fn sx_ret_imm(cb: []mut u8, g: []mut NG, v: i64) -> i64 {
+    x_imm(mut cb[..], mut g[..], 0, v);
+    return x_ret(mut cb[..], mut g[..]);
+}
+
+// eax = the 32-bit value at misc offset off (zero-extended).
+fn sx_ld32(cb: []mut u8, g: []mut NG, r: i64, off: i64) -> i64 {
+    return x_rip(mut cb[..], mut g[..], false, 139, r, sx_m(g[..], off), 0);
+}
+
+// Linux: rax = the system call's result, after loading rax with nr.
+fn sx_syscall(cb: []mut u8, g: []mut NG, nr: i64) -> i64 {
+    x_imm(mut cb[..], mut g[..], 0, nr);
+    return x_syscall(mut cb[..], mut g[..]);
+}
+
+// Labels shared by the routines.
+struct SxL {
+    ret: i64,       // ret
+    zero: i64,      // rax = 0; ret
+    bad4: i64,      // rax = -4 (INVALID); ret
+    map: i64,       // Linux: rax = -errno -> -category; Windows: eax = error code -> -category
+    winerr: i64,    // Windows: GetLastError, then map
+    path: i64,      // rdi, rsi -> the scratch path (NUL-terminated, or UTF-16): rax 0 or -4
+    errclose: i64,  // map rax (Linux) / GetLastError (Windows), close r15, return the category
+    closeret: i64,  // close r15, return r12
+    openerr: i64    // Windows: the error of a failed CreateFileW (a directory: INVALID)
+}
+
+// Linux errno -> category (ADR-0028 §4.7), Windows error code -> category.
+fn sx_pair(win: bool, k: i64) -> i64 {
+    if win {
+        match k {
+            0 => { return 2001; } 1 => { return 3001; } 2 => { return 5002; } 3 => { return 32002; }
+            4 => { return 80003; } 5 => { return 183003; } 6 => { return 87004; } 7 => { return 123004; }
+            8 => { return 161004; } 9 => { return 4005; } 10 => { return 8005; } 11 => { return 39006; }
+            12 => { return 112006; } 13 => { return 109007; } 14 => { return 232007; } 15 => { return 1008; }
+            16 => { return 206004; } 17 => { return 267001; }   // ERROR_DIRECTORY, as ENOTDIR (W5, D-41)
+            else => { return 0; }
+        }
+    }
+    match k {
+        0 => { return 2001; } 1 => { return 20001; } 2 => { return 13002; } 3 => { return 1002; }
+        4 => { return 30002; } 5 => { return 17003; } 6 => { return 22004; } 7 => { return 21004; }
+        8 => { return 36004; } 9 => { return 24005; } 10 => { return 23005; } 11 => { return 27005; }
+        12 => { return 28006; } 13 => { return 122006; } 14 => { return 32007; } 15 => { return 25008; }
+        else => { return 0; }
+    }
+}
+
+fn sx_map(cb: []mut u8, g: []mut NG, fx: []mut i64, l: SxL) -> i64 {
+    x_place(g[..], mut fx[..], l.map);
+    x_mov(mut cb[..], mut g[..], 1, 0);
+    if !nx_win(g[..]) {
+        x_f7(mut cb[..], mut g[..], 3, 1);  // rcx = errno
+    }
+    let mut k: i64 = 0;
+    while sx_pair(nx_win(g[..]), k) != 0 {
+        let p: i64 = sx_pair(nx_win(g[..]), k);
+        let next: i64 = x_new_label(mut g[..], mut fx[..]);
+        sx_cj(mut cb[..], mut g[..], mut fx[..], 1, p / 1000, 5, next);
+        sx_ret_imm(mut cb[..], mut g[..], 0 - p % 1000);
+        x_place(g[..], mut fx[..], next);
+        k = k + 1;
+    }
+    return sx_ret_imm(mut cb[..], mut g[..], 0 - 9);
+}
+
+// rdi, rsi: a path of 1 .. 4096 bytes without byte 0 (else -4), copied NUL-terminated (Linux),
+// or checked here and converted from UTF-8 by MultiByteToWideChar (Windows; invalid UTF-8: -4).
+fn sx_path_routine(cb: []mut u8, g: []mut NG, fx: []mut i64, l: SxL) -> i64 {
+    x_place(g[..], mut fx[..], l.path);
+    let top: i64 = x_new_label(mut g[..], mut fx[..]);
+    let done: i64 = x_new_label(mut g[..], mut fx[..]);
+    sx_tj(mut cb[..], mut g[..], mut fx[..], 6, 14, l.bad4);
+    sx_cj(mut cb[..], mut g[..], mut fx[..], 6, 4096, 15, l.bad4);
+    // A path ending in a separator (/, and \ on Windows) names a directory: INVALID on every host,
+    // for every operation (B8-CORE §4.9.1; W5, D-41).
+    x_mov(mut cb[..], mut g[..], 8, 7);
+    x_alurr(mut cb[..], mut g[..], 1, 8, 6);
+    x_ldw(mut cb[..], mut g[..], 1, 0, 8, 0 - 1);
+    sx_cj(mut cb[..], mut g[..], mut fx[..], 0, 47, 4, l.bad4);
+    if nx_win(g[..]) {
+        sx_cj(mut cb[..], mut g[..], mut fx[..], 0, 92, 4, l.bad4);
+    }
+    x_mov(mut cb[..], mut g[..], 8, 7);
+    x_mov(mut cb[..], mut g[..], 9, 6);
+    x_riplea(mut cb[..], mut g[..], 10, sx_path(g[..]));
+    x_place(g[..], mut fx[..], top);
+    sx_tj(mut cb[..], mut g[..], mut fx[..], 9, 4, done);
+    x_ldw(mut cb[..], mut g[..], 1, 0, 8, 0);
+    sx_tj(mut cb[..], mut g[..], mut fx[..], 0, 4, l.bad4);
+    if !nx_win(g[..]) {
+        x_stw(mut cb[..], mut g[..], 1, 10, 0, 0);
+        x_alui(mut cb[..], mut g[..], 0, 10, 1);
+    }
+    x_alui(mut cb[..], mut g[..], 0, 8, 1);
+    x_alui(mut cb[..], mut g[..], 5, 9, 1);
+    x_jmp(mut cb[..], mut g[..], mut fx[..], top);
+    x_place(g[..], mut fx[..], done);
+    if !nx_win(g[..]) {
+        x_imm(mut cb[..], mut g[..], 0, 0);
+        x_stw(mut cb[..], mut g[..], 1, 10, 0, 0);
+        return x_ret(mut cb[..], mut g[..]);
+    }
+    sx_wpro(mut cb[..], mut g[..]);
+    x_imm(mut cb[..], mut g[..], 1, 65001);          // CP_UTF8
+    x_imm(mut cb[..], mut g[..], 2, 8);              // MB_ERR_INVALID_CHARS
+    x_mov(mut cb[..], mut g[..], 8, 7);
+    x_mov(mut cb[..], mut g[..], 9, 6);
+    x_riplea(mut cb[..], mut g[..], 0, sx_path(g[..]));
+    x_st(mut cb[..], mut g[..], 4, 32, 0);
+    x_imm(mut cb[..], mut g[..], 0, 4096);
+    x_st(mut cb[..], mut g[..], 4, 40, 0);
+    sx_win_call(mut cb[..], mut g[..], 11);
+    sx_wepi(mut cb[..], mut g[..]);
+    sx_tj32(mut cb[..], mut g[..], mut fx[..], 14, l.bad4);
+    x_riplea(mut cb[..], mut g[..], 1, sx_path(g[..]));
+    x_alurr(mut cb[..], mut g[..], 1, 1, 0);
+    x_alurr(mut cb[..], mut g[..], 1, 1, 0);         // rcx = path + 2 * units
+    x_imm(mut cb[..], mut g[..], 0, 0);
+    x_stw(mut cb[..], mut g[..], 2, 1, 0, 0);
+    // W5 (D-40), as emit_c.cpp bag_sys_long: a path whose full form reaches MAX_PATH (260) is used
+    // in its \\?\ form, which Windows does not limit to MAX_PATH; a shorter one, a device path or
+    // an already-prefixed one is used as written.
+    let keep: i64 = x_new_label(mut g[..], mut fx[..]);
+    let drive: i64 = x_new_label(mut g[..], mut fx[..]);
+    x_riplea(mut cb[..], mut g[..], 0, sx_path(g[..]));
+    x_ripst(mut cb[..], mut g[..], sx_fp(g[..]), 0);
+    sx_wpro(mut cb[..], mut g[..]);
+    x_riplea(mut cb[..], mut g[..], 1, sx_path(g[..]));
+    x_imm(mut cb[..], mut g[..], 2, 32760);
+    x_riplea(mut cb[..], mut g[..], 8, sx_full(g[..]) + 16);
+    x_imm(mut cb[..], mut g[..], 9, 0);
+    sx_win_call(mut cb[..], mut g[..], imp_get_full_path_name());
+    sx_wepi(mut cb[..], mut g[..]);
+    x_rr(mut cb[..], mut g[..], false, 129, 7, 0);   // cmp eax, 260
+    x_d(mut cb[..], mut g[..], 260);
+    x_jcc(mut cb[..], mut g[..], mut fx[..], 2, keep);
+    x_rr(mut cb[..], mut g[..], false, 129, 7, 0);   // cmp eax, 32760
+    x_d(mut cb[..], mut g[..], 32760);
+    x_jcc(mut cb[..], mut g[..], mut fx[..], 3, keep);
+    x_riplea(mut cb[..], mut g[..], 1, sx_full(g[..]));
+    x_ldw(mut cb[..], mut g[..], 2, 0, 1, 16);
+    sx_cj(mut cb[..], mut g[..], mut fx[..], 0, 92, 5, drive);
+    x_ldw(mut cb[..], mut g[..], 2, 0, 1, 18);
+    sx_cj(mut cb[..], mut g[..], mut fx[..], 0, 92, 5, drive);
+    x_ldw(mut cb[..], mut g[..], 2, 0, 1, 20);
+    sx_cj(mut cb[..], mut g[..], mut fx[..], 0, 63, 4, keep);    // \\?\ already
+    sx_cj(mut cb[..], mut g[..], mut fx[..], 0, 46, 4, keep);    // \\.\ a device
+    let mut k: i64 = 0;
+    while k < 7 {  // \\server\share: \\?\UNC\server\share
+        x_imm(mut cb[..], mut g[..], 0, sx_unc_unit(k));
+        x_stw(mut cb[..], mut g[..], 2, 1, 4 + 2 * k, 0);
+        k = k + 1;
+    }
+    x_riplea(mut cb[..], mut g[..], 0, sx_full(g[..]) + 4);
+    x_ripst(mut cb[..], mut g[..], sx_fp(g[..]), 0);
+    x_jmp(mut cb[..], mut g[..], mut fx[..], keep);
+    x_place(g[..], mut fx[..], drive);
+    k = 0;
+    while k < 4 {  // C:\...: \\?\C:\...
+        x_imm(mut cb[..], mut g[..], 0, sx_unc_unit(k));
+        x_stw(mut cb[..], mut g[..], 2, 1, 8 + 2 * k, 0);
+        k = k + 1;
+    }
+    x_riplea(mut cb[..], mut g[..], 0, sx_full(g[..]) + 8);
+    x_ripst(mut cb[..], mut g[..], sx_fp(g[..]), 0);
+    x_place(g[..], mut fx[..], keep);
+    x_imm(mut cb[..], mut g[..], 0, 0);
+    return x_ret(mut cb[..], mut g[..]);
+}
+
+// The units of `\\?\UNC`, of which `\\?\` is the first four.
+fn sx_unc_unit(k: i64) -> i64 {
+    match k {
+        0 => { return 92; } 1 => { return 92; } 2 => { return 63; } 3 => { return 92; }
+        4 => { return 85; } 5 => { return 78; }
+        else => { return 67; }
+    }
+}
+
+// The shared tails.
+fn sx_tails(cb: []mut u8, g: []mut NG, fx: []mut i64, l: SxL) -> i64 {
+    x_place(g[..], mut fx[..], l.ret);
+    x_ret(mut cb[..], mut g[..]);
+    x_place(g[..], mut fx[..], l.zero);
+    sx_ret_imm(mut cb[..], mut g[..], 0);
+    x_place(g[..], mut fx[..], l.bad4);
+    sx_ret_imm(mut cb[..], mut g[..], 0 - 4);
+    sx_map(mut cb[..], mut g[..], mut fx[..], l);
+    if nx_win(g[..]) {
+        x_place(g[..], mut fx[..], l.winerr);
+        sx_wpro(mut cb[..], mut g[..]);
+        sx_win_call(mut cb[..], mut g[..], imp_get_last_error());
+        sx_wepi(mut cb[..], mut g[..]);
+        x_jmp(mut cb[..], mut g[..], mut fx[..], l.map);
+    }
+    if (g[0].sys / 1) % 2 == 0 { return 0; }
+    sx_path_routine(mut cb[..], mut g[..], mut fx[..], l);
+    // errclose: the category in r12, then close r15.
+    x_place(g[..], mut fx[..], l.errclose);
+    if nx_win(g[..]) {
+        x_call(mut cb[..], mut g[..], mut fx[..], l.winerr);
+    } else {
+        x_call(mut cb[..], mut g[..], mut fx[..], l.map);
+    }
+    x_mov(mut cb[..], mut g[..], 12, 0);
+    x_place(g[..], mut fx[..], l.closeret);
+    if nx_win(g[..]) {
+        sx_wpro(mut cb[..], mut g[..]);
+        x_mov(mut cb[..], mut g[..], 1, 15);
+        sx_win_call(mut cb[..], mut g[..], 7);
+        sx_wepi(mut cb[..], mut g[..]);
+    } else {
+        x_mov(mut cb[..], mut g[..], 7, 15);
+        sx_syscall(mut cb[..], mut g[..], 3);
+    }
+    x_mov(mut cb[..], mut g[..], 0, 12);
+    x_ret(mut cb[..], mut g[..]);
+    if !nx_win(g[..]) { return 0; }
+    // openerr: ERROR_ACCESS_DENIED on a directory is INVALID, as EISDIR on Linux.
+    let mapit: i64 = x_new_label(mut g[..], mut fx[..]);
+    x_place(g[..], mut fx[..], l.openerr);
+    sx_wpro(mut cb[..], mut g[..]);
+    sx_win_call(mut cb[..], mut g[..], imp_get_last_error());
+    sx_wepi(mut cb[..], mut g[..]);
+    x_ripst(mut cb[..], mut g[..], sx_m(g[..], sx_code()), 0);
+    sx_cj(mut cb[..], mut g[..], mut fx[..], 0, 5, 5, mapit);
+    sx_wpro(mut cb[..], mut g[..]);
+    x_ripld(mut cb[..], mut g[..], 1, sx_fp(g[..]));          // W5, D-40: the path in use
+    sx_win_call(mut cb[..], mut g[..], 10);
+    sx_wepi(mut cb[..], mut g[..]);
+    x_rr(mut cb[..], mut g[..], false, 129, 7, 0);   // cmp eax, INVALID_FILE_ATTRIBUTES
+    x_d(mut cb[..], mut g[..], 4294967295);
+    x_jcc(mut cb[..], mut g[..], mut fx[..], 4, mapit);
+    x_alui(mut cb[..], mut g[..], 4, 0, 16);         // FILE_ATTRIBUTE_DIRECTORY
+    x_jcc(mut cb[..], mut g[..], mut fx[..], 5, l.bad4);
+    x_place(g[..], mut fx[..], mapit);
+    sx_ld32(mut cb[..], mut g[..], 0, sx_code());
+    return x_jmp(mut cb[..], mut g[..], mut fx[..], l.map);
+}
+
+// ---- files ----
+
+fn sx_file_size(cb: []mut u8, g: []mut NG, fx: []mut i64, l: SxL) -> i64 {
+    nx_label(g[..], mut fx[..], rt_sys(0));
+    x_call(mut cb[..], mut g[..], mut fx[..], l.path);
+    sx_tj(mut cb[..], mut g[..], mut fx[..], 0, 8, l.ret);
+    if nx_win(g[..]) {
+        sx_wpro(mut cb[..], mut g[..]);
+        x_ripld(mut cb[..], mut g[..], 1, sx_fp(g[..]));      // W5, D-40: the path in use
+        x_imm(mut cb[..], mut g[..], 2, 0);          // GetFileExInfoStandard
+        x_riplea(mut cb[..], mut g[..], 8, sx_m(g[..], sx_stat()));
+        sx_win_call(mut cb[..], mut g[..], 9);
+        sx_wepi(mut cb[..], mut g[..]);
+        sx_tj32(mut cb[..], mut g[..], mut fx[..], 4, l.winerr);
+        sx_ld32(mut cb[..], mut g[..], 0, sx_stat());
+        x_alui(mut cb[..], mut g[..], 4, 0, 16);
+        x_jcc(mut cb[..], mut g[..], mut fx[..], 5, l.bad4);
+        sx_ld32(mut cb[..], mut g[..], 0, sx_stat() + 32);   // nFileSizeLow
+        sx_ld32(mut cb[..], mut g[..], 1, sx_stat() + 28);   // nFileSizeHigh
+        x_imuli(mut cb[..], mut g[..], 1, 1, 65536);
+        x_imuli(mut cb[..], mut g[..], 1, 1, 65536);
+        x_alurr(mut cb[..], mut g[..], 9, 0, 1);
+        return x_ret(mut cb[..], mut g[..]);
+    }
+    x_riplea(mut cb[..], mut g[..], 7, sx_path(g[..]));
+    x_riplea(mut cb[..], mut g[..], 6, sx_m(g[..], sx_stat()));
+    sx_syscall(mut cb[..], mut g[..], 4);
+    sx_tj(mut cb[..], mut g[..], mut fx[..], 0, 8, l.map);
+    sx_ld32(mut cb[..], mut g[..], 0, sx_stat() + 24);       // st_mode
+    x_alui(mut cb[..], mut g[..], 4, 0, 61440);
+    sx_cj(mut cb[..], mut g[..], mut fx[..], 0, 32768, 5, l.bad4);  // not S_IFREG
+    x_ripld(mut cb[..], mut g[..], 0, sx_m(g[..], sx_stat() + 48));  // st_size
+    return x_ret(mut cb[..], mut g[..]);
+}
+
+// Windows: r8 = min(r8, 2^30) (one ReadFile or WriteFile).
+fn sx_cap(cb: []mut u8, g: []mut NG, fx: []mut i64) -> i64 {
+    let ok: i64 = x_new_label(mut g[..], mut fx[..]);
+    x_imm(mut cb[..], mut g[..], 0, 1073741824);
+    x_alurr(mut cb[..], mut g[..], 57, 8, 0);
+    x_jcc(mut cb[..], mut g[..], mut fx[..], 6, ok);
+    x_mov(mut cb[..], mut g[..], 8, 0);
+    return x_place(g[..], mut fx[..], ok);
+}
+
+// file_read: rdi, rsi path; rdx offset; rcx, r8 buffer. r12 offset then count, r13 buffer, r14 length, r15 handle.
+fn sx_file_read(cb: []mut u8, g: []mut NG, fx: []mut i64, l: SxL) -> i64 {
+    nx_label(g[..], mut fx[..], rt_sys(1));
+    let top: i64 = x_new_label(mut g[..], mut fx[..]);
+    x_mov(mut cb[..], mut g[..], 12, 2);
+    x_mov(mut cb[..], mut g[..], 13, 1);
+    x_mov(mut cb[..], mut g[..], 14, 8);
+    x_call(mut cb[..], mut g[..], mut fx[..], l.path);
+    sx_tj(mut cb[..], mut g[..], mut fx[..], 0, 8, l.ret);
+    sx_tj(mut cb[..], mut g[..], mut fx[..], 12, 8, l.bad4);
+    if nx_win(g[..]) {
+        sx_wpro(mut cb[..], mut g[..]);
+        x_ripld(mut cb[..], mut g[..], 1, sx_fp(g[..]));      // W5, D-40: the path in use
+        x_imm(mut cb[..], mut g[..], 2, 2147483648);   // GENERIC_READ
+        x_imm(mut cb[..], mut g[..], 8, 1);            // FILE_SHARE_READ
+        x_imm(mut cb[..], mut g[..], 9, 0);
+        x_imm(mut cb[..], mut g[..], 0, 3);            // OPEN_EXISTING
+        x_st(mut cb[..], mut g[..], 4, 32, 0);
+        x_imm(mut cb[..], mut g[..], 0, 128);          // FILE_ATTRIBUTE_NORMAL
+        x_st(mut cb[..], mut g[..], 4, 40, 0);
+        x_imm(mut cb[..], mut g[..], 0, 0);
+        x_st(mut cb[..], mut g[..], 4, 48, 0);
+        sx_win_call(mut cb[..], mut g[..], 6);
+        sx_wepi(mut cb[..], mut g[..]);
+        sx_cj(mut cb[..], mut g[..], mut fx[..], 0, 0 - 1, 4, l.openerr);
+        x_mov(mut cb[..], mut g[..], 15, 0);
+        // At or past the end the result is 0, whatever SetFilePointerEx would say of a far offset
+        // (B8-CORE §4.9.1; W5, D-09): query the opened handle's size via SetFilePointerEx(..., FILE_END)
+        // so the size check is bound to the same opened file object without adding a new import.
+        let inside: i64 = x_new_label(mut g[..], mut fx[..]);
+        sx_wpro(mut cb[..], mut g[..]);
+        x_mov(mut cb[..], mut g[..], 1, 15);
+        x_imm(mut cb[..], mut g[..], 2, 0);
+        x_riplea(mut cb[..], mut g[..], 8, sx_m(g[..], sx_stat()));
+        x_imm(mut cb[..], mut g[..], 9, 2);            // FILE_END
+        sx_win_call(mut cb[..], mut g[..], 8);
+        sx_wepi(mut cb[..], mut g[..]);
+        sx_tj32(mut cb[..], mut g[..], mut fx[..], 4, l.errclose);
+        x_ripld(mut cb[..], mut g[..], 0, sx_m(g[..], sx_stat()));
+        x_alurr(mut cb[..], mut g[..], 57, 12, 0);
+        x_jcc(mut cb[..], mut g[..], mut fx[..], 12, inside);              // offset < size (signed)
+        x_imm(mut cb[..], mut g[..], 12, 0);
+        x_jmp(mut cb[..], mut g[..], mut fx[..], l.closeret);
+        x_place(g[..], mut fx[..], inside);
+        sx_wpro(mut cb[..], mut g[..]);
+        x_mov(mut cb[..], mut g[..], 1, 15);
+        x_mov(mut cb[..], mut g[..], 2, 12);
+        x_imm(mut cb[..], mut g[..], 8, 0);
+        x_imm(mut cb[..], mut g[..], 9, 0);            // FILE_BEGIN
+        sx_win_call(mut cb[..], mut g[..], 8);
+        sx_wepi(mut cb[..], mut g[..]);
+        sx_tj32(mut cb[..], mut g[..], mut fx[..], 4, l.errclose);
+        x_imm(mut cb[..], mut g[..], 12, 0);
+        x_place(g[..], mut fx[..], top);
+        x_alurr(mut cb[..], mut g[..], 57, 12, 14);
+        x_jcc(mut cb[..], mut g[..], mut fx[..], 13, l.closeret);
+        x_mov(mut cb[..], mut g[..], 8, 14);
+        x_alurr(mut cb[..], mut g[..], 41, 8, 12);
+        sx_cap(mut cb[..], mut g[..], mut fx[..]);
+        sx_wpro(mut cb[..], mut g[..]);
+        x_mov(mut cb[..], mut g[..], 1, 15);
+        x_mov(mut cb[..], mut g[..], 2, 13);
+        x_alurr(mut cb[..], mut g[..], 1, 2, 12);
+        x_riplea(mut cb[..], mut g[..], 9, sx_m(g[..], sx_tmpd()));
+        x_imm(mut cb[..], mut g[..], 0, 0);
+        x_st(mut cb[..], mut g[..], 4, 32, 0);
+        sx_win_call(mut cb[..], mut g[..], imp_read_file());
+        sx_wepi(mut cb[..], mut g[..]);
+        sx_tj32(mut cb[..], mut g[..], mut fx[..], 4, l.errclose);
+        sx_ld32(mut cb[..], mut g[..], 0, sx_tmpd());
+        sx_tj(mut cb[..], mut g[..], mut fx[..], 0, 4, l.closeret);
+        x_alurr(mut cb[..], mut g[..], 1, 12, 0);
+        return x_jmp(mut cb[..], mut g[..], mut fx[..], top);
+    }
+    x_riplea(mut cb[..], mut g[..], 7, sx_path(g[..]));
+    x_imm(mut cb[..], mut g[..], 6, 0);                // O_RDONLY
+    x_imm(mut cb[..], mut g[..], 2, 0);
+    sx_syscall(mut cb[..], mut g[..], 2);
+    sx_tj(mut cb[..], mut g[..], mut fx[..], 0, 8, l.map);
+    x_mov(mut cb[..], mut g[..], 15, 0);
+    // fstat: a directory is INVALID however long the buffer is; at or past the end the result is
+    // 0, whatever the host would say of reading there (B8-CORE §4.9.1; W5, D-09, D-30).
+    let isreg: i64 = x_new_label(mut g[..], mut fx[..]);
+    let inside: i64 = x_new_label(mut g[..], mut fx[..]);
+    x_mov(mut cb[..], mut g[..], 7, 15);
+    x_riplea(mut cb[..], mut g[..], 6, sx_m(g[..], sx_stat()));
+    sx_syscall(mut cb[..], mut g[..], 5);
+    sx_tj(mut cb[..], mut g[..], mut fx[..], 0, 8, l.errclose);
+    sx_ld32(mut cb[..], mut g[..], 0, sx_stat() + 24);       // st_mode
+    x_alui(mut cb[..], mut g[..], 4, 0, 61440);
+    sx_cj(mut cb[..], mut g[..], mut fx[..], 0, 32768, 4, isreg);   // S_IFREG
+    x_imm(mut cb[..], mut g[..], 12, 0 - 4);
+    x_jmp(mut cb[..], mut g[..], mut fx[..], l.closeret);
+    x_place(g[..], mut fx[..], isreg);
+    x_ripld(mut cb[..], mut g[..], 0, sx_m(g[..], sx_stat() + 48));  // st_size
+    x_alurr(mut cb[..], mut g[..], 57, 12, 0);
+    x_jcc(mut cb[..], mut g[..], mut fx[..], 12, inside);              // offset < size (signed)
+    x_imm(mut cb[..], mut g[..], 12, 0);
+    x_jmp(mut cb[..], mut g[..], mut fx[..], l.closeret);
+    x_place(g[..], mut fx[..], inside);
+    x_mov(mut cb[..], mut g[..], 7, 15);
+    x_mov(mut cb[..], mut g[..], 6, 12);
+    x_imm(mut cb[..], mut g[..], 2, 0);                // SEEK_SET
+    sx_syscall(mut cb[..], mut g[..], 8);
+    sx_tj(mut cb[..], mut g[..], mut fx[..], 0, 8, l.errclose);
+    x_imm(mut cb[..], mut g[..], 12, 0);
+    x_place(g[..], mut fx[..], top);
+    x_alurr(mut cb[..], mut g[..], 57, 12, 14);
+    x_jcc(mut cb[..], mut g[..], mut fx[..], 13, l.closeret);
+    x_mov(mut cb[..], mut g[..], 7, 15);
+    x_mov(mut cb[..], mut g[..], 6, 13);
+    x_alurr(mut cb[..], mut g[..], 1, 6, 12);
+    x_mov(mut cb[..], mut g[..], 2, 14);
+    x_alurr(mut cb[..], mut g[..], 41, 2, 12);
+    sx_syscall(mut cb[..], mut g[..], 0);
+    sx_cj(mut cb[..], mut g[..], mut fx[..], 0, 0 - 4, 4, top);   // EINTR: again
+    sx_tj(mut cb[..], mut g[..], mut fx[..], 0, 8, l.errclose);
+    x_jcc(mut cb[..], mut g[..], mut fx[..], 4, l.closeret);     // end of file
+    x_alurr(mut cb[..], mut g[..], 1, 12, 0);
+    return x_jmp(mut cb[..], mut g[..], mut fx[..], top);
+}
+
+// file_write: rdi, rsi path; rdx, rcx bytes; r8 mode. r12 bytes, r13 length, r14 mode then count, r15 handle.
+fn sx_file_write(cb: []mut u8, g: []mut NG, fx: []mut i64, l: SxL) -> i64 {
+    nx_label(g[..], mut fx[..], rt_sys(2));
+    let top: i64 = x_new_label(mut g[..], mut fx[..]);
+    let done: i64 = x_new_label(mut g[..], mut fx[..]);
+    let m2: i64 = x_new_label(mut g[..], mut fx[..]);
+    let go: i64 = x_new_label(mut g[..], mut fx[..]);
+    x_mov(mut cb[..], mut g[..], 12, 2);
+    x_mov(mut cb[..], mut g[..], 13, 1);
+    x_mov(mut cb[..], mut g[..], 14, 8);
+    x_call(mut cb[..], mut g[..], mut fx[..], l.path);
+    sx_tj(mut cb[..], mut g[..], mut fx[..], 0, 8, l.ret);
+    sx_cj(mut cb[..], mut g[..], mut fx[..], 14, 2, 7, l.bad4);  // unsigned: also a negative mode
+    if nx_win(g[..]) {
+        let a1: i64 = x_new_label(mut g[..], mut fx[..]);
+        x_imm(mut cb[..], mut g[..], 2, 1073741824);   // GENERIC_WRITE
+        sx_cj(mut cb[..], mut g[..], mut fx[..], 14, 2, 5, a1);
+        x_imm(mut cb[..], mut g[..], 2, 4);            // FILE_APPEND_DATA
+        x_place(g[..], mut fx[..], a1);
+        x_imm(mut cb[..], mut g[..], 10, 1);           // CREATE_NEW
+        sx_cj(mut cb[..], mut g[..], mut fx[..], 14, 1, 5, m2);
+        x_imm(mut cb[..], mut g[..], 10, 2);           // CREATE_ALWAYS
+        x_jmp(mut cb[..], mut g[..], mut fx[..], go);
+        x_place(g[..], mut fx[..], m2);
+        sx_cj(mut cb[..], mut g[..], mut fx[..], 14, 2, 5, go);
+        x_imm(mut cb[..], mut g[..], 10, 4);           // OPEN_ALWAYS
+        x_place(g[..], mut fx[..], go);
+        sx_wpro(mut cb[..], mut g[..]);
+        x_ripld(mut cb[..], mut g[..], 1, sx_fp(g[..]));      // W5, D-40: the path in use
+        x_imm(mut cb[..], mut g[..], 8, 0);
+        x_imm(mut cb[..], mut g[..], 9, 0);
+        x_st(mut cb[..], mut g[..], 4, 32, 10);
+        x_imm(mut cb[..], mut g[..], 0, 128);
+        x_st(mut cb[..], mut g[..], 4, 40, 0);
+        x_imm(mut cb[..], mut g[..], 0, 0);
+        x_st(mut cb[..], mut g[..], 4, 48, 0);
+        sx_win_call(mut cb[..], mut g[..], 6);
+        sx_wepi(mut cb[..], mut g[..]);
+        sx_cj(mut cb[..], mut g[..], mut fx[..], 0, 0 - 1, 4, l.openerr);
+        x_mov(mut cb[..], mut g[..], 15, 0);
+        x_imm(mut cb[..], mut g[..], 14, 0);
+        x_place(g[..], mut fx[..], top);
+        x_alurr(mut cb[..], mut g[..], 57, 14, 13);
+        x_jcc(mut cb[..], mut g[..], mut fx[..], 13, done);
+        x_mov(mut cb[..], mut g[..], 8, 13);
+        x_alurr(mut cb[..], mut g[..], 41, 8, 14);
+        sx_cap(mut cb[..], mut g[..], mut fx[..]);
+        sx_wpro(mut cb[..], mut g[..]);
+        x_mov(mut cb[..], mut g[..], 1, 15);
+        x_mov(mut cb[..], mut g[..], 2, 12);
+        x_alurr(mut cb[..], mut g[..], 1, 2, 14);
+        x_riplea(mut cb[..], mut g[..], 9, sx_m(g[..], sx_tmpd()));
+        x_imm(mut cb[..], mut g[..], 0, 0);
+        x_st(mut cb[..], mut g[..], 4, 32, 0);
+        sx_win_call(mut cb[..], mut g[..], imp_write_file());
+        sx_wepi(mut cb[..], mut g[..]);
+        sx_tj32(mut cb[..], mut g[..], mut fx[..], 4, l.errclose);
+        sx_ld32(mut cb[..], mut g[..], 0, sx_tmpd());
+        sx_tj(mut cb[..], mut g[..], mut fx[..], 0, 4, l.errclose);
+        x_alurr(mut cb[..], mut g[..], 1, 14, 0);
+        x_jmp(mut cb[..], mut g[..], mut fx[..], top);
+        x_place(g[..], mut fx[..], done);
+        sx_wpro(mut cb[..], mut g[..]);
+        x_mov(mut cb[..], mut g[..], 1, 15);
+        sx_win_call(mut cb[..], mut g[..], 7);
+        sx_wepi(mut cb[..], mut g[..]);
+        sx_tj32(mut cb[..], mut g[..], mut fx[..], 4, l.winerr);
+        x_mov(mut cb[..], mut g[..], 0, 14);
+        return x_ret(mut cb[..], mut g[..]);
+    }
+    x_imm(mut cb[..], mut g[..], 6, 193);              // O_WRONLY | O_CREAT | O_EXCL
+    sx_cj(mut cb[..], mut g[..], mut fx[..], 14, 1, 5, m2);
+    x_imm(mut cb[..], mut g[..], 6, 577);              // O_WRONLY | O_CREAT | O_TRUNC
+    x_jmp(mut cb[..], mut g[..], mut fx[..], go);
+    x_place(g[..], mut fx[..], m2);
+    sx_cj(mut cb[..], mut g[..], mut fx[..], 14, 2, 5, go);
+    x_imm(mut cb[..], mut g[..], 6, 1089);             // O_WRONLY | O_CREAT | O_APPEND
+    x_place(g[..], mut fx[..], go);
+    x_riplea(mut cb[..], mut g[..], 7, sx_path(g[..]));
+    x_imm(mut cb[..], mut g[..], 2, 438);              // 0666
+    sx_syscall(mut cb[..], mut g[..], 2);
+    let opened: i64 = x_new_label(mut g[..], mut fx[..]);
+    let exists: i64 = x_new_label(mut g[..], mut fx[..]);
+    sx_tj(mut cb[..], mut g[..], mut fx[..], 0, 9, opened);
+    sx_cj(mut cb[..], mut g[..], mut fx[..], 0, 0 - 17, 5, l.map);   // EEXIST on a directory is INVALID, as on Windows
+    x_riplea(mut cb[..], mut g[..], 7, sx_path(g[..]));
+    x_riplea(mut cb[..], mut g[..], 6, sx_m(g[..], sx_stat()));
+    sx_syscall(mut cb[..], mut g[..], 4);
+    sx_tj(mut cb[..], mut g[..], mut fx[..], 0, 8, exists);
+    sx_ld32(mut cb[..], mut g[..], 0, sx_stat() + 24);
+    x_alui(mut cb[..], mut g[..], 4, 0, 61440);
+    sx_cj(mut cb[..], mut g[..], mut fx[..], 0, 16384, 4, l.bad4);  // S_IFDIR
+    x_place(g[..], mut fx[..], exists);
+    sx_ret_imm(mut cb[..], mut g[..], 0 - 3);
+    x_place(g[..], mut fx[..], opened);
+    x_mov(mut cb[..], mut g[..], 15, 0);
+    x_imm(mut cb[..], mut g[..], 14, 0);
+    x_place(g[..], mut fx[..], top);
+    x_alurr(mut cb[..], mut g[..], 57, 14, 13);
+    x_jcc(mut cb[..], mut g[..], mut fx[..], 13, done);
+    x_mov(mut cb[..], mut g[..], 7, 15);
+    x_mov(mut cb[..], mut g[..], 6, 12);
+    x_alurr(mut cb[..], mut g[..], 1, 6, 14);
+    x_mov(mut cb[..], mut g[..], 2, 13);
+    x_alurr(mut cb[..], mut g[..], 41, 2, 14);
+    sx_syscall(mut cb[..], mut g[..], 1);
+    sx_cj(mut cb[..], mut g[..], mut fx[..], 0, 0 - 4, 4, top);
+    sx_tj(mut cb[..], mut g[..], mut fx[..], 0, 8, l.errclose);
+    let more: i64 = x_new_label(mut g[..], mut fx[..]);
+    x_jcc(mut cb[..], mut g[..], mut fx[..], 5, more);
+    x_imm64(mut cb[..], mut g[..], 0, 0 - 9);          // nothing written: IO (errno 9 maps to 9)
+    x_jmp(mut cb[..], mut g[..], mut fx[..], l.errclose);
+    x_place(g[..], mut fx[..], more);
+    x_alurr(mut cb[..], mut g[..], 1, 14, 0);
+    x_jmp(mut cb[..], mut g[..], mut fx[..], top);
+    x_place(g[..], mut fx[..], done);
+    x_mov(mut cb[..], mut g[..], 7, 15);
+    sx_syscall(mut cb[..], mut g[..], 3);
+    sx_tj(mut cb[..], mut g[..], mut fx[..], 0, 8, l.map);
+    x_mov(mut cb[..], mut g[..], 0, 14);
+    return x_ret(mut cb[..], mut g[..]);
+}
+
+// ---- clock ----
+
+fn sx_clock(cb: []mut u8, g: []mut NG, fx: []mut i64, l: SxL) -> i64 {
+    nx_label(g[..], mut fx[..], rt_sys(3));
+    if nx_win(g[..]) {
+        sx_wpro(mut cb[..], mut g[..]);
+        x_riplea(mut cb[..], mut g[..], 1, sx_m(g[..], sx_qa()));
+        sx_win_call(mut cb[..], mut g[..], 12);
+        x_riplea(mut cb[..], mut g[..], 1, sx_m(g[..], sx_qb()));
+        sx_win_call(mut cb[..], mut g[..], 13);
+        sx_wepi(mut cb[..], mut g[..]);
+        x_ripld(mut cb[..], mut g[..], 0, sx_m(g[..], sx_qa()));
+        x_ripld(mut cb[..], mut g[..], 1, sx_m(g[..], sx_qb()));
+        x_cqo(mut cb[..], mut g[..]);
+        x_f7(mut cb[..], mut g[..], 7, 1);
+        x_imuli(mut cb[..], mut g[..], 10, 0, 1000000000);  // whole seconds
+        x_imuli(mut cb[..], mut g[..], 0, 2, 1000000000);   // the remainder, below the frequency
+        x_cqo(mut cb[..], mut g[..]);
+        x_f7(mut cb[..], mut g[..], 7, 1);
+        x_alurr(mut cb[..], mut g[..], 1, 0, 10);
+        return x_ret(mut cb[..], mut g[..]);
+    }
+    x_imm(mut cb[..], mut g[..], 7, 1);                // CLOCK_MONOTONIC
+    x_riplea(mut cb[..], mut g[..], 6, sx_m(g[..], sx_ts()));
+    sx_syscall(mut cb[..], mut g[..], 228);
+    x_ripld(mut cb[..], mut g[..], 0, sx_m(g[..], sx_ts()));
+    x_imuli(mut cb[..], mut g[..], 0, 0, 1000000000);
+    x_ripld(mut cb[..], mut g[..], 1, sx_m(g[..], sx_ts() + 8));
+    x_alurr(mut cb[..], mut g[..], 1, 0, 1);
+    return x_ret(mut cb[..], mut g[..]);
+}
+
+// sleep_until_ns: rdi t; returns clock_ns() after the wait.
+fn sx_sleep(cb: []mut u8, g: []mut NG, fx: []mut i64, l: SxL) -> i64 {
+    nx_label(g[..], mut fx[..], rt_sys(4));
+    let top: i64 = x_new_label(mut g[..], mut fx[..]);
+    let now: i64 = x_new_label(mut g[..], mut fx[..]);
+    if nx_win(g[..]) {
+        let ok: i64 = x_new_label(mut g[..], mut fx[..]);
+        x_mov(mut cb[..], mut g[..], 12, 7);
+        x_place(g[..], mut fx[..], top);
+        x_call(mut cb[..], mut g[..], mut fx[..], rt_sys(3));
+        x_alurr(mut cb[..], mut g[..], 57, 0, 12);
+        x_jcc(mut cb[..], mut g[..], mut fx[..], 13, l.ret);
+        x_mov(mut cb[..], mut g[..], 1, 12);
+        x_alurr(mut cb[..], mut g[..], 41, 1, 0);
+        x_alui(mut cb[..], mut g[..], 0, 1, 999999);
+        x_mov(mut cb[..], mut g[..], 0, 1);
+        x_cqo(mut cb[..], mut g[..]);
+        x_imm(mut cb[..], mut g[..], 1, 1000000);
+        x_f7(mut cb[..], mut g[..], 7, 1);             // milliseconds, rounded up
+        x_alurr(mut cb[..], mut g[..], 57, 0, 1);
+        x_jcc(mut cb[..], mut g[..], mut fx[..], 14, ok);
+        x_mov(mut cb[..], mut g[..], 0, 1);            // at most 1000 s per Sleep
+        x_place(g[..], mut fx[..], ok);
+        sx_wpro(mut cb[..], mut g[..]);
+        x_mov(mut cb[..], mut g[..], 1, 0);
+        sx_win_call(mut cb[..], mut g[..], 14);
+        sx_wepi(mut cb[..], mut g[..]);
+        return x_jmp(mut cb[..], mut g[..], mut fx[..], top);
+    }
+    sx_tj(mut cb[..], mut g[..], mut fx[..], 7, 14, now);
+    x_mov(mut cb[..], mut g[..], 0, 7);
+    x_cqo(mut cb[..], mut g[..]);
+    x_imm(mut cb[..], mut g[..], 1, 1000000000);
+    x_f7(mut cb[..], mut g[..], 7, 1);
+    x_ripst(mut cb[..], mut g[..], sx_m(g[..], sx_ts()), 0);
+    x_ripst(mut cb[..], mut g[..], sx_m(g[..], sx_ts() + 8), 2);
+    x_place(g[..], mut fx[..], top);
+    x_imm(mut cb[..], mut g[..], 7, 1);                // CLOCK_MONOTONIC
+    x_imm(mut cb[..], mut g[..], 6, 1);                // TIMER_ABSTIME
+    x_riplea(mut cb[..], mut g[..], 2, sx_m(g[..], sx_ts()));
+    x_imm(mut cb[..], mut g[..], 10, 0);
+    sx_syscall(mut cb[..], mut g[..], 230);
+    sx_cj(mut cb[..], mut g[..], mut fx[..], 0, 0 - 4, 4, top);
+    x_place(g[..], mut fx[..], now);
+    return x_jmp(mut cb[..], mut g[..], mut fx[..], rt_sys(3));
+}
+
+// ---- console ----
+
+// Copies 36 bytes (a kernel termios) between misc offsets.
+fn sx_copy36(cb: []mut u8, g: []mut NG, from: i64, to: i64) -> i64 {
+    x_riplea(mut cb[..], mut g[..], 6, sx_m(g[..], from));
+    x_riplea(mut cb[..], mut g[..], 7, sx_m(g[..], to));
+    x_imm(mut cb[..], mut g[..], 1, 36);
+    return x_rep_movsb(mut cb[..], mut g[..]);
+}
+
+// Label 32: the console mode from before the first console_raw(true), if it was changed. Every exit
+// path runs it (62-nrt.bag nx_rt_exit); it keeps rdi.
+fn sx_restore(cb: []mut u8, g: []mut NG, fx: []mut i64, l: SxL) -> i64 {
+    nx_label(g[..], mut fx[..], rl_console_restore());
+    let done: i64 = x_new_label(mut g[..], mut fx[..]);
+    x_ripld(mut cb[..], mut g[..], 0, sx_m(g[..], sx_flag()));
+    sx_tj(mut cb[..], mut g[..], mut fx[..], 0, 4, done);
+    x_push(mut cb[..], mut g[..], 7);
+    if nx_win(g[..]) {
+        sx_wpro(mut cb[..], mut g[..]);
+        x_ripld(mut cb[..], mut g[..], 1, nx_b(g[..], bss_hin()));
+        x_ripld(mut cb[..], mut g[..], 2, sx_m(g[..], sx_saved()));
+        sx_win_call(mut cb[..], mut g[..], 16);
+        sx_wepi(mut cb[..], mut g[..]);
+    } else {
+        x_imm(mut cb[..], mut g[..], 7, 0);
+        x_imm(mut cb[..], mut g[..], 6, 21506);        // TCSETS
+        x_riplea(mut cb[..], mut g[..], 2, sx_m(g[..], sx_saved()));
+        sx_syscall(mut cb[..], mut g[..], 16);
+    }
+    x_pop(mut cb[..], mut g[..], 7);
+    x_imm(mut cb[..], mut g[..], 0, 0);
+    x_ripst(mut cb[..], mut g[..], sx_m(g[..], sx_flag()), 0);
+    x_place(g[..], mut fx[..], done);
+    return x_ret(mut cb[..], mut g[..]);
+}
+
+// console_raw: rdi on. A terminal (Linux) or console (Windows) on stdin, else UNSUPPORTED.
+fn sx_console_raw(cb: []mut u8, g: []mut NG, fx: []mut i64, l: SxL) -> i64 {
+    nx_label(g[..], mut fx[..], rt_sys(5));
+    let ok: i64 = x_new_label(mut g[..], mut fx[..]);
+    let on: i64 = x_new_label(mut g[..], mut fx[..]);
+    let apply: i64 = x_new_label(mut g[..], mut fx[..]);
+    x_mov(mut cb[..], mut g[..], 12, 7);
+    if nx_win(g[..]) {
+        sx_wpro(mut cb[..], mut g[..]);
+        x_ripld(mut cb[..], mut g[..], 1, nx_b(g[..], bss_hin()));
+        x_riplea(mut cb[..], mut g[..], 2, sx_m(g[..], sx_tmpd()));
+        sx_win_call(mut cb[..], mut g[..], 15);
+        sx_wepi(mut cb[..], mut g[..]);
+        sx_tj32(mut cb[..], mut g[..], mut fx[..], 5, ok);
+        sx_ret_imm(mut cb[..], mut g[..], 0 - 8);
+    } else {
+        x_imm(mut cb[..], mut g[..], 7, 0);
+        x_imm(mut cb[..], mut g[..], 6, 21505);        // TCGETS
+        x_riplea(mut cb[..], mut g[..], 2, sx_m(g[..], sx_work()));
+        sx_syscall(mut cb[..], mut g[..], 16);
+        sx_tj(mut cb[..], mut g[..], mut fx[..], 0, 9, ok);
+        sx_cj(mut cb[..], mut g[..], mut fx[..], 0, 0 - 25, 5, l.map);  // not ENOTTY: its category
+        sx_ret_imm(mut cb[..], mut g[..], 0 - 8);
+    }
+    x_place(g[..], mut fx[..], ok);
+    sx_tj(mut cb[..], mut g[..], mut fx[..], 12, 5, on);
+    x_call(mut cb[..], mut g[..], mut fx[..], rl_console_restore());
+    sx_ret_imm(mut cb[..], mut g[..], 0);
+    x_place(g[..], mut fx[..], on);
+    x_ripld(mut cb[..], mut g[..], 0, sx_m(g[..], sx_flag()));
+    sx_tj(mut cb[..], mut g[..], mut fx[..], 0, 5, apply);
+    if nx_win(g[..]) {
+        sx_ld32(mut cb[..], mut g[..], 0, sx_tmpd());
+        x_ripst(mut cb[..], mut g[..], sx_m(g[..], sx_saved()), 0);
+        x_place(g[..], mut fx[..], apply);
+        x_ripld(mut cb[..], mut g[..], 2, sx_m(g[..], sx_saved()));
+        x_alui(mut cb[..], mut g[..], 4, 2, 0 - 8);   // no PROCESSED, LINE or ECHO input
+        sx_wpro(mut cb[..], mut g[..]);
+        x_ripld(mut cb[..], mut g[..], 1, nx_b(g[..], bss_hin()));
+        sx_win_call(mut cb[..], mut g[..], 16);
+        sx_wepi(mut cb[..], mut g[..]);
+        sx_tj32(mut cb[..], mut g[..], mut fx[..], 4, l.winerr);
+    } else {
+        sx_copy36(mut cb[..], mut g[..], sx_work(), sx_saved());
+        x_place(g[..], mut fx[..], apply);
+        sx_copy36(mut cb[..], mut g[..], sx_saved(), sx_work());
+        x_riplea(mut cb[..], mut g[..], 10, sx_m(g[..], sx_work()));
+        x_ldw(mut cb[..], mut g[..], 4, 0, 10, 0);
+        x_alui(mut cb[..], mut g[..], 4, 0, 0 - 1331);   // c_iflag: no ICRNL IXON BRKINT INPCK ISTRIP
+        x_stw(mut cb[..], mut g[..], 4, 10, 0, 0);
+        x_ldw(mut cb[..], mut g[..], 4, 0, 10, 12);
+        x_alui(mut cb[..], mut g[..], 4, 0, 0 - 32780);  // c_lflag: no ECHO ICANON ISIG IEXTEN
+        x_stw(mut cb[..], mut g[..], 4, 10, 12, 0);
+        x_imm(mut cb[..], mut g[..], 0, 0);
+        x_stw(mut cb[..], mut g[..], 1, 10, 22, 0);      // c_cc[VTIME]
+        x_imm(mut cb[..], mut g[..], 0, 1);
+        x_stw(mut cb[..], mut g[..], 1, 10, 23, 0);      // c_cc[VMIN]
+        x_imm(mut cb[..], mut g[..], 7, 0);
+        x_imm(mut cb[..], mut g[..], 6, 21506);          // TCSETS
+        x_riplea(mut cb[..], mut g[..], 2, sx_m(g[..], sx_work()));
+        sx_syscall(mut cb[..], mut g[..], 16);
+        sx_tj(mut cb[..], mut g[..], mut fx[..], 0, 8, l.map);
+    }
+    x_imm(mut cb[..], mut g[..], 0, 1);
+    x_ripst(mut cb[..], mut g[..], sx_m(g[..], sx_flag()), 0);
+    return sx_ret_imm(mut cb[..], mut g[..], 0);
+}
+
+// console_poll: rdi, rsi buffer. Delivers stdout first (B8-CORE §7.6), then the bytes available now.
+fn sx_console_poll(cb: []mut u8, g: []mut NG, fx: []mut i64, l: SxL) -> i64 {
+    nx_label(g[..], mut fx[..], rt_sys(6));
+    sx_tj(mut cb[..], mut g[..], mut fx[..], 6, 4, l.zero);
+    x_mov(mut cb[..], mut g[..], 12, 7);
+    x_mov(mut cb[..], mut g[..], 13, 6);
+    x_call(mut cb[..], mut g[..], mut fx[..], rl_flush());
+    if !nx_win(g[..]) {
+        x_imm64(mut cb[..], mut g[..], 0, 4294967296);   // fd 0, events POLLIN, revents 0
+        x_ripst(mut cb[..], mut g[..], sx_m(g[..], sx_pfd()), 0);
+        x_riplea(mut cb[..], mut g[..], 7, sx_m(g[..], sx_pfd()));
+        x_imm(mut cb[..], mut g[..], 6, 1);
+        x_imm(mut cb[..], mut g[..], 2, 0);
+        sx_syscall(mut cb[..], mut g[..], 7);
+        sx_cj(mut cb[..], mut g[..], mut fx[..], 0, 0 - 4, 4, l.zero);
+        sx_tj(mut cb[..], mut g[..], mut fx[..], 0, 8, l.map);
+        x_jcc(mut cb[..], mut g[..], mut fx[..], 4, l.zero);
+        sx_ld32(mut cb[..], mut g[..], 0, sx_pfd() + 4);
+        x_alui(mut cb[..], mut g[..], 4, 0, 1114112);    // revents & (POLLIN | POLLHUP)
+        x_jcc(mut cb[..], mut g[..], mut fx[..], 4, l.zero);
+        x_imm(mut cb[..], mut g[..], 7, 0);
+        x_mov(mut cb[..], mut g[..], 6, 12);
+        x_mov(mut cb[..], mut g[..], 2, 13);
+        sx_syscall(mut cb[..], mut g[..], 0);
+        sx_cj(mut cb[..], mut g[..], mut fx[..], 0, 0 - 4, 4, l.zero);
+        sx_cj(mut cb[..], mut g[..], mut fx[..], 0, 0 - 11, 4, l.zero);  // EAGAIN
+        sx_tj(mut cb[..], mut g[..], mut fx[..], 0, 8, l.map);
+        return x_ret(mut cb[..], mut g[..]);
+    }
+    let notcon: i64 = x_new_label(mut g[..], mut fx[..]);
+    let ctop: i64 = x_new_label(mut g[..], mut fx[..]);
+    let cdone: i64 = x_new_label(mut g[..], mut fx[..]);
+    let file: i64 = x_new_label(mut g[..], mut fx[..]);
+    let rd: i64 = x_new_label(mut g[..], mut fx[..]);
+    let got: i64 = x_new_label(mut g[..], mut fx[..]);
+    let peeked: i64 = x_new_label(mut g[..], mut fx[..]);
+    let broken: i64 = x_new_label(mut g[..], mut fx[..]);
+    sx_wpro(mut cb[..], mut g[..]);
+    x_ripld(mut cb[..], mut g[..], 1, nx_b(g[..], bss_hin()));
+    x_riplea(mut cb[..], mut g[..], 2, sx_m(g[..], sx_tmpd()));
+    sx_win_call(mut cb[..], mut g[..], 15);
+    sx_wepi(mut cb[..], mut g[..]);
+    sx_tj32(mut cb[..], mut g[..], mut fx[..], 4, notcon);
+    // A console: key-down events with an ASCII character, one byte each.
+    x_imm(mut cb[..], mut g[..], 14, 0);
+    x_place(g[..], mut fx[..], ctop);
+    x_alurr(mut cb[..], mut g[..], 57, 14, 13);
+    x_jcc(mut cb[..], mut g[..], mut fx[..], 13, cdone);
+    sx_wpro(mut cb[..], mut g[..]);
+    x_ripld(mut cb[..], mut g[..], 1, nx_b(g[..], bss_hin()));
+    x_riplea(mut cb[..], mut g[..], 2, sx_m(g[..], sx_nev()));
+    sx_win_call(mut cb[..], mut g[..], 17);
+    sx_wepi(mut cb[..], mut g[..]);
+    sx_tj32(mut cb[..], mut g[..], mut fx[..], 4, cdone);
+    sx_ld32(mut cb[..], mut g[..], 0, sx_nev());
+    sx_tj(mut cb[..], mut g[..], mut fx[..], 0, 4, cdone);
+    sx_wpro(mut cb[..], mut g[..]);
+    x_ripld(mut cb[..], mut g[..], 1, nx_b(g[..], bss_hin()));
+    x_riplea(mut cb[..], mut g[..], 2, sx_m(g[..], sx_rec()));
+    x_imm(mut cb[..], mut g[..], 8, 1);
+    x_riplea(mut cb[..], mut g[..], 9, sx_m(g[..], sx_nev()));
+    sx_win_call(mut cb[..], mut g[..], 18);
+    sx_wepi(mut cb[..], mut g[..]);
+    sx_tj32(mut cb[..], mut g[..], mut fx[..], 4, cdone);
+    sx_ld32(mut cb[..], mut g[..], 0, sx_nev());
+    sx_tj(mut cb[..], mut g[..], mut fx[..], 0, 4, cdone);
+    sx_ld32(mut cb[..], mut g[..], 0, sx_rec());
+    x_alui(mut cb[..], mut g[..], 4, 0, 65535);
+    sx_cj(mut cb[..], mut g[..], mut fx[..], 0, 1, 5, ctop);          // KEY_EVENT
+    sx_ld32(mut cb[..], mut g[..], 0, sx_rec() + 4);                  // bKeyDown
+    sx_tj(mut cb[..], mut g[..], mut fx[..], 0, 4, ctop);
+    sx_ld32(mut cb[..], mut g[..], 0, sx_rec() + 14);                 // uChar.UnicodeChar
+    x_alui(mut cb[..], mut g[..], 4, 0, 65535);
+    x_jcc(mut cb[..], mut g[..], mut fx[..], 4, ctop);
+    sx_cj(mut cb[..], mut g[..], mut fx[..], 0, 128, 3, ctop);
+    x_mov(mut cb[..], mut g[..], 1, 12);
+    x_alurr(mut cb[..], mut g[..], 1, 1, 14);
+    x_stw(mut cb[..], mut g[..], 1, 1, 0, 0);
+    x_alui(mut cb[..], mut g[..], 0, 14, 1);
+    x_jmp(mut cb[..], mut g[..], mut fx[..], ctop);
+    x_place(g[..], mut fx[..], cdone);
+    x_mov(mut cb[..], mut g[..], 0, 14);
+    x_ret(mut cb[..], mut g[..]);
+    // A pipe: only the bytes PeekNamedPipe reports; anything else (a file) does not block.
+    x_place(g[..], mut fx[..], notcon);
+    sx_wpro(mut cb[..], mut g[..]);
+    x_ripld(mut cb[..], mut g[..], 1, nx_b(g[..], bss_hin()));
+    sx_win_call(mut cb[..], mut g[..], 19);
+    sx_wepi(mut cb[..], mut g[..]);
+    sx_cj(mut cb[..], mut g[..], mut fx[..], 0, 3, 5, file);          // FILE_TYPE_PIPE
+    sx_wpro(mut cb[..], mut g[..]);
+    x_ripld(mut cb[..], mut g[..], 1, nx_b(g[..], bss_hin()));
+    x_imm(mut cb[..], mut g[..], 2, 0);
+    x_imm(mut cb[..], mut g[..], 8, 0);
+    x_imm(mut cb[..], mut g[..], 9, 0);
+    x_riplea(mut cb[..], mut g[..], 0, sx_m(g[..], sx_nev()));
+    x_st(mut cb[..], mut g[..], 4, 32, 0);
+    x_imm(mut cb[..], mut g[..], 0, 0);
+    x_st(mut cb[..], mut g[..], 4, 40, 0);
+    sx_win_call(mut cb[..], mut g[..], 20);
+    sx_wepi(mut cb[..], mut g[..]);
+    sx_tj32(mut cb[..], mut g[..], mut fx[..], 5, peeked);
+    x_jmp(mut cb[..], mut g[..], mut fx[..], broken);
+    x_place(g[..], mut fx[..], peeked);
+    sx_ld32(mut cb[..], mut g[..], 8, sx_nev());
+    sx_tj(mut cb[..], mut g[..], mut fx[..], 8, 4, l.zero);
+    x_alurr(mut cb[..], mut g[..], 57, 8, 13);
+    x_jcc(mut cb[..], mut g[..], mut fx[..], 6, rd);
+    x_mov(mut cb[..], mut g[..], 8, 13);
+    x_jmp(mut cb[..], mut g[..], mut fx[..], rd);
+    x_place(g[..], mut fx[..], file);
+    x_mov(mut cb[..], mut g[..], 8, 13);
+    sx_cap(mut cb[..], mut g[..], mut fx[..]);
+    x_place(g[..], mut fx[..], rd);
+    sx_wpro(mut cb[..], mut g[..]);
+    x_ripld(mut cb[..], mut g[..], 1, nx_b(g[..], bss_hin()));
+    x_mov(mut cb[..], mut g[..], 2, 12);
+    x_riplea(mut cb[..], mut g[..], 9, sx_m(g[..], sx_tmpd()));
+    x_imm(mut cb[..], mut g[..], 0, 0);
+    x_st(mut cb[..], mut g[..], 4, 32, 0);
+    sx_win_call(mut cb[..], mut g[..], imp_read_file());
+    sx_wepi(mut cb[..], mut g[..]);
+    sx_tj32(mut cb[..], mut g[..], mut fx[..], 5, got);
+    // A failed peek or read: ERROR_BROKEN_PIPE is the end of the input (0 bytes), else its category.
+    x_place(g[..], mut fx[..], broken);
+    sx_wpro(mut cb[..], mut g[..]);
+    sx_win_call(mut cb[..], mut g[..], imp_get_last_error());
+    sx_wepi(mut cb[..], mut g[..]);
+    sx_cj(mut cb[..], mut g[..], mut fx[..], 0, 109, 4, l.zero);
+    x_jmp(mut cb[..], mut g[..], mut fx[..], l.map);
+    x_place(g[..], mut fx[..], got);
+    sx_ld32(mut cb[..], mut g[..], 0, sx_tmpd());
+    return x_ret(mut cb[..], mut g[..]);
+}
+
+// ---- window (B-04, B8-CORE §4.9.4) ----
+
+// Only in a program that allows window (bss_size_of), after the scratch area.
+fn sw_size() -> i64 { return 776; }
+fn sw_at(g: []NG, off: i64) -> i64 { return nx_b(g[..], 384 + 65536 + sx_scratch_size() + off); }
+fn sw_hwnd() -> i64 { return 0; }
+fn sw_width() -> i64 { return 8; }
+fn sw_height() -> i64 { return 16; }
+fn sw_class() -> i64 { return 24; }     // the window class is registered
+fn sw_count() -> i64 { return 32; }     // events in the queue
+fn sw_msg() -> i64 { return 40; }       // MSG (48)
+fn sw_rect() -> i64 { return 88; }      // RECT (16)
+fn sw_wc() -> i64 { return 104; }       // WNDCLASSEXW (80)
+fn sw_bi() -> i64 { return 184; }       // BITMAPINFOHEADER (40) and one unused colour
+fn sw_name() -> i64 { return 232; }     // the class name, UTF-16 (28)
+fn sw_ev() -> i64 { return 264; }       // the queue: 256 events of 2 bytes (kind, key code)
+// Only on Windows (bss_size_of), after the area Linux shares (sl_size follows it there).
+fn sw_win_size() -> i64 { return 16; }
+fn sw_main_fiber() -> i64 { return sw_size(); }      // the program's fiber
+fn sw_pump_fiber() -> i64 { return sw_size() + 8; }  // the fiber that runs the message loop
+
+fn rl_window_cleanup() -> i64 { return 37; }
+
+fn sw_ld32(cb: []mut u8, g: []mut NG, r: i64, off: i64) -> i64 {
+    return x_rip(mut cb[..], mut g[..], false, 139, r, sw_at(g[..], off), 0);
+}
+
+// lea r, [rip + label].
+fn sw_lea_label(cb: []mut u8, g: []mut NG, fx: []mut i64, r: i64, l: i64) -> i64 {
+    x_rex(mut cb[..], mut g[..], true, r, 0);
+    x_op(mut cb[..], mut g[..], 141);
+    x_b(mut cb[..], mut g[..], 5 + (r % 8) * 8);
+    x_fixup(mut g[..], mut fx[..], l);
+    return x_d(mut cb[..], mut g[..], 0);
+}
+
+// cmp edx, v; je l: a message number is 32 bits, the upper half of rdx is undefined.
+fn sw_msg_j(cb: []mut u8, g: []mut NG, fx: []mut i64, v: i64, l: i64) -> i64 {
+    x_rr(mut cb[..], mut g[..], false, 129, 7, 2);
+    x_d(mut cb[..], mut g[..], v);
+    return x_jcc(mut cb[..], mut g[..], mut fx[..], 4, l);
+}
+
+// A frame for the longest calls: the shadow area and up to nine stack arguments.
+fn sw_wpro(cb: []mut u8, g: []mut NG) -> i64 {
+    x_push(mut cb[..], mut g[..], 5);
+    x_mov(mut cb[..], mut g[..], 5, 4);
+    x_alui(mut cb[..], mut g[..], 4, 4, 0 - 16);
+    return x_alui(mut cb[..], mut g[..], 5, 4, 112);
+}
+
+// Virtual key -> Key code (lib/sys/window.bag): the single keys, vk * 1000 + code.
+fn sw_key_pair(k: i64) -> i64 {
+    match k {
+        0 => { return 32037; } 1 => { return 13038; } 2 => { return 27039; } 3 => { return 9040; }
+        4 => { return 8041; } 5 => { return 37042; } 6 => { return 39043; } 7 => { return 38044; }
+        8 => { return 40045; } 9 => { return 16046; } 10 => { return 17047; } 11 => { return 18048; }
+        else => { return 0; }
+    }
+}
+
+// rax = vk - delta if lo <= r8 <= hi, then to `found`.
+fn sw_key_range(cb: []mut u8, g: []mut NG, fx: []mut i64, lo: i64, hi: i64, delta: i64, found: i64) -> i64 {
+    let next: i64 = x_new_label(mut g[..], mut fx[..]);
+    sx_cj(mut cb[..], mut g[..], mut fx[..], 8, lo, 2, next);
+    sx_cj(mut cb[..], mut g[..], mut fx[..], 8, hi, 7, next);
+    x_mov(mut cb[..], mut g[..], 0, 8);
+    x_alui(mut cb[..], mut g[..], 5, 0, delta);
+    x_jmp(mut cb[..], mut g[..], mut fx[..], found);
+    return x_place(g[..], mut fx[..], next);
+}
+
+// The window procedure (Win64: rcx hwnd, edx message, r8 wparam, r9 lparam). It records an event and
+// goes on to DefWindowProcW with the arguments untouched, except that WM_CLOSE is only an event (the
+// program decides) and SC_KEYMENU is dropped: F10 or a lone Alt would enter the modal menu loop, which
+// keeps every later event from the program until another key leaves it. Only volatile registers are
+// used; rcx is saved around the queue store. WM_TIMER returns to the program, and whichever loop
+// dispatched it goes on from here at the next poll (#118): a modal loop of Windows (moving, sizing, a
+// menu), or sw_pump_run, where nothing but painting comes after a timer.
+fn sw_proc(cb: []mut u8, g: []mut NG, fx: []mut i64, proc: i64) -> i64 {
+    let down: i64 = x_new_label(mut g[..], mut fx[..]);
+    let up: i64 = x_new_label(mut g[..], mut fx[..]);
+    let close: i64 = x_new_label(mut g[..], mut fx[..]);
+    let focus: i64 = x_new_label(mut g[..], mut fx[..]);
+    let key: i64 = x_new_label(mut g[..], mut fx[..]);
+    let push: i64 = x_new_label(mut g[..], mut fx[..]);
+    let pushed: i64 = x_new_label(mut g[..], mut fx[..]);
+    let def: i64 = x_new_label(mut g[..], mut fx[..]);
+    let syscmd: i64 = x_new_label(mut g[..], mut fx[..]);
+    let timer: i64 = x_new_label(mut g[..], mut fx[..]);
+    x_place(g[..], mut fx[..], proc);
+    sw_msg_j(mut cb[..], mut g[..], mut fx[..], 256, down);      // WM_KEYDOWN
+    sw_msg_j(mut cb[..], mut g[..], mut fx[..], 260, down);      // WM_SYSKEYDOWN
+    sw_msg_j(mut cb[..], mut g[..], mut fx[..], 257, up);        // WM_KEYUP
+    sw_msg_j(mut cb[..], mut g[..], mut fx[..], 261, up);        // WM_SYSKEYUP
+    sw_msg_j(mut cb[..], mut g[..], mut fx[..], 16, close);      // WM_CLOSE
+    sw_msg_j(mut cb[..], mut g[..], mut fx[..], 8, focus);       // WM_KILLFOCUS
+    sw_msg_j(mut cb[..], mut g[..], mut fx[..], 274, syscmd);    // WM_SYSCOMMAND
+    sw_msg_j(mut cb[..], mut g[..], mut fx[..], 275, timer);     // WM_TIMER
+    x_place(g[..], mut fx[..], def);
+    x_rip(mut cb[..], mut g[..], false, 255, 4, nx_iat(g[..], 24), 0);  // jmp [DefWindowProcW]
+    x_place(g[..], mut fx[..], timer);
+    x_alui(mut cb[..], mut g[..], 5, 4, 40);                     // shadow area; rsp is 8 mod 16 here
+    x_ripld(mut cb[..], mut g[..], 1, sw_at(g[..], sw_main_fiber()));
+    sx_win_call(mut cb[..], mut g[..], 37);
+    x_alui(mut cb[..], mut g[..], 0, 4, 40);
+    sx_ret_imm(mut cb[..], mut g[..], 0);
+    x_place(g[..], mut fx[..], syscmd);
+    x_mov(mut cb[..], mut g[..], 0, 8);
+    x_alui(mut cb[..], mut g[..], 4, 0, 65520);
+    sx_cj(mut cb[..], mut g[..], mut fx[..], 0, 61696, 5, def);  // SC_KEYMENU
+    sx_ret_imm(mut cb[..], mut g[..], 0);
+    x_place(g[..], mut fx[..], down);
+    x_rr(mut cb[..], mut g[..], true, 247, 0, 9);                // test r9, 1 << 30: an auto-repeat
+    x_d(mut cb[..], mut g[..], 1073741824);
+    x_jcc(mut cb[..], mut g[..], mut fx[..], 5, def);
+    x_imm(mut cb[..], mut g[..], 10, 0);
+    x_jmp(mut cb[..], mut g[..], mut fx[..], key);
+    x_place(g[..], mut fx[..], up);
+    x_imm(mut cb[..], mut g[..], 10, 1);
+    x_place(g[..], mut fx[..], key);
+    sw_key_range(mut cb[..], mut g[..], mut fx[..], 65, 90, 64, push);    // A-Z: 1-26
+    sw_key_range(mut cb[..], mut g[..], mut fx[..], 48, 57, 21, push);    // 0-9: 27-36
+    sw_key_range(mut cb[..], mut g[..], mut fx[..], 112, 123, 63, push);  // F1-F12: 49-60
+    let mut k: i64 = 0;
+    while sw_key_pair(k) != 0 {
+        let next: i64 = x_new_label(mut g[..], mut fx[..]);
+        sx_cj(mut cb[..], mut g[..], mut fx[..], 8, sw_key_pair(k) / 1000, 5, next);
+        x_imm(mut cb[..], mut g[..], 0, sw_key_pair(k) % 1000);
+        x_jmp(mut cb[..], mut g[..], mut fx[..], push);
+        x_place(g[..], mut fx[..], next);
+        k = k + 1;
+    }
+    x_imm(mut cb[..], mut g[..], 0, 0);                          // Key.NONE
+    x_jmp(mut cb[..], mut g[..], mut fx[..], push);
+    x_place(g[..], mut fx[..], close);
+    x_imm(mut cb[..], mut g[..], 10, 2);
+    x_imm(mut cb[..], mut g[..], 0, 0);
+    x_jmp(mut cb[..], mut g[..], mut fx[..], push);
+    x_place(g[..], mut fx[..], focus);
+    x_imm(mut cb[..], mut g[..], 10, 3);
+    x_imm(mut cb[..], mut g[..], 0, 0);
+    // r10 the kind, eax the key code. A full queue drops the event.
+    x_place(g[..], mut fx[..], push);
+    x_ripld(mut cb[..], mut g[..], 11, sw_at(g[..], sw_count()));
+    sx_cj(mut cb[..], mut g[..], mut fx[..], 11, 256, 13, pushed);
+    x_alurr(mut cb[..], mut g[..], 1, 11, 11);
+    x_push(mut cb[..], mut g[..], 1);
+    x_riplea(mut cb[..], mut g[..], 1, sw_at(g[..], sw_ev()));
+    x_alurr(mut cb[..], mut g[..], 1, 1, 11);
+    x_stw(mut cb[..], mut g[..], 1, 1, 0, 10);
+    x_stw(mut cb[..], mut g[..], 1, 1, 1, 0);
+    x_pop(mut cb[..], mut g[..], 1);
+    x_ripinc(mut cb[..], mut g[..], 0, sw_at(g[..], sw_count()));
+    x_place(g[..], mut fx[..], pushed);
+    sx_cj(mut cb[..], mut g[..], mut fx[..], 10, 2, 5, def);
+    return sx_ret_imm(mut cb[..], mut g[..], 0);
+}
+
+// Runs on the program's fiber: every message waiting for this thread's windows, on the pump fiber.
+fn sw_pump(cb: []mut u8, g: []mut NG, fx: []mut i64, pump: i64) -> i64 {
+    x_place(g[..], mut fx[..], pump);
+    sx_wpro(mut cb[..], mut g[..]);
+    x_ripld(mut cb[..], mut g[..], 1, sw_at(g[..], sw_pump_fiber()));
+    sx_win_call(mut cb[..], mut g[..], 37);
+    sx_wepi(mut cb[..], mut g[..]);
+    return x_ret(mut cb[..], mut g[..]);
+}
+
+// The pump fiber, which never ends.
+fn sw_pump_run(cb: []mut u8, g: []mut NG, fx: []mut i64, run: i64) -> i64 {
+    let idle: i64 = x_new_label(mut g[..], mut fx[..]);
+    x_place(g[..], mut fx[..], run);
+    sx_wpro(mut cb[..], mut g[..]);
+    x_riplea(mut cb[..], mut g[..], 1, sw_at(g[..], sw_msg()));
+    x_imm(mut cb[..], mut g[..], 2, 0);
+    x_imm(mut cb[..], mut g[..], 8, 0);
+    x_imm(mut cb[..], mut g[..], 9, 0);
+    x_imm(mut cb[..], mut g[..], 0, 1);                // PM_REMOVE
+    x_st(mut cb[..], mut g[..], 4, 32, 0);
+    sx_win_call(mut cb[..], mut g[..], 25);
+    sx_wepi(mut cb[..], mut g[..]);
+    sx_tj32(mut cb[..], mut g[..], mut fx[..], 4, idle);
+    sx_wpro(mut cb[..], mut g[..]);
+    x_riplea(mut cb[..], mut g[..], 1, sw_at(g[..], sw_msg()));
+    sx_win_call(mut cb[..], mut g[..], 26);
+    sx_wepi(mut cb[..], mut g[..]);
+    x_jmp(mut cb[..], mut g[..], mut fx[..], run);
+    x_place(g[..], mut fx[..], idle);
+    sx_wpro(mut cb[..], mut g[..]);
+    x_ripld(mut cb[..], mut g[..], 1, sw_at(g[..], sw_main_fiber()));
+    sx_win_call(mut cb[..], mut g[..], 37);
+    sx_wepi(mut cb[..], mut g[..]);
+    return x_jmp(mut cb[..], mut g[..], mut fx[..], run);
+}
+
+// The class name as UTF-16, one store per unit (the rest of the bss is 0: the terminator).
+fn sw_put_name(cb: []mut u8, g: []mut NG, name: []u8) -> i64 {
+    x_riplea(mut cb[..], mut g[..], 10, sw_at(g[..], sw_name()));
+    let mut k: i64 = 0;
+    while k < len(name) {
+        x_imm(mut cb[..], mut g[..], 0, name[k] as i64);
+        x_stw(mut cb[..], mut g[..], 2, 10, 2 * k, 0);
+        k = k + 1;
+    }
+    return 0;
+}
+
+// The two fibers, then fills WNDCLASSEXW and registers the class, once per run. Failure: to l.winerr.
+fn sw_register(cb: []mut u8, g: []mut NG, fx: []mut i64, l: SxL, proc: i64, run: i64) -> i64 {
+    let have: i64 = x_new_label(mut g[..], mut fx[..]);
+    let main_ok: i64 = x_new_label(mut g[..], mut fx[..]);
+    let pump_ok: i64 = x_new_label(mut g[..], mut fx[..]);
+    x_ripld(mut cb[..], mut g[..], 0, sw_at(g[..], sw_class()));
+    sx_tj(mut cb[..], mut g[..], mut fx[..], 0, 5, have);
+    x_ripld(mut cb[..], mut g[..], 0, sw_at(g[..], sw_main_fiber()));
+    sx_tj(mut cb[..], mut g[..], mut fx[..], 0, 5, main_ok);
+    sx_wpro(mut cb[..], mut g[..]);
+    x_imm(mut cb[..], mut g[..], 1, 0);
+    sx_win_call(mut cb[..], mut g[..], 35);
+    sx_wepi(mut cb[..], mut g[..]);
+    sx_tj(mut cb[..], mut g[..], mut fx[..], 0, 4, l.winerr);
+    x_ripst(mut cb[..], mut g[..], sw_at(g[..], sw_main_fiber()), 0);
+    x_place(g[..], mut fx[..], main_ok);
+    x_ripld(mut cb[..], mut g[..], 0, sw_at(g[..], sw_pump_fiber()));
+    sx_tj(mut cb[..], mut g[..], mut fx[..], 0, 5, pump_ok);
+    sx_wpro(mut cb[..], mut g[..]);
+    x_imm(mut cb[..], mut g[..], 1, 0);                // the image's default stack
+    sw_lea_label(mut cb[..], mut g[..], mut fx[..], 2, run);
+    x_imm(mut cb[..], mut g[..], 8, 0);
+    sx_win_call(mut cb[..], mut g[..], 36);
+    sx_wepi(mut cb[..], mut g[..]);
+    sx_tj(mut cb[..], mut g[..], mut fx[..], 0, 4, l.winerr);
+    x_ripst(mut cb[..], mut g[..], sw_at(g[..], sw_pump_fiber()), 0);
+    x_place(g[..], mut fx[..], pump_ok);
+    sw_put_name(mut cb[..], mut g[..], "BagLangWindow");
+    x_riplea(mut cb[..], mut g[..], 10, sw_at(g[..], sw_wc()));
+    x_imm(mut cb[..], mut g[..], 0, 80);
+    x_stw(mut cb[..], mut g[..], 4, 10, 0, 0);         // cbSize
+    sw_lea_label(mut cb[..], mut g[..], mut fx[..], 0, proc);
+    x_st(mut cb[..], mut g[..], 10, 8, 0);             // lpfnWndProc
+    x_riplea(mut cb[..], mut g[..], 0, sw_at(g[..], sw_name()));
+    x_st(mut cb[..], mut g[..], 10, 64, 0);            // lpszClassName
+    sx_wpro(mut cb[..], mut g[..]);
+    x_imm(mut cb[..], mut g[..], 1, 0);
+    sx_win_call(mut cb[..], mut g[..], 21);
+    sx_wepi(mut cb[..], mut g[..]);
+    x_ripst(mut cb[..], mut g[..], sw_at(g[..], sw_wc() + 24), 0);  // hInstance
+    sx_wpro(mut cb[..], mut g[..]);
+    x_imm(mut cb[..], mut g[..], 1, 0);
+    x_imm(mut cb[..], mut g[..], 2, 32512);            // IDC_ARROW
+    sx_win_call(mut cb[..], mut g[..], 31);
+    sx_wepi(mut cb[..], mut g[..]);
+    x_ripst(mut cb[..], mut g[..], sw_at(g[..], sw_wc() + 40), 0);  // hCursor
+    sx_wpro(mut cb[..], mut g[..]);
+    x_riplea(mut cb[..], mut g[..], 1, sw_at(g[..], sw_wc()));
+    sx_win_call(mut cb[..], mut g[..], 22);
+    sx_wepi(mut cb[..], mut g[..]);
+    sx_tj32(mut cb[..], mut g[..], mut fx[..], 4, l.winerr);
+    x_imm(mut cb[..], mut g[..], 0, 1);
+    x_ripst(mut cb[..], mut g[..], sw_at(g[..], sw_class()), 0);
+    return x_place(g[..], mut fx[..], have);
+}
+
+// window_open: rdi width, rsi height, rdx, rcx title. r12 width, r13 height, r14, r15 title.
+// window_open's fit to the work area along one axis: at = 0 for the width, 4 for the height; size the
+// register holding the frame's pixels along it. r15 = min(r15, (work - frame) / size), as C's division.
+fn sw_fit(cb: []mut u8, g: []mut NG, fx: []mut i64, at: i64, size: i64) -> i64 {
+    let keep: i64 = x_new_label(mut g[..], mut fx[..]);
+    sw_ld32(mut cb[..], mut g[..], 0, sw_msg() + 8 + at);
+    sw_ld32(mut cb[..], mut g[..], 10, sw_msg() + at);
+    x_rr(mut cb[..], mut g[..], false, 41, 10, 0);     // sub eax, r10d: the work area
+    sw_ld32(mut cb[..], mut g[..], 1, sw_rect() + 8 + at);
+    sw_ld32(mut cb[..], mut g[..], 10, sw_rect() + at);
+    x_rr(mut cb[..], mut g[..], false, 41, 10, 1);     // sub ecx, r10d: the frame
+    x_alurr(mut cb[..], mut g[..], 41, 0, 1);          // sub rax, rcx (may be negative)
+    x_cqo(mut cb[..], mut g[..]);
+    x_f7(mut cb[..], mut g[..], 7, size);
+    x_alurr(mut cb[..], mut g[..], 57, 0, 15);         // cmp rax, r15
+    x_jcc(mut cb[..], mut g[..], mut fx[..], 13, keep);
+    x_mov(mut cb[..], mut g[..], 15, 0);
+    return x_place(g[..], mut fx[..], keep);
+}
+
+fn sw_open(cb: []mut u8, g: []mut NG, fx: []mut i64, l: SxL, proc: i64, pump: i64, run: i64) -> i64 {
+    nx_label(g[..], mut fx[..], rt_sys(7));
+    let limit: i64 = x_new_label(mut g[..], mut fx[..]);
+    let top: i64 = x_new_label(mut g[..], mut fx[..]);
+    let checked: i64 = x_new_label(mut g[..], mut fx[..]);
+    let term: i64 = x_new_label(mut g[..], mut fx[..]);
+    let s1: i64 = x_new_label(mut g[..], mut fx[..]);
+    let s4: i64 = x_new_label(mut g[..], mut fx[..]);
+    let topen: i64 = x_new_label(mut g[..], mut fx[..]);
+    let nowa: i64 = x_new_label(mut g[..], mut fx[..]);
+    x_mov(mut cb[..], mut g[..], 12, 7);
+    x_mov(mut cb[..], mut g[..], 13, 6);
+    x_mov(mut cb[..], mut g[..], 14, 2);
+    x_mov(mut cb[..], mut g[..], 15, 1);
+    sx_tj(mut cb[..], mut g[..], mut fx[..], 12, 14, l.bad4);
+    sx_tj(mut cb[..], mut g[..], mut fx[..], 13, 14, l.bad4);
+    sx_cj(mut cb[..], mut g[..], mut fx[..], 12, 4096, 15, limit);
+    sx_cj(mut cb[..], mut g[..], mut fx[..], 13, 4096, 15, limit);
+    x_ripld(mut cb[..], mut g[..], 0, sw_at(g[..], sw_hwnd()));
+    sx_tj(mut cb[..], mut g[..], mut fx[..], 0, 5, limit);
+    sx_cj(mut cb[..], mut g[..], mut fx[..], 15, 4096, 15, l.bad4);
+    // The title: no byte 0, valid UTF-8; converted into the path scratch.
+    x_mov(mut cb[..], mut g[..], 8, 14);
+    x_mov(mut cb[..], mut g[..], 9, 15);
+    x_place(g[..], mut fx[..], top);
+    sx_tj(mut cb[..], mut g[..], mut fx[..], 9, 4, checked);
+    x_ldw(mut cb[..], mut g[..], 1, 0, 8, 0);
+    sx_tj(mut cb[..], mut g[..], mut fx[..], 0, 4, l.bad4);
+    x_alui(mut cb[..], mut g[..], 0, 8, 1);
+    x_alui(mut cb[..], mut g[..], 5, 9, 1);
+    x_jmp(mut cb[..], mut g[..], mut fx[..], top);
+    x_place(g[..], mut fx[..], checked);
+    x_imm(mut cb[..], mut g[..], 0, 0);
+    sx_tj(mut cb[..], mut g[..], mut fx[..], 15, 4, term);
+    sx_wpro(mut cb[..], mut g[..]);
+    x_imm(mut cb[..], mut g[..], 1, 65001);            // CP_UTF8
+    x_imm(mut cb[..], mut g[..], 2, 8);                // MB_ERR_INVALID_CHARS
+    x_mov(mut cb[..], mut g[..], 8, 14);
+    x_mov(mut cb[..], mut g[..], 9, 15);
+    x_riplea(mut cb[..], mut g[..], 0, sx_path(g[..]));
+    x_st(mut cb[..], mut g[..], 4, 32, 0);
+    x_imm(mut cb[..], mut g[..], 0, 4096);
+    x_st(mut cb[..], mut g[..], 4, 40, 0);
+    sx_win_call(mut cb[..], mut g[..], 11);
+    sx_wepi(mut cb[..], mut g[..]);
+    sx_tj32(mut cb[..], mut g[..], mut fx[..], 14, l.bad4);
+    x_place(g[..], mut fx[..], term);
+    x_riplea(mut cb[..], mut g[..], 1, sx_path(g[..]));
+    x_alurr(mut cb[..], mut g[..], 1, 1, 0);
+    x_alurr(mut cb[..], mut g[..], 1, 1, 0);           // rcx = name + 2 * units
+    x_imm(mut cb[..], mut g[..], 0, 0);
+    x_stw(mut cb[..], mut g[..], 2, 1, 0, 0);
+    sw_register(mut cb[..], mut g[..], mut fx[..], l, proc, run);
+    // The client area: an integer scale of 1 .. 4, up to 1280 pixels wide, and no larger than the
+    // primary monitor's work area holds (B-04 W8). The frame alone: AdjustWindowRect of an empty rect.
+    x_riplea(mut cb[..], mut g[..], 10, sw_at(g[..], sw_rect()));
+    x_imm(mut cb[..], mut g[..], 0, 0);
+    x_stw(mut cb[..], mut g[..], 4, 10, 0, 0);
+    x_stw(mut cb[..], mut g[..], 4, 10, 4, 0);
+    x_stw(mut cb[..], mut g[..], 4, 10, 8, 0);
+    x_stw(mut cb[..], mut g[..], 4, 10, 12, 0);
+    sx_wpro(mut cb[..], mut g[..]);
+    x_riplea(mut cb[..], mut g[..], 1, sw_at(g[..], sw_rect()));
+    x_imm(mut cb[..], mut g[..], 2, 13565952);         // WS_OVERLAPPEDWINDOW
+    x_imm(mut cb[..], mut g[..], 8, 0);
+    sx_win_call(mut cb[..], mut g[..], 28);
+    sx_wepi(mut cb[..], mut g[..]);
+    // The work area, into the MSG scratch, which is unused until the window exists.
+    sx_wpro(mut cb[..], mut g[..]);
+    x_imm(mut cb[..], mut g[..], 1, 48);               // SPI_GETWORKAREA
+    x_imm(mut cb[..], mut g[..], 2, 0);
+    x_riplea(mut cb[..], mut g[..], 8, sw_at(g[..], sw_msg()));
+    x_imm(mut cb[..], mut g[..], 9, 0);
+    sx_win_call(mut cb[..], mut g[..], 39);
+    sx_wepi(mut cb[..], mut g[..]);
+    x_mov(mut cb[..], mut g[..], 14, 0);               // r14: the work area is known
+    x_imm(mut cb[..], mut g[..], 0, 1280);
+    x_cqo(mut cb[..], mut g[..]);
+    x_f7(mut cb[..], mut g[..], 7, 12);
+    x_mov(mut cb[..], mut g[..], 15, 0);               // r15: the scale so far
+    x_rr(mut cb[..], mut g[..], false, 133, 14, 14);   // test r14d, r14d (a BOOL)
+    x_jcc(mut cb[..], mut g[..], mut fx[..], 4, nowa);
+    sw_fit(mut cb[..], mut g[..], mut fx[..], 0, 12);
+    sw_fit(mut cb[..], mut g[..], mut fx[..], 4, 13);
+    x_place(g[..], mut fx[..], nowa);
+    x_mov(mut cb[..], mut g[..], 0, 15);
+    sx_cj(mut cb[..], mut g[..], mut fx[..], 0, 1, 13, s1);
+    x_imm(mut cb[..], mut g[..], 0, 1);
+    x_place(g[..], mut fx[..], s1);
+    sx_cj(mut cb[..], mut g[..], mut fx[..], 0, 4, 14, s4);
+    x_imm(mut cb[..], mut g[..], 0, 4);
+    x_place(g[..], mut fx[..], s4);
+    x_mov(mut cb[..], mut g[..], 1, 12);
+    x_rr(mut cb[..], mut g[..], true, 4015, 1, 0);     // imul rcx, rax
+    x_mov(mut cb[..], mut g[..], 2, 13);
+    x_rr(mut cb[..], mut g[..], true, 4015, 2, 0);     // imul rdx, rax
+    x_riplea(mut cb[..], mut g[..], 10, sw_at(g[..], sw_rect()));
+    x_imm(mut cb[..], mut g[..], 0, 0);
+    x_stw(mut cb[..], mut g[..], 4, 10, 0, 0);
+    x_stw(mut cb[..], mut g[..], 4, 10, 4, 0);
+    x_stw(mut cb[..], mut g[..], 4, 10, 8, 1);
+    x_stw(mut cb[..], mut g[..], 4, 10, 12, 2);
+    sx_wpro(mut cb[..], mut g[..]);
+    x_riplea(mut cb[..], mut g[..], 1, sw_at(g[..], sw_rect()));
+    x_imm(mut cb[..], mut g[..], 2, 13565952);         // WS_OVERLAPPEDWINDOW
+    x_imm(mut cb[..], mut g[..], 8, 0);
+    sx_win_call(mut cb[..], mut g[..], 28);
+    sx_wepi(mut cb[..], mut g[..]);
+    sw_wpro(mut cb[..], mut g[..]);
+    x_imm(mut cb[..], mut g[..], 1, 0);
+    x_riplea(mut cb[..], mut g[..], 2, sw_at(g[..], sw_name()));
+    x_riplea(mut cb[..], mut g[..], 8, sx_path(g[..]));
+    x_imm(mut cb[..], mut g[..], 9, 282001408);        // WS_VISIBLE | WS_OVERLAPPEDWINDOW
+    x_imm(mut cb[..], mut g[..], 0, 2147483648);       // CW_USEDEFAULT (a 32-bit int)
+    x_st(mut cb[..], mut g[..], 4, 32, 0);
+    x_st(mut cb[..], mut g[..], 4, 40, 0);
+    sw_ld32(mut cb[..], mut g[..], 0, sw_rect() + 8);
+    sw_ld32(mut cb[..], mut g[..], 10, sw_rect());
+    x_rr(mut cb[..], mut g[..], false, 41, 10, 0);     // sub eax, r10d
+    x_st(mut cb[..], mut g[..], 4, 48, 0);
+    sw_ld32(mut cb[..], mut g[..], 0, sw_rect() + 12);
+    sw_ld32(mut cb[..], mut g[..], 10, sw_rect() + 4);
+    x_rr(mut cb[..], mut g[..], false, 41, 10, 0);
+    x_st(mut cb[..], mut g[..], 4, 56, 0);
+    x_imm(mut cb[..], mut g[..], 0, 0);
+    x_st(mut cb[..], mut g[..], 4, 64, 0);
+    x_st(mut cb[..], mut g[..], 4, 72, 0);
+    x_st(mut cb[..], mut g[..], 4, 88, 0);
+    x_ripld(mut cb[..], mut g[..], 0, sw_at(g[..], sw_wc() + 24));
+    x_st(mut cb[..], mut g[..], 4, 80, 0);
+    sx_win_call(mut cb[..], mut g[..], 23);
+    sx_wepi(mut cb[..], mut g[..]);
+    sx_tj(mut cb[..], mut g[..], mut fx[..], 0, 4, l.winerr);
+    x_ripst(mut cb[..], mut g[..], sw_at(g[..], sw_hwnd()), 0);
+    sx_wpro(mut cb[..], mut g[..]);                    // USER_TIMER_MINIMUM: the bound of a poll in a modal loop
+    x_mov(mut cb[..], mut g[..], 1, 0);
+    x_imm(mut cb[..], mut g[..], 2, 1);
+    x_imm(mut cb[..], mut g[..], 8, 10);
+    x_imm(mut cb[..], mut g[..], 9, 0);
+    sx_win_call(mut cb[..], mut g[..], 38);
+    sx_wepi(mut cb[..], mut g[..]);
+    sx_tj(mut cb[..], mut g[..], mut fx[..], 0, 4, topen);
+    x_ripst(mut cb[..], mut g[..], sw_at(g[..], sw_width()), 12);
+    x_ripst(mut cb[..], mut g[..], sw_at(g[..], sw_height()), 13);
+    x_imm(mut cb[..], mut g[..], 0, 0);
+    x_ripst(mut cb[..], mut g[..], sw_at(g[..], sw_count()), 0);
+    x_call(mut cb[..], mut g[..], mut fx[..], pump);
+    sx_ret_imm(mut cb[..], mut g[..], 0);
+    x_place(g[..], mut fx[..], topen);
+    x_ripld(mut cb[..], mut g[..], 1, sw_at(g[..], sw_hwnd()));
+    sx_wpro(mut cb[..], mut g[..]);
+    sx_win_call(mut cb[..], mut g[..], 27);
+    sx_wepi(mut cb[..], mut g[..]);
+    x_imm(mut cb[..], mut g[..], 0, 0);
+    x_ripst(mut cb[..], mut g[..], sw_at(g[..], sw_hwnd()), 0);
+    x_jmp(mut cb[..], mut g[..], mut fx[..], l.winerr);
+    x_place(g[..], mut fx[..], limit);
+    return sx_ret_imm(mut cb[..], mut g[..], 0 - 5);
+}
+
+// window_present: rdi, rsi pixels. r12 pixels, r13 the device context.
+fn sw_present(cb: []mut u8, g: []mut NG, fx: []mut i64, l: SxL) -> i64 {
+    nx_label(g[..], mut fx[..], rt_sys(8));
+    x_ripld(mut cb[..], mut g[..], 0, sw_at(g[..], sw_hwnd()));
+    sx_tj(mut cb[..], mut g[..], mut fx[..], 0, 4, l.bad4);
+    x_ripld(mut cb[..], mut g[..], 0, sw_at(g[..], sw_width()));
+    x_ripld(mut cb[..], mut g[..], 1, sw_at(g[..], sw_height()));
+    x_mov(mut cb[..], mut g[..], 2, 0);
+    x_rr(mut cb[..], mut g[..], true, 4015, 2, 1);     // imul rdx, rcx
+    x_alurr(mut cb[..], mut g[..], 57, 6, 2);
+    x_jcc(mut cb[..], mut g[..], mut fx[..], 5, l.bad4);
+    x_mov(mut cb[..], mut g[..], 12, 7);
+    x_riplea(mut cb[..], mut g[..], 10, sw_at(g[..], sw_bi()));
+    x_imm(mut cb[..], mut g[..], 2, 40);
+    x_stw(mut cb[..], mut g[..], 4, 10, 0, 2);         // biSize
+    x_stw(mut cb[..], mut g[..], 4, 10, 4, 0);         // biWidth
+    x_f7(mut cb[..], mut g[..], 3, 1);
+    x_stw(mut cb[..], mut g[..], 4, 10, 8, 1);         // biHeight < 0: rows top-down
+    x_imm(mut cb[..], mut g[..], 2, 1);
+    x_stw(mut cb[..], mut g[..], 2, 10, 12, 2);        // biPlanes
+    x_imm(mut cb[..], mut g[..], 2, 32);
+    x_stw(mut cb[..], mut g[..], 2, 10, 14, 2);        // biBitCount; BI_RGB is 0
+    sx_wpro(mut cb[..], mut g[..]);
+    x_ripld(mut cb[..], mut g[..], 1, sw_at(g[..], sw_hwnd()));
+    x_riplea(mut cb[..], mut g[..], 2, sw_at(g[..], sw_rect()));
+    sx_win_call(mut cb[..], mut g[..], 32);
+    sx_wepi(mut cb[..], mut g[..]);
+    sx_wpro(mut cb[..], mut g[..]);
+    x_ripld(mut cb[..], mut g[..], 1, sw_at(g[..], sw_hwnd()));
+    sx_win_call(mut cb[..], mut g[..], 29);
+    sx_wepi(mut cb[..], mut g[..]);
+    x_mov(mut cb[..], mut g[..], 13, 0);
+    sw_wpro(mut cb[..], mut g[..]);
+    x_mov(mut cb[..], mut g[..], 1, 13);
+    x_imm(mut cb[..], mut g[..], 2, 0);
+    x_imm(mut cb[..], mut g[..], 8, 0);
+    sw_ld32(mut cb[..], mut g[..], 9, sw_rect() + 8);
+    sw_ld32(mut cb[..], mut g[..], 0, sw_rect() + 12);
+    x_st(mut cb[..], mut g[..], 4, 32, 0);
+    x_imm(mut cb[..], mut g[..], 0, 0);
+    x_st(mut cb[..], mut g[..], 4, 40, 0);
+    x_st(mut cb[..], mut g[..], 4, 48, 0);
+    x_st(mut cb[..], mut g[..], 4, 88, 0);             // DIB_RGB_COLORS
+    x_ripld(mut cb[..], mut g[..], 0, sw_at(g[..], sw_width()));
+    x_st(mut cb[..], mut g[..], 4, 56, 0);
+    x_ripld(mut cb[..], mut g[..], 0, sw_at(g[..], sw_height()));
+    x_st(mut cb[..], mut g[..], 4, 64, 0);
+    x_st(mut cb[..], mut g[..], 4, 72, 12);
+    x_riplea(mut cb[..], mut g[..], 0, sw_at(g[..], sw_bi()));
+    x_st(mut cb[..], mut g[..], 4, 80, 0);
+    x_imm(mut cb[..], mut g[..], 0, 13369376);         // SRCCOPY
+    x_st(mut cb[..], mut g[..], 4, 96, 0);
+    sx_win_call(mut cb[..], mut g[..], 33);
+    sx_wepi(mut cb[..], mut g[..]);
+    sx_wpro(mut cb[..], mut g[..]);
+    x_ripld(mut cb[..], mut g[..], 1, sw_at(g[..], sw_hwnd()));
+    x_mov(mut cb[..], mut g[..], 2, 13);
+    sx_win_call(mut cb[..], mut g[..], 30);
+    sx_wepi(mut cb[..], mut g[..]);
+    return sx_ret_imm(mut cb[..], mut g[..], 0);
+}
+
+// window_poll: rdi, rsi a buffer of 2 bytes per event. Delivers stdout first (§7.6), as console_poll.
+fn sw_poll(cb: []mut u8, g: []mut NG, fx: []mut i64, l: SxL, pump: i64) -> i64 {
+    nx_label(g[..], mut fx[..], rt_sys(9));
+    let keep: i64 = x_new_label(mut g[..], mut fx[..]);
+    x_mov(mut cb[..], mut g[..], 12, 7);
+    x_mov(mut cb[..], mut g[..], 13, 6);
+    x_call(mut cb[..], mut g[..], mut fx[..], rl_flush());
+    x_ripld(mut cb[..], mut g[..], 0, sw_at(g[..], sw_hwnd()));
+    sx_tj(mut cb[..], mut g[..], mut fx[..], 0, 4, l.bad4);
+    x_call(mut cb[..], mut g[..], mut fx[..], pump);
+    if !nx_win(g[..]) {  // B-05: a lost display
+        sx_tj(mut cb[..], mut g[..], mut fx[..], 0, 8, l.ret);
+    }
+    x_mov(mut cb[..], mut g[..], 0, 13);
+    x_cqo(mut cb[..], mut g[..]);
+    x_imm(mut cb[..], mut g[..], 1, 2);
+    x_f7(mut cb[..], mut g[..], 7, 1);
+    x_mov(mut cb[..], mut g[..], 13, 0);               // whole events asked for
+    x_ripld(mut cb[..], mut g[..], 0, sw_at(g[..], sw_count()));
+    x_alurr(mut cb[..], mut g[..], 57, 13, 0);
+    x_jcc(mut cb[..], mut g[..], mut fx[..], 14, keep);
+    x_mov(mut cb[..], mut g[..], 13, 0);
+    x_place(g[..], mut fx[..], keep);
+    x_mov(mut cb[..], mut g[..], 7, 12);
+    x_riplea(mut cb[..], mut g[..], 6, sw_at(g[..], sw_ev()));
+    x_mov(mut cb[..], mut g[..], 1, 13);
+    x_alurr(mut cb[..], mut g[..], 1, 1, 13);
+    x_rep_movsb(mut cb[..], mut g[..]);
+    // rsi is now at the first event left: move the rest to the front (a forward copy).
+    x_riplea(mut cb[..], mut g[..], 7, sw_at(g[..], sw_ev()));
+    x_ripld(mut cb[..], mut g[..], 0, sw_at(g[..], sw_count()));
+    x_alurr(mut cb[..], mut g[..], 41, 0, 13);
+    x_ripst(mut cb[..], mut g[..], sw_at(g[..], sw_count()), 0);
+    x_mov(mut cb[..], mut g[..], 1, 0);
+    x_alurr(mut cb[..], mut g[..], 1, 1, 0);
+    x_rep_movsb(mut cb[..], mut g[..]);
+    x_mov(mut cb[..], mut g[..], 0, 13);
+    return x_ret(mut cb[..], mut g[..]);
+}
+
+fn sw_close(cb: []mut u8, g: []mut NG, fx: []mut i64, l: SxL, pump: i64) -> i64 {
+    nx_label(g[..], mut fx[..], rt_sys(10));
+    x_ripld(mut cb[..], mut g[..], 1, sw_at(g[..], sw_hwnd()));
+    sx_tj(mut cb[..], mut g[..], mut fx[..], 1, 4, l.bad4);
+    sx_wpro(mut cb[..], mut g[..]);
+    sx_win_call(mut cb[..], mut g[..], 27);
+    sx_wepi(mut cb[..], mut g[..]);
+    x_imm(mut cb[..], mut g[..], 0, 0);
+    x_ripst(mut cb[..], mut g[..], sw_at(g[..], sw_hwnd()), 0);
+    x_call(mut cb[..], mut g[..], mut fx[..], pump);
+    return sx_ret_imm(mut cb[..], mut g[..], 0);
+}
+
+// Label 37: a window still open at any exit (62-nrt.bag nx_rt_exit, ADR-0028 §7); it keeps rdi.
+fn sw_cleanup(cb: []mut u8, g: []mut NG, fx: []mut i64) -> i64 {
+    nx_label(g[..], mut fx[..], rl_window_cleanup());
+    let done: i64 = x_new_label(mut g[..], mut fx[..]);
+    x_ripld(mut cb[..], mut g[..], 1, sw_at(g[..], sw_hwnd()));
+    sx_tj(mut cb[..], mut g[..], mut fx[..], 1, 4, done);
+    x_push(mut cb[..], mut g[..], 7);
+    sx_wpro(mut cb[..], mut g[..]);
+    sx_win_call(mut cb[..], mut g[..], 27);
+    sx_wepi(mut cb[..], mut g[..]);
+    x_pop(mut cb[..], mut g[..], 7);
+    x_imm(mut cb[..], mut g[..], 0, 0);
+    x_ripst(mut cb[..], mut g[..], sw_at(g[..], sw_hwnd()), 0);
+    x_place(g[..], mut fx[..], done);
+    return x_ret(mut cb[..], mut g[..]);
+}
+
+// ---- window on Linux (B-05, ADR-0028 §6.3, D6): a raw X11 client ----
+//
+// No library: the X11 core protocol over a Unix socket, little-endian client. Only local
+// displays (`:N` or `:N.S`, screen 0). Abstract peers must match the current effective UID before
+// the runtime reads Xauthority or sends setup bytes. It reads DISPLAY, XAUTHORITY and HOME from
+// the initial stack (rt_start stores envp; a program has no environment access). A frame goes to a
+// server-side pixmap, which is the window's background, so the server repaints it without help.
+// Closing the connection destroys everything on the server. Extra system calls: socket 41,
+// connect 42, getsockopt 55, geteuid 107, open 2, close 3, poll 7 (with read 0, write 1).
+//
+// Internal convention here: rax 0 or a value, or minus a Sys category. Only rbx is preserved; the
+// routines of the poll path keep r12 and r13 (sw_poll's).
+
+// Only on Linux, after the Windows-shaped area (bss_size_of).
+fn sl_size() -> i64 { return 760; }
+fn sl_at(g: []NG, off: i64) -> i64 { return sw_at(g[..], sw_size() + off); }
+fn sl_fd() -> i64 { return 0; }
+fn sl_env() -> i64 { return 8; }        // envp
+fn sl_pix() -> i64 { return 16; }       // the frame's pixmap
+fn sl_gc() -> i64 { return 24; }
+fn sl_root() -> i64 { return 32; }
+fn sl_protocols() -> i64 { return 40; } // atoms
+fn sl_delete() -> i64 { return 48; }
+fn sl_netname() -> i64 { return 56; }
+fn sl_utf8() -> i64 { return 64; }
+fn sl_rows() -> i64 { return 72; }      // rows of a frame that fit in one PutImage
+fn sl_ev() -> i64 { return 80; }        // an event (32)
+fn sl_ev2() -> i64 { return 112; }      // the one after a key release (32)
+fn sl_num() -> i64 { return 144; }      // the display number in DISPLAY: where, how long
+fn sl_numlen() -> i64 { return 152; }
+fn sl_cookie() -> i64 { return 160; }   // MIT-MAGIC-COOKIE-1 (16)
+fn sl_hascookie() -> i64 { return 176; }
+fn sl_title() -> i64 { return 184; }    // the title being opened: where, how long
+fn sl_titlelen() -> i64 { return 192; }
+fn sl_wid() -> i64 { return 200; }      // the window, until it is open (then sw_hwnd)
+fn sl_kmin() -> i64 { return 208; }     // the keycodes of the server
+fn sl_kmax() -> i64 { return 216; }
+fn sl_tab() -> i64 { return 224; }      // keycode -> Key code (256)
+fn sl_held() -> i64 { return 480; }     // keycode is down (256)
+
+// Offsets in the scratch area of 64-nsys.bag (one window call at a time).
+fn sl_addr() -> i64 { return 0; }       // sockaddr_un
+fn sl_authp() -> i64 { return 128; }    // the authority file's name (2 400)
+fn sl_buf() -> i64 { return 2600; }     // the authority file, then the setup reply (4 096)
+fn sl_req() -> i64 { return 6800; }     // a request (1 648)
+fn sl_p(g: []NG, off: i64) -> i64 { return sx_path(g[..]) + off; }
+
+struct SlL {
+    send: i64,      // rsi, rdx: write it all
+    recv: i64,      // rsi, rdx: read exactly that much; the end of the stream is BROKEN
+    disp: i64,      // rax = the value of an environment variable, or 0
+    auth: i64,
+    home: i64,
+    dial: i64,
+    readauth: i64,
+    setup: i64,
+    atoms: i64,
+    keymap: i64,
+    create: i64,
+    sym: i64,       // r8 keysym -> rax Key code
+    title: i64,     // r14 the property's atom: sets it to the title
+    ready: i64,     // poll: rax > 0 readable, 0 nothing, or a category
+    push: i64,      // r14 kind, r15 key code: into the queue, or dropped when it is full
+    conn: i64       // rax = a system call's failure, as a category (ECONNRESET is BROKEN)
+}
+
+// Stores at [base + off]; rax is clobbered.
+fn sl_bytes(cb: []mut u8, g: []mut NG, base: i64, off: i64, s: []u8) -> i64 {
+    let mut k: i64 = 0;
+    while k < len(s) {
+        x_imm(mut cb[..], mut g[..], 0, s[k] as i64);
+        x_stw(mut cb[..], mut g[..], 1, base, off + k, 0);
+        k = k + 1;
+    }
+    return 0;
+}
+
+fn sl_put(cb: []mut u8, g: []mut NG, width: i64, base: i64, off: i64, v: i64) -> i64 {
+    x_imm(mut cb[..], mut g[..], 0, v);
+    return x_stw(mut cb[..], mut g[..], width, base, off, 0);
+}
+
+// Loads the area value at off and stores its low bytes at [base + at].
+fn sl_copy(cb: []mut u8, g: []mut NG, width: i64, base: i64, at: i64, off: i64) -> i64 {
+    x_ripld(mut cb[..], mut g[..], 0, sl_at(g[..], off));
+    return x_stw(mut cb[..], mut g[..], width, base, at, 0);
+}
+
+fn sl_copy_w(cb: []mut u8, g: []mut NG, width: i64, base: i64, at: i64) -> i64 {
+    x_ripld(mut cb[..], mut g[..], 0, sw_at(g[..], sw_width()));
+    return x_stw(mut cb[..], mut g[..], width, base, at, 0);
+}
+
+fn sl_copy_h(cb: []mut u8, g: []mut NG, width: i64, base: i64, at: i64) -> i64 {
+    x_ripld(mut cb[..], mut g[..], 0, sw_at(g[..], sw_height()));
+    return x_stw(mut cb[..], mut g[..], width, base, at, 0);
+}
+
+// call send/recv of (scratch req or buf + off, n), then on failure to `bail`.
+fn sl_xfer(cb: []mut u8, g: []mut NG, fx: []mut i64, routine: i64, off: i64, n: i64, bail: i64) -> i64 {
+    x_riplea(mut cb[..], mut g[..], 6, sl_p(g[..], off));
+    x_imm(mut cb[..], mut g[..], 2, n);
+    x_call(mut cb[..], mut g[..], mut fx[..], routine);
+    return sx_tj(mut cb[..], mut g[..], mut fx[..], 0, 8, bail);
+}
+
+// ECONNRESET is a lost display (ADR-0028 §4.7); the table of 64-nsys.bag is shared with B-03's images.
+fn sl_conn(cb: []mut u8, g: []mut NG, fx: []mut i64, l: SxL, s: SlL) -> i64 {
+    x_place(g[..], mut fx[..], s.conn);
+    let other: i64 = x_new_label(mut g[..], mut fx[..]);
+    sx_cj(mut cb[..], mut g[..], mut fx[..], 0, 0 - 104, 5, other);
+    sx_ret_imm(mut cb[..], mut g[..], 0 - 7);
+    x_place(g[..], mut fx[..], other);
+    return x_jmp(mut cb[..], mut g[..], mut fx[..], l.map);
+}
+
+fn sl_io(cb: []mut u8, g: []mut NG, fx: []mut i64, l: SxL, s: SlL) -> i64 {
+    // send
+    let stop: i64 = x_new_label(mut g[..], mut fx[..]);
+    let top: i64 = x_new_label(mut g[..], mut fx[..]);
+    x_place(g[..], mut fx[..], s.send);
+    x_mov(mut cb[..], mut g[..], 8, 6);
+    x_mov(mut cb[..], mut g[..], 9, 2);
+    x_place(g[..], mut fx[..], top);
+    sx_tj(mut cb[..], mut g[..], mut fx[..], 9, 14, stop);
+    x_ripld(mut cb[..], mut g[..], 7, sl_at(g[..], sl_fd()));
+    x_mov(mut cb[..], mut g[..], 6, 8);
+    x_mov(mut cb[..], mut g[..], 2, 9);
+    sx_syscall(mut cb[..], mut g[..], 1);
+    sx_cj(mut cb[..], mut g[..], mut fx[..], 0, 0 - 4, 4, top);
+    sx_tj(mut cb[..], mut g[..], mut fx[..], 0, 8, s.conn);
+    x_alurr(mut cb[..], mut g[..], 1, 8, 0);
+    x_alurr(mut cb[..], mut g[..], 41, 9, 0);
+    x_jmp(mut cb[..], mut g[..], mut fx[..], top);
+    x_place(g[..], mut fx[..], stop);
+    sx_ret_imm(mut cb[..], mut g[..], 0);
+    // recv
+    let rstop: i64 = x_new_label(mut g[..], mut fx[..]);
+    let rtop: i64 = x_new_label(mut g[..], mut fx[..]);
+    let more: i64 = x_new_label(mut g[..], mut fx[..]);
+    x_place(g[..], mut fx[..], s.recv);
+    x_mov(mut cb[..], mut g[..], 8, 6);
+    x_mov(mut cb[..], mut g[..], 9, 2);
+    x_place(g[..], mut fx[..], rtop);
+    sx_tj(mut cb[..], mut g[..], mut fx[..], 9, 14, rstop);
+    x_ripld(mut cb[..], mut g[..], 7, sl_at(g[..], sl_fd()));
+    x_mov(mut cb[..], mut g[..], 6, 8);
+    x_mov(mut cb[..], mut g[..], 2, 9);
+    sx_syscall(mut cb[..], mut g[..], 0);
+    sx_cj(mut cb[..], mut g[..], mut fx[..], 0, 0 - 4, 4, rtop);
+    sx_tj(mut cb[..], mut g[..], mut fx[..], 0, 8, s.conn);
+    x_jcc(mut cb[..], mut g[..], mut fx[..], 5, more);
+    sx_ret_imm(mut cb[..], mut g[..], 0 - 7);                             // the server went away
+    x_place(g[..], mut fx[..], more);
+    x_alurr(mut cb[..], mut g[..], 1, 8, 0);
+    x_alurr(mut cb[..], mut g[..], 41, 9, 0);
+    x_jmp(mut cb[..], mut g[..], mut fx[..], rtop);
+    x_place(g[..], mut fx[..], rstop);
+    sx_ret_imm(mut cb[..], mut g[..], 0);
+    // ready
+    let again: i64 = x_new_label(mut g[..], mut fx[..]);
+    x_place(g[..], mut fx[..], s.ready);
+    x_place(g[..], mut fx[..], again);
+    x_riplea(mut cb[..], mut g[..], 10, sx_m(g[..], sx_pfd()));
+    x_ripld(mut cb[..], mut g[..], 0, sl_at(g[..], sl_fd()));
+    x_stw(mut cb[..], mut g[..], 4, 10, 0, 0);
+    sl_put(mut cb[..], mut g[..], 2, 10, 4, 1);                           // POLLIN
+    sl_put(mut cb[..], mut g[..], 2, 10, 6, 0);
+    x_mov(mut cb[..], mut g[..], 7, 10);
+    x_imm(mut cb[..], mut g[..], 6, 1);
+    x_imm(mut cb[..], mut g[..], 2, 0);
+    sx_syscall(mut cb[..], mut g[..], 7);
+    sx_cj(mut cb[..], mut g[..], mut fx[..], 0, 0 - 4, 4, again);
+    sx_tj(mut cb[..], mut g[..], mut fx[..], 0, 8, s.conn);
+    return x_ret(mut cb[..], mut g[..]);
+}
+
+// rax = the value of `name` in the environment, or 0.
+fn sl_getenv(cb: []mut u8, g: []mut NG, fx: []mut i64, label: i64, name: []u8) -> i64 {
+    let top: i64 = x_new_label(mut g[..], mut fx[..]);
+    let next: i64 = x_new_label(mut g[..], mut fx[..]);
+    let none: i64 = x_new_label(mut g[..], mut fx[..]);
+    x_place(g[..], mut fx[..], label);
+    x_ripld(mut cb[..], mut g[..], 8, sl_at(g[..], sl_env()));
+    x_place(g[..], mut fx[..], top);
+    x_ld(mut cb[..], mut g[..], 9, 8, 0);
+    sx_tj(mut cb[..], mut g[..], mut fx[..], 9, 4, none);
+    let mut k: i64 = 0;
+    while k < len(name) {
+        x_ldw(mut cb[..], mut g[..], 1, 0, 9, k);
+        sx_cj(mut cb[..], mut g[..], mut fx[..], 0, name[k] as i64, 5, next);
+        k = k + 1;
+    }
+    x_ldw(mut cb[..], mut g[..], 1, 0, 9, len(name));
+    sx_cj(mut cb[..], mut g[..], mut fx[..], 0, 61, 5, next);
+    x_lea(mut cb[..], mut g[..], 0, 9, len(name) + 1);
+    x_ret(mut cb[..], mut g[..]);
+    x_place(g[..], mut fx[..], next);
+    x_alui(mut cb[..], mut g[..], 0, 8, 8);
+    x_jmp(mut cb[..], mut g[..], mut fx[..], top);
+    x_place(g[..], mut fx[..], none);
+    return sx_ret_imm(mut cb[..], mut g[..], 0);
+}
+
+// Connects to `:N[.S]`: the socket file, then the abstract socket of that name (a server may have
+// only the one, as under WSL 2, where the directory is read-only). No DISPLAY, a remote form or no
+// server there is UNSUPPORTED.
+fn sl_dial(cb: []mut u8, g: []mut NG, fx: []mut i64, l: SxL, s: SlL) -> i64 {
+    let unsup: i64 = x_new_label(mut g[..], mut fx[..]);
+    let top: i64 = x_new_label(mut g[..], mut fx[..]);
+    let end: i64 = x_new_label(mut g[..], mut fx[..]);
+    let digit: i64 = x_new_label(mut g[..], mut fx[..]);
+    let conn: i64 = x_new_label(mut g[..], mut fx[..]);
+    let ok: i64 = x_new_label(mut g[..], mut fx[..]);
+    let verified: i64 = x_new_label(mut g[..], mut fx[..]);
+    let denied: i64 = x_new_label(mut g[..], mut fx[..]);
+    let refused: i64 = x_new_label(mut g[..], mut fx[..]);
+    let lastly: i64 = x_new_label(mut g[..], mut fx[..]);
+    x_place(g[..], mut fx[..], s.dial);
+    x_imm(mut cb[..], mut g[..], 12, 0);                                 // r12: the abstract name was tried
+    x_call(mut cb[..], mut g[..], mut fx[..], s.disp);
+    sx_tj(mut cb[..], mut g[..], mut fx[..], 0, 4, unsup);
+    x_mov(mut cb[..], mut g[..], 9, 0);
+    x_ldw(mut cb[..], mut g[..], 1, 0, 9, 0);
+    sx_cj(mut cb[..], mut g[..], mut fx[..], 0, 58, 5, unsup);                        // ':'
+    x_alui(mut cb[..], mut g[..], 0, 9, 1);
+    x_ripst(mut cb[..], mut g[..], sl_at(g[..], sl_num()), 9);
+    x_imm(mut cb[..], mut g[..], 10, 0);
+    x_place(g[..], mut fx[..], top);
+    x_mov(mut cb[..], mut g[..], 8, 9);
+    x_alurr(mut cb[..], mut g[..], 1, 8, 10);
+    x_ldw(mut cb[..], mut g[..], 1, 0, 8, 0);
+    sx_tj(mut cb[..], mut g[..], mut fx[..], 0, 4, end);
+    sx_cj(mut cb[..], mut g[..], mut fx[..], 0, 46, 4, end);                          // '.'
+    sx_cj(mut cb[..], mut g[..], mut fx[..], 0, 48, 2, unsup);
+    sx_cj(mut cb[..], mut g[..], mut fx[..], 0, 57, 7, unsup);
+    x_place(g[..], mut fx[..], digit);
+    x_alui(mut cb[..], mut g[..], 0, 10, 1);
+    sx_cj(mut cb[..], mut g[..], mut fx[..], 10, 10, 15, unsup);
+    x_jmp(mut cb[..], mut g[..], mut fx[..], top);
+    x_place(g[..], mut fx[..], end);
+    sx_tj(mut cb[..], mut g[..], mut fx[..], 10, 4, unsup);
+    // `:N.S`: after the `.`, one or more digits and nothing else (B8-CORE §4.9.4; W5, D-22).
+    // rax is the byte that ended N (0 or '.'), r8 its address.
+    let screen: i64 = x_new_label(mut g[..], mut fx[..]);
+    let named: i64 = x_new_label(mut g[..], mut fx[..]);
+    sx_tj(mut cb[..], mut g[..], mut fx[..], 0, 4, named);
+    x_mov(mut cb[..], mut g[..], 11, 8);
+    x_alui(mut cb[..], mut g[..], 0, 11, 1);
+    x_ldw(mut cb[..], mut g[..], 1, 0, 11, 0);
+    sx_cj(mut cb[..], mut g[..], mut fx[..], 0, 48, 2, unsup);
+    sx_cj(mut cb[..], mut g[..], mut fx[..], 0, 57, 7, unsup);
+    x_place(g[..], mut fx[..], screen);
+    x_alui(mut cb[..], mut g[..], 0, 11, 1);
+    x_ldw(mut cb[..], mut g[..], 1, 0, 11, 0);
+    sx_tj(mut cb[..], mut g[..], mut fx[..], 0, 4, named);
+    sx_cj(mut cb[..], mut g[..], mut fx[..], 0, 48, 2, unsup);
+    sx_cj(mut cb[..], mut g[..], mut fx[..], 0, 57, 7, unsup);
+    x_jmp(mut cb[..], mut g[..], mut fx[..], screen);
+    x_place(g[..], mut fx[..], named);
+    x_ripst(mut cb[..], mut g[..], sl_at(g[..], sl_numlen()), 10);
+    x_riplea(mut cb[..], mut g[..], 8, sl_p(g[..], sl_addr()));
+    sl_put(mut cb[..], mut g[..], 2, 8, 0, 1);                            // AF_UNIX
+    sl_bytes(mut cb[..], mut g[..], 8, 2, "/tmp/.X11-unix/X");
+    x_lea(mut cb[..], mut g[..], 7, 8, 18);
+    x_mov(mut cb[..], mut g[..], 6, 9);
+    x_mov(mut cb[..], mut g[..], 1, 10);
+    x_rep_movsb(mut cb[..], mut g[..]);
+    x_imm(mut cb[..], mut g[..], 0, 0);
+    x_stw(mut cb[..], mut g[..], 1, 7, 0, 0);
+    x_alui(mut cb[..], mut g[..], 0, 10, 19);                             // the address's length
+    x_imm(mut cb[..], mut g[..], 7, 1);
+    x_imm(mut cb[..], mut g[..], 6, 1);                                   // SOCK_STREAM
+    x_imm(mut cb[..], mut g[..], 2, 0);
+    sx_syscall(mut cb[..], mut g[..], 41);
+    sx_tj(mut cb[..], mut g[..], mut fx[..], 0, 8, l.map);
+    x_ripst(mut cb[..], mut g[..], sl_at(g[..], sl_fd()), 0);
+    x_place(g[..], mut fx[..], conn);
+    x_ripld(mut cb[..], mut g[..], 7, sl_at(g[..], sl_fd()));
+    x_riplea(mut cb[..], mut g[..], 6, sl_p(g[..], sl_addr()));
+    x_mov(mut cb[..], mut g[..], 2, 10);
+    sx_syscall(mut cb[..], mut g[..], 42);
+    sx_cj(mut cb[..], mut g[..], mut fx[..], 0, 0 - 4, 4, conn);
+    sx_tj(mut cb[..], mut g[..], mut fx[..], 0, 9, ok);
+    sx_tj(mut cb[..], mut g[..], mut fx[..], 12, 5, lastly);
+    sx_cj(mut cb[..], mut g[..], mut fx[..], 0, 0 - 2, 4, refused);
+    sx_cj(mut cb[..], mut g[..], mut fx[..], 0, 0 - 111, 5, lastly);
+    x_place(g[..], mut fx[..], refused);
+    x_imm(mut cb[..], mut g[..], 12, 1);
+    x_riplea(mut cb[..], mut g[..], 8, sl_p(g[..], sl_addr()));
+    sl_put(mut cb[..], mut g[..], 1, 8, 2, 0);
+    sl_bytes(mut cb[..], mut g[..], 8, 3, "/tmp/.X11-unix/X");
+    x_lea(mut cb[..], mut g[..], 7, 8, 19);
+    x_mov(mut cb[..], mut g[..], 6, 9);
+    x_mov(mut cb[..], mut g[..], 1, 10);
+    x_alui(mut cb[..], mut g[..], 5, 1, 19);                             // the same length: a leading 0 for the final one
+    x_rep_movsb(mut cb[..], mut g[..]);
+    x_jmp(mut cb[..], mut g[..], mut fx[..], conn);
+    x_place(g[..], mut fx[..], lastly);
+    x_mov(mut cb[..], mut g[..], 10, 0);
+    x_ripld(mut cb[..], mut g[..], 7, sl_at(g[..], sl_fd()));
+    sx_syscall(mut cb[..], mut g[..], 3);
+    x_mov(mut cb[..], mut g[..], 0, 10);
+    sx_cj(mut cb[..], mut g[..], mut fx[..], 0, 0 - 2, 4, unsup);                     // ENOENT
+    sx_cj(mut cb[..], mut g[..], mut fx[..], 0, 0 - 111, 4, unsup);                   // ECONNREFUSED
+    x_jmp(mut cb[..], mut g[..], mut fx[..], l.map);
+    x_place(g[..], mut fx[..], ok);
+    // r12 is set only when the pathname connect failed and the abstract name was tried.
+    sx_tj(mut cb[..], mut g[..], mut fx[..], 12, 4, verified);
+    // Linux SO_PEERCRED (SOL_SOCKET=1, option=17) returns pid, uid, gid as 3 u32s.
+    // Reuse the connected address scratch space; the Xauthority cookie is not read yet.
+    x_riplea(mut cb[..], mut g[..], 10, sl_p(g[..], sl_addr()));
+    x_riplea(mut cb[..], mut g[..], 8, sl_p(g[..], sl_addr() + 16));
+    x_imm(mut cb[..], mut g[..], 0, 12);
+    x_stw(mut cb[..], mut g[..], 4, 8, 0, 0);                            // socklen_t = sizeof(struct ucred)
+    x_ripld(mut cb[..], mut g[..], 7, sl_at(g[..], sl_fd()));
+    x_imm(mut cb[..], mut g[..], 6, 1);                                  // SOL_SOCKET
+    x_imm(mut cb[..], mut g[..], 2, 17);                                 // SO_PEERCRED
+    sx_syscall(mut cb[..], mut g[..], 55);                                // getsockopt
+    sx_tj(mut cb[..], mut g[..], mut fx[..], 0, 8, denied);
+    x_riplea(mut cb[..], mut g[..], 8, sl_p(g[..], sl_addr() + 16));
+    x_ldw(mut cb[..], mut g[..], 4, 0, 8, 0);
+    sx_cj(mut cb[..], mut g[..], mut fx[..], 0, 12, 5, denied);           // exact credential size
+    x_riplea(mut cb[..], mut g[..], 10, sl_p(g[..], sl_addr()));
+    x_ldw(mut cb[..], mut g[..], 4, 13, 10, 0);
+    sx_tj(mut cb[..], mut g[..], mut fx[..], 13, 4, denied);             // kernel peer PID must be present
+    x_ldw(mut cb[..], mut g[..], 4, 13, 10, 4);                           // peer UID
+    sx_syscall(mut cb[..], mut g[..], 107);                               // geteuid
+    x_alurr(mut cb[..], mut g[..], 57, 0, 13);
+    x_jcc(mut cb[..], mut g[..], mut fx[..], 5, denied);                 // different UID: DENIED
+    x_place(g[..], mut fx[..], verified);
+    x_imm(mut cb[..], mut g[..], 0, 0);
+    x_ripst(mut cb[..], mut g[..], sl_at(g[..], sl_hascookie()), 0);
+    x_ret(mut cb[..], mut g[..]);
+    x_place(g[..], mut fx[..], denied);
+    x_ripld(mut cb[..], mut g[..], 7, sl_at(g[..], sl_fd()));
+    sx_syscall(mut cb[..], mut g[..], 3);                                 // close before returning
+    x_imm(mut cb[..], mut g[..], 0, 0 - 2);
+    x_ret(mut cb[..], mut g[..]);                                        // DENIED, before X11 setup
+    x_place(g[..], mut fx[..], unsup);
+    return sx_ret_imm(mut cb[..], mut g[..], 0 - 8);
+}
+
+// A field of an authority file (big-endian length, bytes) at r8: rsi its offset, rax its length.
+fn sl_field(cb: []mut u8, g: []mut NG, fx: []mut i64, end: i64) -> i64 {
+    x_lea(mut cb[..], mut g[..], 0, 8, 2);
+    x_alurr(mut cb[..], mut g[..], 57, 0, 9);
+    x_jcc(mut cb[..], mut g[..], mut fx[..], 7, end);
+    x_mov(mut cb[..], mut g[..], 11, 10);
+    x_alurr(mut cb[..], mut g[..], 1, 11, 8);
+    x_ldw(mut cb[..], mut g[..], 1, 0, 11, 0);
+    x_imuli(mut cb[..], mut g[..], 0, 0, 256);
+    x_ldw(mut cb[..], mut g[..], 1, 6, 11, 1);
+    x_alurr(mut cb[..], mut g[..], 1, 0, 6);
+    x_lea(mut cb[..], mut g[..], 6, 8, 2);
+    x_lea(mut cb[..], mut g[..], 8, 6, 0);
+    x_alurr(mut cb[..], mut g[..], 1, 8, 0);
+    x_alurr(mut cb[..], mut g[..], 57, 8, 9);
+    return x_jcc(mut cb[..], mut g[..], mut fx[..], 7, end);
+}
+
+// The cookie from $XAUTHORITY or $HOME/.Xauthority: the first MIT-MAGIC-COOKIE-1 of a local or wild
+// entry for this display number. No file or no entry: the connection tries without one. Only the
+// file's first 4 096 bytes are read; the host name in an entry is not compared (a limit, B-05).
+fn sl_readauth(cb: []mut u8, g: []mut NG, fx: []mut i64, s: SlL) -> i64 {
+    let done: i64 = x_new_label(mut g[..], mut fx[..]);
+    let usehome: i64 = x_new_label(mut g[..], mut fx[..]);
+    let copy: i64 = x_new_label(mut g[..], mut fx[..]);
+    let copied: i64 = x_new_label(mut g[..], mut fx[..]);
+    let rd: i64 = x_new_label(mut g[..], mut fx[..]);
+    let rdone: i64 = x_new_label(mut g[..], mut fx[..]);
+    let entry: i64 = x_new_label(mut g[..], mut fx[..]);
+    let famok: i64 = x_new_label(mut g[..], mut fx[..]);
+    let numtop: i64 = x_new_label(mut g[..], mut fx[..]);
+    let numok: i64 = x_new_label(mut g[..], mut fx[..]);
+    let numbad: i64 = x_new_label(mut g[..], mut fx[..]);
+    let namebad: i64 = x_new_label(mut g[..], mut fx[..]);
+    let named: i64 = x_new_label(mut g[..], mut fx[..]);
+    x_place(g[..], mut fx[..], s.readauth);
+    x_imm(mut cb[..], mut g[..], 12, 0);                                  // r12: from $HOME
+    x_call(mut cb[..], mut g[..], mut fx[..], s.auth);
+    sx_tj(mut cb[..], mut g[..], mut fx[..], 0, 5, copied);
+    x_call(mut cb[..], mut g[..], mut fx[..], s.home);
+    sx_tj(mut cb[..], mut g[..], mut fx[..], 0, 4, done);
+    x_imm(mut cb[..], mut g[..], 12, 1);
+    x_place(g[..], mut fx[..], copied);
+    x_mov(mut cb[..], mut g[..], 8, 0);
+    x_riplea(mut cb[..], mut g[..], 9, sl_p(g[..], sl_authp()));
+    x_imm(mut cb[..], mut g[..], 10, 0);
+    x_place(g[..], mut fx[..], copy);
+    x_ldw(mut cb[..], mut g[..], 1, 0, 8, 0);
+    sx_tj(mut cb[..], mut g[..], mut fx[..], 0, 4, usehome);
+    x_stw(mut cb[..], mut g[..], 1, 9, 0, 0);
+    x_alui(mut cb[..], mut g[..], 0, 8, 1);
+    x_alui(mut cb[..], mut g[..], 0, 9, 1);
+    x_alui(mut cb[..], mut g[..], 0, 10, 1);
+    sx_cj(mut cb[..], mut g[..], mut fx[..], 10, 2300, 13, done);
+    x_jmp(mut cb[..], mut g[..], mut fx[..], copy);
+    x_place(g[..], mut fx[..], usehome);
+    let term: i64 = x_new_label(mut g[..], mut fx[..]);
+    sx_tj(mut cb[..], mut g[..], mut fx[..], 12, 4, term);
+    sl_bytes(mut cb[..], mut g[..], 9, 0, "/.Xauthority");
+    x_alui(mut cb[..], mut g[..], 0, 9, 12);
+    x_place(g[..], mut fx[..], term);
+    sl_put(mut cb[..], mut g[..], 1, 9, 0, 0);
+    x_riplea(mut cb[..], mut g[..], 7, sl_p(g[..], sl_authp()));
+    x_imm(mut cb[..], mut g[..], 6, 0);
+    x_imm(mut cb[..], mut g[..], 2, 0);
+    sx_syscall(mut cb[..], mut g[..], 2);
+    sx_tj(mut cb[..], mut g[..], mut fx[..], 0, 8, done);
+    x_mov(mut cb[..], mut g[..], 10, 0);
+    x_imm(mut cb[..], mut g[..], 9, 0);
+    x_place(g[..], mut fx[..], rd);
+    x_mov(mut cb[..], mut g[..], 7, 10);
+    x_riplea(mut cb[..], mut g[..], 6, sl_p(g[..], sl_buf()));
+    x_alurr(mut cb[..], mut g[..], 1, 6, 9);
+    x_imm(mut cb[..], mut g[..], 2, 4096);
+    x_alurr(mut cb[..], mut g[..], 41, 2, 9);
+    sx_syscall(mut cb[..], mut g[..], 0);
+    sx_tj(mut cb[..], mut g[..], mut fx[..], 0, 14, rdone);
+    x_alurr(mut cb[..], mut g[..], 1, 9, 0);
+    sx_cj(mut cb[..], mut g[..], mut fx[..], 9, 4096, 12, rd);
+    x_place(g[..], mut fx[..], rdone);
+    x_mov(mut cb[..], mut g[..], 7, 10);
+    sx_syscall(mut cb[..], mut g[..], 3);
+    x_riplea(mut cb[..], mut g[..], 10, sl_p(g[..], sl_buf()));
+    x_imm(mut cb[..], mut g[..], 8, 0);
+    x_place(g[..], mut fx[..], entry);
+    // r8 the cursor, r9 the size, r10 the file, r12 this entry is still a candidate.
+    x_imm(mut cb[..], mut g[..], 12, 0);
+    x_lea(mut cb[..], mut g[..], 0, 8, 2);
+    x_alurr(mut cb[..], mut g[..], 57, 0, 9);
+    x_jcc(mut cb[..], mut g[..], mut fx[..], 7, done);
+    x_mov(mut cb[..], mut g[..], 11, 10);
+    x_alurr(mut cb[..], mut g[..], 1, 11, 8);
+    x_ldw(mut cb[..], mut g[..], 1, 0, 11, 0);
+    x_imuli(mut cb[..], mut g[..], 0, 0, 256);
+    x_ldw(mut cb[..], mut g[..], 1, 6, 11, 1);
+    x_alurr(mut cb[..], mut g[..], 1, 0, 6);
+    x_alui(mut cb[..], mut g[..], 0, 8, 2);
+    let famskip: i64 = x_new_label(mut g[..], mut fx[..]);
+    sx_cj(mut cb[..], mut g[..], mut fx[..], 0, 256, 4, famok);                       // FamilyLocal
+    sx_cj(mut cb[..], mut g[..], mut fx[..], 0, 65535, 5, famskip);                   // FamilyWild
+    x_place(g[..], mut fx[..], famok);
+    x_imm(mut cb[..], mut g[..], 12, 1);
+    x_place(g[..], mut fx[..], famskip);
+    sl_field(mut cb[..], mut g[..], mut fx[..], done);                                // the address
+    sl_field(mut cb[..], mut g[..], mut fx[..], done);                                // the display number
+    sx_tj(mut cb[..], mut g[..], mut fx[..], 0, 4, numok);
+    x_ripld(mut cb[..], mut g[..], 1, sl_at(g[..], sl_numlen()));
+    x_alurr(mut cb[..], mut g[..], 57, 0, 1);
+    x_jcc(mut cb[..], mut g[..], mut fx[..], 5, numbad);
+    x_ripld(mut cb[..], mut g[..], 13, sl_at(g[..], sl_num()));
+    x_alurr(mut cb[..], mut g[..], 1, 6, 10);
+    x_place(g[..], mut fx[..], numtop);
+    sx_tj(mut cb[..], mut g[..], mut fx[..], 1, 4, numok);
+    x_ldw(mut cb[..], mut g[..], 1, 0, 6, 0);
+    x_ldw(mut cb[..], mut g[..], 1, 2, 13, 0);
+    x_alurr(mut cb[..], mut g[..], 57, 0, 2);
+    x_jcc(mut cb[..], mut g[..], mut fx[..], 5, numbad);
+    x_alui(mut cb[..], mut g[..], 0, 6, 1);
+    x_alui(mut cb[..], mut g[..], 0, 13, 1);
+    x_alui(mut cb[..], mut g[..], 5, 1, 1);
+    x_jmp(mut cb[..], mut g[..], mut fx[..], numtop);
+    x_place(g[..], mut fx[..], numbad);
+    x_imm(mut cb[..], mut g[..], 12, 0);
+    x_place(g[..], mut fx[..], numok);
+    sl_field(mut cb[..], mut g[..], mut fx[..], done);                                // the protocol's name
+    sx_cj(mut cb[..], mut g[..], mut fx[..], 0, 18, 5, namebad);
+    x_mov(mut cb[..], mut g[..], 11, 10);
+    x_alurr(mut cb[..], mut g[..], 1, 11, 6);
+    sl_is_cookie(mut cb[..], mut g[..], mut fx[..], namebad);
+    x_jmp(mut cb[..], mut g[..], mut fx[..], named);
+    x_place(g[..], mut fx[..], namebad);
+    x_imm(mut cb[..], mut g[..], 12, 0);
+    x_place(g[..], mut fx[..], named);
+    sl_field(mut cb[..], mut g[..], mut fx[..], done);                                // the data
+    sx_tj(mut cb[..], mut g[..], mut fx[..], 12, 4, entry);
+    sx_cj(mut cb[..], mut g[..], mut fx[..], 0, 16, 5, entry);
+    x_mov(mut cb[..], mut g[..], 11, 10);
+    x_alurr(mut cb[..], mut g[..], 1, 11, 6);
+    x_ld(mut cb[..], mut g[..], 0, 11, 0);
+    x_ripst(mut cb[..], mut g[..], sl_at(g[..], sl_cookie()), 0);
+    x_ld(mut cb[..], mut g[..], 0, 11, 8);
+    x_ripst(mut cb[..], mut g[..], sl_at(g[..], sl_cookie() + 8), 0);
+    x_imm(mut cb[..], mut g[..], 0, 1);
+    x_ripst(mut cb[..], mut g[..], sl_at(g[..], sl_hascookie()), 0);
+    x_place(g[..], mut fx[..], done);
+    return x_ret(mut cb[..], mut g[..]);
+}
+
+// The 18 bytes at r11 are the protocol's name, else to `bad`.
+fn sl_is_cookie(cb: []mut u8, g: []mut NG, fx: []mut i64, bad: i64) -> i64 {
+    return sl_same(mut cb[..], mut g[..], mut fx[..], "MIT-MAGIC-COOKIE-1", bad);
+}
+
+fn sl_same(cb: []mut u8, g: []mut NG, fx: []mut i64, name: []u8, bad: i64) -> i64 {
+    let mut k: i64 = 0;
+    while k < len(name) {
+        x_ldw(mut cb[..], mut g[..], 1, 0, 11, k);
+        sx_cj(mut cb[..], mut g[..], mut fx[..], 0, name[k] as i64, 5, bad);
+        k = k + 1;
+    }
+    return 0;
+}
+
+// The connection setup; keeps what the rest needs. Refused: DENIED (ADR-0028 §4.7). A server this
+// runtime cannot draw on (not LSB-first, root depth not 24, no 32-bit pixel format): UNSUPPORTED.
+fn sl_setup(cb: []mut u8, g: []mut NG, fx: []mut i64, s: SlL) -> i64 {
+    let bail: i64 = x_new_label(mut g[..], mut fx[..]);
+    let noauth: i64 = x_new_label(mut g[..], mut fx[..]);
+    let sent: i64 = x_new_label(mut g[..], mut fx[..]);
+    let denied: i64 = x_new_label(mut g[..], mut fx[..]);
+    let unsup: i64 = x_new_label(mut g[..], mut fx[..]);
+    let capped: i64 = x_new_label(mut g[..], mut fx[..]);
+    let drain: i64 = x_new_label(mut g[..], mut fx[..]);
+    let drained: i64 = x_new_label(mut g[..], mut fx[..]);
+    let part: i64 = x_new_label(mut g[..], mut fx[..]);
+    let ftop: i64 = x_new_label(mut g[..], mut fx[..]);
+    let fnext: i64 = x_new_label(mut g[..], mut fx[..]);
+    let fdone: i64 = x_new_label(mut g[..], mut fx[..]);
+    let limit: i64 = x_new_label(mut g[..], mut fx[..]);
+    x_place(g[..], mut fx[..], s.setup);
+    x_riplea(mut cb[..], mut g[..], 10, sl_p(g[..], sl_req()));
+    sl_put(mut cb[..], mut g[..], 2, 10, 0, 108);                         // 'l': little-endian
+    sl_put(mut cb[..], mut g[..], 2, 10, 2, 11);
+    sl_put(mut cb[..], mut g[..], 2, 10, 4, 0);
+    sl_put(mut cb[..], mut g[..], 2, 10, 6, 0);
+    sl_put(mut cb[..], mut g[..], 2, 10, 8, 0);
+    sl_put(mut cb[..], mut g[..], 2, 10, 10, 0);
+    x_ripld(mut cb[..], mut g[..], 0, sl_at(g[..], sl_hascookie()));
+    sx_tj(mut cb[..], mut g[..], mut fx[..], 0, 4, noauth);
+    sl_put(mut cb[..], mut g[..], 2, 10, 6, 18);
+    sl_put(mut cb[..], mut g[..], 2, 10, 8, 16);
+    sl_bytes(mut cb[..], mut g[..], 10, 12, "MIT-MAGIC-COOKIE-1");
+    sl_put(mut cb[..], mut g[..], 2, 10, 30, 0);
+    x_ripld(mut cb[..], mut g[..], 0, sl_at(g[..], sl_cookie()));
+    x_st(mut cb[..], mut g[..], 10, 32, 0);
+    x_ripld(mut cb[..], mut g[..], 0, sl_at(g[..], sl_cookie() + 8));
+    x_st(mut cb[..], mut g[..], 10, 40, 0);
+    sl_xfer(mut cb[..], mut g[..], mut fx[..], s.send, sl_req(), 48, bail);
+    x_jmp(mut cb[..], mut g[..], mut fx[..], sent);
+    x_place(g[..], mut fx[..], noauth);
+    sl_xfer(mut cb[..], mut g[..], mut fx[..], s.send, sl_req(), 12, bail);
+    x_place(g[..], mut fx[..], sent);
+    sl_xfer(mut cb[..], mut g[..], mut fx[..], s.recv, sl_req(), 8, bail);
+    x_riplea(mut cb[..], mut g[..], 10, sl_p(g[..], sl_req()));
+    x_ldw(mut cb[..], mut g[..], 1, 0, 10, 0);
+    sx_cj(mut cb[..], mut g[..], mut fx[..], 0, 1, 5, denied);                        // 0 Failed, 2 Authenticate
+    x_ldw(mut cb[..], mut g[..], 2, 13, 10, 6);
+    x_imuli(mut cb[..], mut g[..], 13, 13, 4);                            // r13 the rest of the reply
+    x_mov(mut cb[..], mut g[..], 12, 13);
+    sx_cj(mut cb[..], mut g[..], mut fx[..], 12, 4096, 14, capped);
+    x_imm(mut cb[..], mut g[..], 12, 4096);
+    x_place(g[..], mut fx[..], capped);
+    x_riplea(mut cb[..], mut g[..], 6, sl_p(g[..], sl_buf()));
+    x_mov(mut cb[..], mut g[..], 2, 12);
+    x_call(mut cb[..], mut g[..], mut fx[..], s.recv);
+    sx_tj(mut cb[..], mut g[..], mut fx[..], 0, 8, bail);
+    x_alurr(mut cb[..], mut g[..], 41, 13, 12);
+    x_place(g[..], mut fx[..], drain);
+    sx_tj(mut cb[..], mut g[..], mut fx[..], 13, 14, drained);
+    x_imm(mut cb[..], mut g[..], 2, 1024);
+    sx_cj(mut cb[..], mut g[..], mut fx[..], 13, 1024, 13, part);
+    x_mov(mut cb[..], mut g[..], 2, 13);
+    x_place(g[..], mut fx[..], part);
+    x_alurr(mut cb[..], mut g[..], 41, 13, 2);
+    x_riplea(mut cb[..], mut g[..], 6, sl_p(g[..], sl_req()));
+    x_call(mut cb[..], mut g[..], mut fx[..], s.recv);
+    sx_tj(mut cb[..], mut g[..], mut fx[..], 0, 8, bail);
+    x_jmp(mut cb[..], mut g[..], mut fx[..], drain);
+    x_place(g[..], mut fx[..], drained);
+    // Offsets are the protocol's minus the 8 bytes read first. r12 the bytes held.
+    x_riplea(mut cb[..], mut g[..], 10, sl_p(g[..], sl_buf()));
+    x_ldw(mut cb[..], mut g[..], 1, 0, 10, 22);
+    sx_tj(mut cb[..], mut g[..], mut fx[..], 0, 5, unsup);                            // image byte order: LSBFirst is 0
+    x_ldw(mut cb[..], mut g[..], 2, 9, 10, 16);                           // the vendor string's length, padded
+    x_alui(mut cb[..], mut g[..], 0, 9, 35);
+    x_alui(mut cb[..], mut g[..], 4, 9, 0 - 4);                           // r9: the first pixmap format
+    x_ldw(mut cb[..], mut g[..], 1, 14, 10, 21);                          // r14: how many
+    x_mov(mut cb[..], mut g[..], 0, 14);
+    x_imuli(mut cb[..], mut g[..], 0, 0, 8);
+    x_alurr(mut cb[..], mut g[..], 1, 0, 9);
+    x_lea(mut cb[..], mut g[..], 1, 0, 40);
+    x_alurr(mut cb[..], mut g[..], 57, 1, 12);
+    x_jcc(mut cb[..], mut g[..], mut fx[..], 7, unsup);                               // the screen must be in the 4 096 bytes
+    x_mov(mut cb[..], mut g[..], 11, 10);
+    x_alurr(mut cb[..], mut g[..], 1, 11, 0);                             // r11: the first screen
+    x_imm(mut cb[..], mut g[..], 15, 0);                                  // r15: a 24-in-32 format was found
+    x_mov(mut cb[..], mut g[..], 8, 10);
+    x_alurr(mut cb[..], mut g[..], 1, 8, 9);
+    x_place(g[..], mut fx[..], ftop);
+    sx_tj(mut cb[..], mut g[..], mut fx[..], 14, 4, fdone);
+    x_ldw(mut cb[..], mut g[..], 1, 0, 8, 0);
+    sx_cj(mut cb[..], mut g[..], mut fx[..], 0, 24, 5, fnext);
+    x_ldw(mut cb[..], mut g[..], 1, 0, 8, 1);
+    sx_cj(mut cb[..], mut g[..], mut fx[..], 0, 32, 5, fnext);
+    x_imm(mut cb[..], mut g[..], 15, 1);
+    x_place(g[..], mut fx[..], fnext);
+    x_alui(mut cb[..], mut g[..], 0, 8, 8);
+    x_alui(mut cb[..], mut g[..], 5, 14, 1);
+    x_jmp(mut cb[..], mut g[..], mut fx[..], ftop);
+    x_place(g[..], mut fx[..], fdone);
+    sx_tj(mut cb[..], mut g[..], mut fx[..], 15, 4, unsup);
+    x_ldw(mut cb[..], mut g[..], 1, 0, 11, 38);
+    sx_cj(mut cb[..], mut g[..], mut fx[..], 0, 24, 5, unsup);                        // root depth
+    x_ldw(mut cb[..], mut g[..], 4, 0, 11, 0);
+    x_ripst(mut cb[..], mut g[..], sl_at(g[..], sl_root()), 0);
+    x_ldw(mut cb[..], mut g[..], 1, 0, 10, 26);
+    x_ripst(mut cb[..], mut g[..], sl_at(g[..], sl_kmin()), 0);
+    x_ldw(mut cb[..], mut g[..], 1, 0, 10, 27);
+    x_ripst(mut cb[..], mut g[..], sl_at(g[..], sl_kmax()), 0);
+    // Resource ids: base | n << (the mask's lowest bit).
+    x_ldw(mut cb[..], mut g[..], 4, 12, 10, 4);
+    x_ldw(mut cb[..], mut g[..], 4, 13, 10, 8);
+    x_mov(mut cb[..], mut g[..], 0, 13);
+    x_f7(mut cb[..], mut g[..], 3, 0);
+    x_alurr(mut cb[..], mut g[..], 33, 13, 0);                            // r13: the lowest bit
+    x_mov(mut cb[..], mut g[..], 0, 12);
+    x_alurr(mut cb[..], mut g[..], 1, 0, 13);
+    x_ripst(mut cb[..], mut g[..], sl_at(g[..], sl_wid()), 0);
+    x_alurr(mut cb[..], mut g[..], 1, 0, 13);
+    x_ripst(mut cb[..], mut g[..], sl_at(g[..], sl_pix()), 0);
+    x_alurr(mut cb[..], mut g[..], 1, 0, 13);
+    x_ripst(mut cb[..], mut g[..], sl_at(g[..], sl_gc()), 0);
+    // Rows per PutImage: (maximum request - 24 bytes) / (4 * width); none fit: LIMIT.
+    x_ldw(mut cb[..], mut g[..], 2, 0, 10, 18);
+    x_imuli(mut cb[..], mut g[..], 0, 0, 4);
+    x_alui(mut cb[..], mut g[..], 5, 0, 24);
+    x_ripld(mut cb[..], mut g[..], 1, sw_at(g[..], sw_width()));
+    x_imuli(mut cb[..], mut g[..], 1, 1, 4);
+    x_cqo(mut cb[..], mut g[..]);
+    x_f7(mut cb[..], mut g[..], 7, 1);
+    x_ripst(mut cb[..], mut g[..], sl_at(g[..], sl_rows()), 0);
+    sx_tj(mut cb[..], mut g[..], mut fx[..], 0, 14, limit);
+    sx_ret_imm(mut cb[..], mut g[..], 0);
+    x_place(g[..], mut fx[..], limit);
+    sx_ret_imm(mut cb[..], mut g[..], 0 - 5);
+    x_place(g[..], mut fx[..], denied);
+    sx_ret_imm(mut cb[..], mut g[..], 0 - 2);
+    x_place(g[..], mut fx[..], unsup);
+    sx_ret_imm(mut cb[..], mut g[..], 0 - 8);
+    x_place(g[..], mut fx[..], bail);
+    return x_ret(mut cb[..], mut g[..]);
+}
+
+// InternAtom(name) -> the area at dest. A failure leaves rax < 0, to `bail`.
+fn sl_intern(cb: []mut u8, g: []mut NG, fx: []mut i64, s: SlL, name: []u8, dest: i64, bail: i64) -> i64 {
+    let n: i64 = (len(name) + 3) / 4 * 4;
+    let ok: i64 = x_new_label(mut g[..], mut fx[..]);
+    x_riplea(mut cb[..], mut g[..], 10, sl_p(g[..], sl_req()));
+    sl_put(mut cb[..], mut g[..], 1, 10, 0, 16);
+    sl_put(mut cb[..], mut g[..], 1, 10, 1, 0);
+    sl_put(mut cb[..], mut g[..], 2, 10, 2, 2 + n / 4);
+    sl_put(mut cb[..], mut g[..], 2, 10, 4, len(name));
+    sl_put(mut cb[..], mut g[..], 2, 10, 6, 0);
+    sl_put(mut cb[..], mut g[..], 4, 10, 8 + n - 4, 0);
+    sl_bytes(mut cb[..], mut g[..], 10, 8, name[..]);
+    sl_xfer(mut cb[..], mut g[..], mut fx[..], s.send, sl_req(), 8 + n, bail);
+    sl_xfer(mut cb[..], mut g[..], mut fx[..], s.recv, sl_req(), 32, bail);
+    x_riplea(mut cb[..], mut g[..], 10, sl_p(g[..], sl_req()));
+    x_ldw(mut cb[..], mut g[..], 1, 0, 10, 0);
+    sx_cj(mut cb[..], mut g[..], mut fx[..], 0, 1, 4, ok);
+    x_imm64(mut cb[..], mut g[..], 0, 0 - 9);
+    x_jmp(mut cb[..], mut g[..], mut fx[..], bail);
+    x_place(g[..], mut fx[..], ok);
+    x_ldw(mut cb[..], mut g[..], 4, 0, 10, 8);
+    return x_ripst(mut cb[..], mut g[..], sl_at(g[..], dest), 0);
+}
+
+fn sl_atoms(cb: []mut u8, g: []mut NG, fx: []mut i64, s: SlL) -> i64 {
+    let bail: i64 = x_new_label(mut g[..], mut fx[..]);
+    x_place(g[..], mut fx[..], s.atoms);
+    sl_intern(mut cb[..], mut g[..], mut fx[..], s, "WM_PROTOCOLS", sl_protocols(), bail);
+    sl_intern(mut cb[..], mut g[..], mut fx[..], s, "WM_DELETE_WINDOW", sl_delete(), bail);
+    sl_intern(mut cb[..], mut g[..], mut fx[..], s, "_NET_WM_NAME", sl_netname(), bail);
+    sl_intern(mut cb[..], mut g[..], mut fx[..], s, "UTF8_STRING", sl_utf8(), bail);
+    x_imm(mut cb[..], mut g[..], 0, 0);
+    x_place(g[..], mut fx[..], bail);
+    return x_ret(mut cb[..], mut g[..]);
+}
+
+// Keysym -> Key code (lib/sys/window.bag): the single keysyms, keysym * 1000 + code.
+fn sl_key_pair(k: i64) -> i64 {
+    match k {
+        0 => { return 32037; } 1 => { return 65293038; } 2 => { return 65307039; } 3 => { return 65289040; }
+        4 => { return 65288041; } 5 => { return 65361042; } 6 => { return 65363043; } 7 => { return 65362044; }
+        8 => { return 65364045; } 9 => { return 65505046; } 10 => { return 65506046; } 11 => { return 65507047; }
+        12 => { return 65508047; } 13 => { return 65513048; } 14 => { return 65514048; }
+        else => { return 0; }
+    }
+}
+
+fn sl_sym(cb: []mut u8, g: []mut NG, fx: []mut i64, s: SlL) -> i64 {
+    x_place(g[..], mut fx[..], s.sym);
+    let found: i64 = x_new_label(mut g[..], mut fx[..]);
+    sw_key_range(mut cb[..], mut g[..], mut fx[..], 97, 122, 96, found);              // a-z: 1-26
+    sw_key_range(mut cb[..], mut g[..], mut fx[..], 65, 90, 64, found);               // A-Z
+    sw_key_range(mut cb[..], mut g[..], mut fx[..], 48, 57, 21, found);               // 0-9: 27-36
+    sw_key_range(mut cb[..], mut g[..], mut fx[..], 65470, 65481, 65421, found);      // F1-F12: 49-60
+    let mut k: i64 = 0;
+    while sl_key_pair(k) != 0 {
+        let next: i64 = x_new_label(mut g[..], mut fx[..]);
+        sx_cj(mut cb[..], mut g[..], mut fx[..], 8, sl_key_pair(k) / 1000, 5, next);
+        x_imm(mut cb[..], mut g[..], 0, sl_key_pair(k) % 1000);
+        x_jmp(mut cb[..], mut g[..], mut fx[..], found);
+        x_place(g[..], mut fx[..], next);
+        k = k + 1;
+    }
+    x_imm(mut cb[..], mut g[..], 0, 0);
+    x_place(g[..], mut fx[..], found);
+    return x_ret(mut cb[..], mut g[..]);
+}
+
+// GetKeyboardMapping: the first keysym of each keycode gives the table.
+fn sl_keymap(cb: []mut u8, g: []mut NG, fx: []mut i64, s: SlL) -> i64 {
+    let bail: i64 = x_new_label(mut g[..], mut fx[..]);
+    let top: i64 = x_new_label(mut g[..], mut fx[..]);
+    let done: i64 = x_new_label(mut g[..], mut fx[..]);
+    let ok: i64 = x_new_label(mut g[..], mut fx[..]);
+    x_place(g[..], mut fx[..], s.keymap);
+    x_riplea(mut cb[..], mut g[..], 7, sl_at(g[..], sl_tab()));
+    x_imm(mut cb[..], mut g[..], 1, 512);
+    x_imm(mut cb[..], mut g[..], 0, 0);
+    x_rep_stosb(mut cb[..], mut g[..]);                                   // the table and the keys held
+    x_ripld(mut cb[..], mut g[..], 13, sl_at(g[..], sl_kmin()));
+    x_ripld(mut cb[..], mut g[..], 12, sl_at(g[..], sl_kmax()));
+    x_alurr(mut cb[..], mut g[..], 41, 12, 13);
+    x_alui(mut cb[..], mut g[..], 0, 12, 1);                              // r12 keycodes, r13 the next one
+    x_riplea(mut cb[..], mut g[..], 10, sl_p(g[..], sl_req()));
+    sl_put(mut cb[..], mut g[..], 1, 10, 0, 101);
+    sl_put(mut cb[..], mut g[..], 1, 10, 1, 0);
+    sl_put(mut cb[..], mut g[..], 2, 10, 2, 2);
+    x_mov(mut cb[..], mut g[..], 0, 13);
+    x_stw(mut cb[..], mut g[..], 1, 10, 4, 0);
+    x_mov(mut cb[..], mut g[..], 0, 12);
+    x_stw(mut cb[..], mut g[..], 1, 10, 5, 0);
+    sl_put(mut cb[..], mut g[..], 2, 10, 6, 0);
+    sl_xfer(mut cb[..], mut g[..], mut fx[..], s.send, sl_req(), 8, bail);
+    sl_xfer(mut cb[..], mut g[..], mut fx[..], s.recv, sl_req(), 32, bail);
+    x_riplea(mut cb[..], mut g[..], 10, sl_p(g[..], sl_req()));
+    x_ldw(mut cb[..], mut g[..], 1, 0, 10, 0);
+    sx_cj(mut cb[..], mut g[..], mut fx[..], 0, 1, 4, ok);
+    x_imm64(mut cb[..], mut g[..], 0, 0 - 9);
+    x_ret(mut cb[..], mut g[..]);
+    x_place(g[..], mut fx[..], ok);
+    x_ldw(mut cb[..], mut g[..], 1, 14, 10, 1);
+    x_imuli(mut cb[..], mut g[..], 14, 14, 4);                            // r14 the bytes per keycode
+    x_place(g[..], mut fx[..], top);
+    sx_tj(mut cb[..], mut g[..], mut fx[..], 12, 4, done);
+    x_riplea(mut cb[..], mut g[..], 6, sl_p(g[..], sl_buf()));
+    x_mov(mut cb[..], mut g[..], 2, 14);
+    x_call(mut cb[..], mut g[..], mut fx[..], s.recv);
+    sx_tj(mut cb[..], mut g[..], mut fx[..], 0, 8, bail);
+    x_riplea(mut cb[..], mut g[..], 10, sl_p(g[..], sl_buf()));
+    x_ldw(mut cb[..], mut g[..], 4, 8, 10, 0);
+    x_call(mut cb[..], mut g[..], mut fx[..], s.sym);
+    x_riplea(mut cb[..], mut g[..], 1, sl_at(g[..], sl_tab()));
+    x_alurr(mut cb[..], mut g[..], 1, 1, 13);
+    x_stw(mut cb[..], mut g[..], 1, 1, 0, 0);
+    x_alui(mut cb[..], mut g[..], 0, 13, 1);
+    x_alui(mut cb[..], mut g[..], 5, 12, 1);
+    x_jmp(mut cb[..], mut g[..], mut fx[..], top);
+    x_place(g[..], mut fx[..], done);
+    x_imm(mut cb[..], mut g[..], 0, 0);
+    x_place(g[..], mut fx[..], bail);
+    return x_ret(mut cb[..], mut g[..]);
+}
+
+// ChangeProperty(window, r14 = property, UTF8_STRING, the title).
+fn sl_title_prop(cb: []mut u8, g: []mut NG, fx: []mut i64, s: SlL) -> i64 {
+    let bail: i64 = x_new_label(mut g[..], mut fx[..]);
+    let empty: i64 = x_new_label(mut g[..], mut fx[..]);
+    x_place(g[..], mut fx[..], s.title);
+    x_ripld(mut cb[..], mut g[..], 12, sl_at(g[..], sl_titlelen()));
+    x_riplea(mut cb[..], mut g[..], 10, sl_p(g[..], sl_req()));
+    sl_put(mut cb[..], mut g[..], 1, 10, 0, 18);
+    sl_put(mut cb[..], mut g[..], 1, 10, 1, 0);
+    x_lea(mut cb[..], mut g[..], 0, 12, 3);
+    x_cqo(mut cb[..], mut g[..]);
+    x_imm(mut cb[..], mut g[..], 1, 4);
+    x_f7(mut cb[..], mut g[..], 7, 1);
+    x_mov(mut cb[..], mut g[..], 13, 0);                                  // r13 the title's words
+    x_alui(mut cb[..], mut g[..], 0, 0, 6);
+    x_stw(mut cb[..], mut g[..], 2, 10, 2, 0);
+    sl_copy(mut cb[..], mut g[..], 4, 10, 4, sl_wid());
+    x_mov(mut cb[..], mut g[..], 0, 14);
+    x_stw(mut cb[..], mut g[..], 4, 10, 8, 0);
+    sl_copy(mut cb[..], mut g[..], 4, 10, 12, sl_utf8());
+    sl_put(mut cb[..], mut g[..], 4, 10, 16, 8);                          // format 8
+    x_mov(mut cb[..], mut g[..], 0, 12);
+    x_stw(mut cb[..], mut g[..], 4, 10, 20, 0);
+    sl_put(mut cb[..], mut g[..], 4, 10, 24, 0);                          // the padding
+    sl_xfer(mut cb[..], mut g[..], mut fx[..], s.send, sl_req(), 24, bail);
+    sx_tj(mut cb[..], mut g[..], mut fx[..], 12, 4, empty);
+    x_ripld(mut cb[..], mut g[..], 6, sl_at(g[..], sl_title()));
+    x_mov(mut cb[..], mut g[..], 2, 12);
+    x_call(mut cb[..], mut g[..], mut fx[..], s.send);
+    sx_tj(mut cb[..], mut g[..], mut fx[..], 0, 8, bail);
+    x_imuli(mut cb[..], mut g[..], 13, 13, 4);
+    x_alurr(mut cb[..], mut g[..], 41, 13, 12);
+    x_riplea(mut cb[..], mut g[..], 6, sl_p(g[..], sl_req() + 24));
+    x_mov(mut cb[..], mut g[..], 2, 13);
+    x_call(mut cb[..], mut g[..], mut fx[..], s.send);
+    sx_tj(mut cb[..], mut g[..], mut fx[..], 0, 8, bail);
+    x_place(g[..], mut fx[..], empty);
+    x_imm(mut cb[..], mut g[..], 0, 0);
+    x_place(g[..], mut fx[..], bail);
+    return x_ret(mut cb[..], mut g[..]);
+}
+
+// The pixmap, its GC, the window with the pixmap as background, the close protocol, the title,
+// MapWindow; then a round trip, so that a server error (BadAlloc) is reported here, as IO.
+fn sl_create(cb: []mut u8, g: []mut NG, fx: []mut i64, s: SlL) -> i64 {
+    let bail: i64 = x_new_label(mut g[..], mut fx[..]);
+    let wait: i64 = x_new_label(mut g[..], mut fx[..]);
+    let notrep: i64 = x_new_label(mut g[..], mut fx[..]);
+    x_place(g[..], mut fx[..], s.create);
+    x_riplea(mut cb[..], mut g[..], 10, sl_p(g[..], sl_req()));
+    sl_put(mut cb[..], mut g[..], 1, 10, 0, 53);                          // CreatePixmap
+    sl_put(mut cb[..], mut g[..], 1, 10, 1, 24);
+    sl_put(mut cb[..], mut g[..], 2, 10, 2, 4);
+    sl_copy(mut cb[..], mut g[..], 4, 10, 4, sl_pix());
+    sl_copy(mut cb[..], mut g[..], 4, 10, 8, sl_root());
+    sl_copy_w(mut cb[..], mut g[..], 2, 10, 12);
+    sl_copy_h(mut cb[..], mut g[..], 2, 10, 14);
+    sl_xfer(mut cb[..], mut g[..], mut fx[..], s.send, sl_req(), 16, bail);
+    x_riplea(mut cb[..], mut g[..], 10, sl_p(g[..], sl_req()));
+    sl_put(mut cb[..], mut g[..], 1, 10, 0, 55);                          // CreateGC
+    sl_put(mut cb[..], mut g[..], 1, 10, 1, 0);
+    sl_put(mut cb[..], mut g[..], 2, 10, 2, 4);
+    sl_copy(mut cb[..], mut g[..], 4, 10, 4, sl_gc());
+    sl_copy(mut cb[..], mut g[..], 4, 10, 8, sl_pix());
+    sl_put(mut cb[..], mut g[..], 4, 10, 12, 0);
+    sl_xfer(mut cb[..], mut g[..], mut fx[..], s.send, sl_req(), 16, bail);
+    x_riplea(mut cb[..], mut g[..], 10, sl_p(g[..], sl_req()));
+    sl_put(mut cb[..], mut g[..], 1, 10, 0, 1);                           // CreateWindow
+    sl_put(mut cb[..], mut g[..], 1, 10, 1, 0);
+    sl_put(mut cb[..], mut g[..], 2, 10, 2, 10);
+    sl_copy(mut cb[..], mut g[..], 4, 10, 4, sl_wid());
+    sl_copy(mut cb[..], mut g[..], 4, 10, 8, sl_root());
+    sl_put(mut cb[..], mut g[..], 4, 10, 12, 0);
+    sl_copy_w(mut cb[..], mut g[..], 2, 10, 16);
+    sl_copy_h(mut cb[..], mut g[..], 2, 10, 18);
+    sl_put(mut cb[..], mut g[..], 2, 10, 20, 0);
+    sl_put(mut cb[..], mut g[..], 2, 10, 22, 1);                          // InputOutput
+    sl_put(mut cb[..], mut g[..], 4, 10, 24, 0);
+    sl_put(mut cb[..], mut g[..], 4, 10, 28, 2049);                       // CWBackPixmap | CWEventMask
+    sl_copy(mut cb[..], mut g[..], 4, 10, 32, sl_pix());
+    sl_put(mut cb[..], mut g[..], 4, 10, 36, 2097155);                    // KeyPress | KeyRelease | FocusChange
+    sl_xfer(mut cb[..], mut g[..], mut fx[..], s.send, sl_req(), 40, bail);
+    x_riplea(mut cb[..], mut g[..], 10, sl_p(g[..], sl_req()));
+    sl_put(mut cb[..], mut g[..], 1, 10, 0, 18);                          // ChangeProperty(WM_PROTOCOLS)
+    sl_put(mut cb[..], mut g[..], 1, 10, 1, 0);
+    sl_put(mut cb[..], mut g[..], 2, 10, 2, 7);
+    sl_copy(mut cb[..], mut g[..], 4, 10, 4, sl_wid());
+    sl_copy(mut cb[..], mut g[..], 4, 10, 8, sl_protocols());
+    sl_put(mut cb[..], mut g[..], 4, 10, 12, 4);                          // ATOM
+    sl_put(mut cb[..], mut g[..], 4, 10, 16, 32);
+    sl_put(mut cb[..], mut g[..], 4, 10, 20, 1);
+    sl_copy(mut cb[..], mut g[..], 4, 10, 24, sl_delete());
+    sl_xfer(mut cb[..], mut g[..], mut fx[..], s.send, sl_req(), 28, bail);
+    x_ripld(mut cb[..], mut g[..], 14, sl_at(g[..], sl_netname()));
+    x_call(mut cb[..], mut g[..], mut fx[..], s.title);
+    sx_tj(mut cb[..], mut g[..], mut fx[..], 0, 8, bail);
+    x_imm(mut cb[..], mut g[..], 14, 39);                                 // WM_NAME
+    x_call(mut cb[..], mut g[..], mut fx[..], s.title);
+    sx_tj(mut cb[..], mut g[..], mut fx[..], 0, 8, bail);
+    x_riplea(mut cb[..], mut g[..], 10, sl_p(g[..], sl_req()));
+    sl_put(mut cb[..], mut g[..], 1, 10, 0, 8);                           // MapWindow
+    sl_put(mut cb[..], mut g[..], 1, 10, 1, 0);
+    sl_put(mut cb[..], mut g[..], 2, 10, 2, 2);
+    sl_copy(mut cb[..], mut g[..], 4, 10, 4, sl_wid());
+    sl_put(mut cb[..], mut g[..], 1, 10, 8, 43);                          // GetInputFocus
+    sl_put(mut cb[..], mut g[..], 1, 10, 9, 0);
+    sl_put(mut cb[..], mut g[..], 2, 10, 10, 1);
+    sl_xfer(mut cb[..], mut g[..], mut fx[..], s.send, sl_req(), 12, bail);
+    x_place(g[..], mut fx[..], wait);
+    sl_xfer(mut cb[..], mut g[..], mut fx[..], s.recv, sl_req(), 32, bail);
+    x_riplea(mut cb[..], mut g[..], 10, sl_p(g[..], sl_req()));
+    x_ldw(mut cb[..], mut g[..], 1, 0, 10, 0);
+    sx_tj(mut cb[..], mut g[..], mut fx[..], 0, 5, notrep);
+    x_imm64(mut cb[..], mut g[..], 0, 0 - 9);
+    x_ret(mut cb[..], mut g[..]);
+    x_place(g[..], mut fx[..], notrep);
+    sx_cj(mut cb[..], mut g[..], mut fx[..], 0, 1, 5, wait);                          // an event before the reply: not for the program yet
+    x_imm(mut cb[..], mut g[..], 0, 0);
+    x_place(g[..], mut fx[..], bail);
+    return x_ret(mut cb[..], mut g[..]);
+}
+
+// In line in window_open, so that its failure returns from there: r8, r9 the title, valid UTF-8
+// without byte 0 (RFC 3629: no overlong forms, no surrogates, nothing above U+10FFFF).
+fn sl_lead(cb: []mut u8, g: []mut NG, fx: []mut i64, lo: i64, hi: i64, n: i64, clo: i64, chi: i64, go: i64) -> i64 {
+    let next: i64 = x_new_label(mut g[..], mut fx[..]);
+    sx_cj(mut cb[..], mut g[..], mut fx[..], 0, lo, 2, next);
+    sx_cj(mut cb[..], mut g[..], mut fx[..], 0, hi, 7, next);
+    x_imm(mut cb[..], mut g[..], 1, n);
+    x_imm(mut cb[..], mut g[..], 11, clo);
+    x_imm(mut cb[..], mut g[..], 7, chi);
+    x_jmp(mut cb[..], mut g[..], mut fx[..], go);
+    return x_place(g[..], mut fx[..], next);
+}
+
+fn sl_check_title(cb: []mut u8, g: []mut NG, fx: []mut i64, l: SxL) -> i64 {
+    let top: i64 = x_new_label(mut g[..], mut fx[..]);
+    let one: i64 = x_new_label(mut g[..], mut fx[..]);
+    let go: i64 = x_new_label(mut g[..], mut fx[..]);
+    let cont: i64 = x_new_label(mut g[..], mut fx[..]);
+    let done: i64 = x_new_label(mut g[..], mut fx[..]);
+    x_mov(mut cb[..], mut g[..], 8, 14);
+    x_mov(mut cb[..], mut g[..], 9, 15);
+    x_place(g[..], mut fx[..], top);
+    sx_tj(mut cb[..], mut g[..], mut fx[..], 9, 4, done);
+    x_ldw(mut cb[..], mut g[..], 1, 0, 8, 0);
+    sx_tj(mut cb[..], mut g[..], mut fx[..], 0, 4, l.bad4);
+    sx_cj(mut cb[..], mut g[..], mut fx[..], 0, 128, 2, one);
+    sl_lead(mut cb[..], mut g[..], mut fx[..], 194, 223, 1, 128, 191, go);
+    sl_lead(mut cb[..], mut g[..], mut fx[..], 224, 224, 2, 160, 191, go);
+    sl_lead(mut cb[..], mut g[..], mut fx[..], 237, 237, 2, 128, 159, go);
+    sl_lead(mut cb[..], mut g[..], mut fx[..], 225, 239, 2, 128, 191, go);
+    sl_lead(mut cb[..], mut g[..], mut fx[..], 240, 240, 3, 144, 191, go);
+    sl_lead(mut cb[..], mut g[..], mut fx[..], 241, 243, 3, 128, 191, go);
+    sl_lead(mut cb[..], mut g[..], mut fx[..], 244, 244, 3, 128, 143, go);
+    x_jmp(mut cb[..], mut g[..], mut fx[..], l.bad4);
+    x_place(g[..], mut fx[..], go);
+    x_alurr(mut cb[..], mut g[..], 57, 9, 1);
+    x_jcc(mut cb[..], mut g[..], mut fx[..], 14, l.bad4);
+    x_alui(mut cb[..], mut g[..], 0, 8, 1);
+    x_alui(mut cb[..], mut g[..], 5, 9, 1);
+    x_place(g[..], mut fx[..], cont);
+    x_ldw(mut cb[..], mut g[..], 1, 0, 8, 0);
+    x_alurr(mut cb[..], mut g[..], 57, 0, 11);
+    x_jcc(mut cb[..], mut g[..], mut fx[..], 2, l.bad4);
+    x_alurr(mut cb[..], mut g[..], 57, 0, 7);
+    x_jcc(mut cb[..], mut g[..], mut fx[..], 7, l.bad4);
+    x_alui(mut cb[..], mut g[..], 0, 8, 1);
+    x_alui(mut cb[..], mut g[..], 5, 9, 1);
+    x_imm(mut cb[..], mut g[..], 11, 128);
+    x_imm(mut cb[..], mut g[..], 7, 191);
+    x_alui(mut cb[..], mut g[..], 5, 1, 1);
+    x_jcc(mut cb[..], mut g[..], mut fx[..], 5, cont);
+    x_jmp(mut cb[..], mut g[..], mut fx[..], top);
+    x_place(g[..], mut fx[..], one);
+    x_alui(mut cb[..], mut g[..], 0, 8, 1);
+    x_alui(mut cb[..], mut g[..], 5, 9, 1);
+    x_jmp(mut cb[..], mut g[..], mut fx[..], top);
+    return x_place(g[..], mut fx[..], done);
+}
+
+// window_open: the same order of checks as every other implementation, then the display.
+fn sl_open(cb: []mut u8, g: []mut NG, fx: []mut i64, l: SxL, s: SlL) -> i64 {
+    nx_label(g[..], mut fx[..], rt_sys(7));
+    let limit: i64 = x_new_label(mut g[..], mut fx[..]);
+    let bail: i64 = x_new_label(mut g[..], mut fx[..]);
+    x_mov(mut cb[..], mut g[..], 12, 7);
+    x_mov(mut cb[..], mut g[..], 13, 6);
+    x_mov(mut cb[..], mut g[..], 14, 2);
+    x_mov(mut cb[..], mut g[..], 15, 1);
+    sx_tj(mut cb[..], mut g[..], mut fx[..], 12, 14, l.bad4);
+    sx_tj(mut cb[..], mut g[..], mut fx[..], 13, 14, l.bad4);
+    sx_cj(mut cb[..], mut g[..], mut fx[..], 12, 4096, 15, limit);
+    sx_cj(mut cb[..], mut g[..], mut fx[..], 13, 4096, 15, limit);
+    x_ripld(mut cb[..], mut g[..], 0, sw_at(g[..], sw_hwnd()));
+    sx_tj(mut cb[..], mut g[..], mut fx[..], 0, 5, limit);
+    sx_cj(mut cb[..], mut g[..], mut fx[..], 15, 4096, 15, l.bad4);
+    sl_check_title(mut cb[..], mut g[..], mut fx[..], l);
+    x_ripst(mut cb[..], mut g[..], sw_at(g[..], sw_width()), 12);
+    x_ripst(mut cb[..], mut g[..], sw_at(g[..], sw_height()), 13);
+    x_ripst(mut cb[..], mut g[..], sl_at(g[..], sl_title()), 14);
+    x_ripst(mut cb[..], mut g[..], sl_at(g[..], sl_titlelen()), 15);
+    x_call(mut cb[..], mut g[..], mut fx[..], s.dial);
+    sx_tj(mut cb[..], mut g[..], mut fx[..], 0, 8, l.ret);
+    x_call(mut cb[..], mut g[..], mut fx[..], s.readauth);
+    x_call(mut cb[..], mut g[..], mut fx[..], s.setup);
+    sx_tj(mut cb[..], mut g[..], mut fx[..], 0, 8, bail);
+    x_call(mut cb[..], mut g[..], mut fx[..], s.atoms);
+    sx_tj(mut cb[..], mut g[..], mut fx[..], 0, 8, bail);
+    x_call(mut cb[..], mut g[..], mut fx[..], s.keymap);
+    sx_tj(mut cb[..], mut g[..], mut fx[..], 0, 8, bail);
+    x_call(mut cb[..], mut g[..], mut fx[..], s.create);
+    sx_tj(mut cb[..], mut g[..], mut fx[..], 0, 8, bail);
+    x_ripld(mut cb[..], mut g[..], 0, sl_at(g[..], sl_wid()));
+    x_ripst(mut cb[..], mut g[..], sw_at(g[..], sw_hwnd()), 0);
+    x_imm(mut cb[..], mut g[..], 0, 0);
+    x_ripst(mut cb[..], mut g[..], sw_at(g[..], sw_count()), 0);
+    x_ret(mut cb[..], mut g[..]);
+    x_place(g[..], mut fx[..], bail);
+    x_mov(mut cb[..], mut g[..], 12, 0);
+    x_ripld(mut cb[..], mut g[..], 7, sl_at(g[..], sl_fd()));
+    sx_syscall(mut cb[..], mut g[..], 3);
+    x_mov(mut cb[..], mut g[..], 0, 12);
+    x_ret(mut cb[..], mut g[..]);
+    x_place(g[..], mut fx[..], limit);
+    return sx_ret_imm(mut cb[..], mut g[..], 0 - 5);
+}
+
+// window_present: PutImage to the pixmap, in as many requests as the server's limit needs, then
+// ClearArea paints the window from its background. r12 the pixels left, r13 y, r14 rows, r15 their pixels.
+fn sl_present(cb: []mut u8, g: []mut NG, fx: []mut i64, l: SxL, s: SlL) -> i64 {
+    nx_label(g[..], mut fx[..], rt_sys(8));
+    let top: i64 = x_new_label(mut g[..], mut fx[..]);
+    let cap: i64 = x_new_label(mut g[..], mut fx[..]);
+    let bail: i64 = x_new_label(mut g[..], mut fx[..]);
+    x_ripld(mut cb[..], mut g[..], 0, sw_at(g[..], sw_hwnd()));
+    sx_tj(mut cb[..], mut g[..], mut fx[..], 0, 4, l.bad4);
+    x_ripld(mut cb[..], mut g[..], 0, sw_at(g[..], sw_width()));
+    x_ripld(mut cb[..], mut g[..], 1, sw_at(g[..], sw_height()));
+    x_mov(mut cb[..], mut g[..], 2, 0);
+    x_rr(mut cb[..], mut g[..], true, 4015, 2, 1);                        // imul rdx, rcx
+    x_alurr(mut cb[..], mut g[..], 57, 6, 2);
+    x_jcc(mut cb[..], mut g[..], mut fx[..], 5, l.bad4);
+    x_mov(mut cb[..], mut g[..], 12, 7);
+    x_imm(mut cb[..], mut g[..], 13, 0);
+    x_place(g[..], mut fx[..], top);
+    x_ripld(mut cb[..], mut g[..], 14, sw_at(g[..], sw_height()));
+    x_alurr(mut cb[..], mut g[..], 41, 14, 13);
+    x_ripld(mut cb[..], mut g[..], 0, sl_at(g[..], sl_rows()));
+    x_alurr(mut cb[..], mut g[..], 57, 14, 0);
+    x_jcc(mut cb[..], mut g[..], mut fx[..], 14, cap);
+    x_mov(mut cb[..], mut g[..], 14, 0);
+    x_place(g[..], mut fx[..], cap);
+    x_ripld(mut cb[..], mut g[..], 15, sw_at(g[..], sw_width()));
+    x_rr(mut cb[..], mut g[..], true, 4015, 15, 14);                      // imul r15, r14
+    x_riplea(mut cb[..], mut g[..], 10, sl_p(g[..], sl_req()));
+    sl_put(mut cb[..], mut g[..], 1, 10, 0, 72);                          // PutImage
+    sl_put(mut cb[..], mut g[..], 1, 10, 1, 2);                           // ZPixmap
+    x_lea(mut cb[..], mut g[..], 0, 15, 6);
+    x_stw(mut cb[..], mut g[..], 2, 10, 2, 0);
+    sl_copy(mut cb[..], mut g[..], 4, 10, 4, sl_pix());
+    sl_copy(mut cb[..], mut g[..], 4, 10, 8, sl_gc());
+    sl_copy_w(mut cb[..], mut g[..], 2, 10, 12);
+    x_mov(mut cb[..], mut g[..], 0, 14);
+    x_stw(mut cb[..], mut g[..], 2, 10, 14, 0);
+    sl_put(mut cb[..], mut g[..], 2, 10, 16, 0);
+    x_mov(mut cb[..], mut g[..], 0, 13);
+    x_stw(mut cb[..], mut g[..], 2, 10, 18, 0);
+    sl_put(mut cb[..], mut g[..], 1, 10, 20, 0);
+    sl_put(mut cb[..], mut g[..], 1, 10, 21, 24);
+    sl_put(mut cb[..], mut g[..], 2, 10, 22, 0);
+    sl_xfer(mut cb[..], mut g[..], mut fx[..], s.send, sl_req(), 24, bail);
+    x_mov(mut cb[..], mut g[..], 6, 12);
+    x_imuli(mut cb[..], mut g[..], 2, 15, 4);
+    x_call(mut cb[..], mut g[..], mut fx[..], s.send);
+    sx_tj(mut cb[..], mut g[..], mut fx[..], 0, 8, bail);
+    x_imuli(mut cb[..], mut g[..], 15, 15, 4);
+    x_alurr(mut cb[..], mut g[..], 1, 12, 15);
+    x_alurr(mut cb[..], mut g[..], 1, 13, 14);
+    x_ripld(mut cb[..], mut g[..], 0, sw_at(g[..], sw_height()));
+    x_alurr(mut cb[..], mut g[..], 57, 13, 0);
+    x_jcc(mut cb[..], mut g[..], mut fx[..], 12, top);
+    x_riplea(mut cb[..], mut g[..], 10, sl_p(g[..], sl_req()));
+    sl_put(mut cb[..], mut g[..], 1, 10, 0, 61);                          // ClearArea, whole window, no Expose
+    sl_put(mut cb[..], mut g[..], 1, 10, 1, 0);
+    sl_put(mut cb[..], mut g[..], 2, 10, 2, 4);
+    x_ripld(mut cb[..], mut g[..], 0, sw_at(g[..], sw_hwnd()));
+    x_stw(mut cb[..], mut g[..], 4, 10, 4, 0);
+    sl_put(mut cb[..], mut g[..], 4, 10, 8, 0);
+    sl_put(mut cb[..], mut g[..], 4, 10, 12, 0);
+    sl_xfer(mut cb[..], mut g[..], mut fx[..], s.send, sl_req(), 16, bail);
+    x_imm(mut cb[..], mut g[..], 0, 0);
+    x_place(g[..], mut fx[..], bail);
+    return x_ret(mut cb[..], mut g[..]);
+}
+
+// One event into the queue, as the Windows procedure does.
+fn sl_push(cb: []mut u8, g: []mut NG, fx: []mut i64, s: SlL) -> i64 {
+    let full: i64 = x_new_label(mut g[..], mut fx[..]);
+    x_place(g[..], mut fx[..], s.push);
+    x_ripld(mut cb[..], mut g[..], 11, sw_at(g[..], sw_count()));
+    sx_cj(mut cb[..], mut g[..], mut fx[..], 11, 256, 13, full);
+    x_alurr(mut cb[..], mut g[..], 1, 11, 11);
+    x_riplea(mut cb[..], mut g[..], 1, sw_at(g[..], sw_ev()));
+    x_alurr(mut cb[..], mut g[..], 1, 1, 11);
+    x_mov(mut cb[..], mut g[..], 0, 14);
+    x_stw(mut cb[..], mut g[..], 1, 1, 0, 0);
+    x_mov(mut cb[..], mut g[..], 0, 15);
+    x_stw(mut cb[..], mut g[..], 1, 1, 1, 0);
+    x_ripinc(mut cb[..], mut g[..], 0, sw_at(g[..], sw_count()));
+    x_place(g[..], mut fx[..], full);
+    return x_ret(mut cb[..], mut g[..]);
+}
+
+// Reads every event waiting. An auto-repeat is a release and a press with one time stamp (the
+// release is held back to look at the next event) or a press of a key already down: neither is an
+// event. Keeps r12, r13. Result: 0, or a category (a lost connection is BROKEN).
+fn sl_pump(cb: []mut u8, g: []mut NG, fx: []mut i64, l: SxL, s: SlL, pump: i64) -> i64 {
+    let dispatch: i64 = x_new_label(mut g[..], mut fx[..]);
+    let notpress: i64 = x_new_label(mut g[..], mut fx[..]);
+    let notrel: i64 = x_new_label(mut g[..], mut fx[..]);
+    let notfocus: i64 = x_new_label(mut g[..], mut fx[..]);
+    let notclient: i64 = x_new_label(mut g[..], mut fx[..]);
+    let lone: i64 = x_new_label(mut g[..], mut fx[..]);
+    let bail: i64 = x_new_label(mut g[..], mut fx[..]);
+    let discard: i64 = x_new_label(mut g[..], mut fx[..]);
+    let disc_top: i64 = x_new_label(mut g[..], mut fx[..]);
+    let part: i64 = x_new_label(mut g[..], mut fx[..]);
+    let nothing: i64 = x_new_label(mut g[..], mut fx[..]);
+    x_place(g[..], mut fx[..], pump);
+    x_call(mut cb[..], mut g[..], mut fx[..], s.ready);
+    sx_tj(mut cb[..], mut g[..], mut fx[..], 0, 8, bail);
+    sx_tj(mut cb[..], mut g[..], mut fx[..], 0, 4, nothing);
+    x_riplea(mut cb[..], mut g[..], 6, sl_at(g[..], sl_ev()));
+    x_imm(mut cb[..], mut g[..], 2, 32);
+    x_call(mut cb[..], mut g[..], mut fx[..], s.recv);
+    sx_tj(mut cb[..], mut g[..], mut fx[..], 0, 8, bail);
+    x_place(g[..], mut fx[..], dispatch);
+    x_riplea(mut cb[..], mut g[..], 10, sl_at(g[..], sl_ev()));
+    x_ldw(mut cb[..], mut g[..], 1, 0, 10, 0);
+    x_alui(mut cb[..], mut g[..], 4, 0, 127);                             // without the SendEvent bit
+    x_ldw(mut cb[..], mut g[..], 1, 1, 10, 1);                            // rcx the keycode
+    x_riplea(mut cb[..], mut g[..], 2, sl_at(g[..], sl_held()));
+    x_alurr(mut cb[..], mut g[..], 1, 2, 1);                              // rdx its held flag
+    sx_cj(mut cb[..], mut g[..], mut fx[..], 0, 2, 5, notpress);
+    x_ldw(mut cb[..], mut g[..], 1, 0, 2, 0);
+    sx_tj(mut cb[..], mut g[..], mut fx[..], 0, 5, pump);                             // already down: a repeat
+    x_imm(mut cb[..], mut g[..], 0, 1);
+    x_stw(mut cb[..], mut g[..], 1, 2, 0, 0);
+    x_imm(mut cb[..], mut g[..], 14, 0);
+    x_riplea(mut cb[..], mut g[..], 2, sl_at(g[..], sl_tab()));
+    x_alurr(mut cb[..], mut g[..], 1, 2, 1);
+    x_ldw(mut cb[..], mut g[..], 1, 15, 2, 0);
+    x_call(mut cb[..], mut g[..], mut fx[..], s.push);
+    x_jmp(mut cb[..], mut g[..], mut fx[..], pump);
+    x_place(g[..], mut fx[..], notpress);
+    sx_cj(mut cb[..], mut g[..], mut fx[..], 0, 3, 5, notrel);
+    x_call(mut cb[..], mut g[..], mut fx[..], s.ready);
+    sx_tj(mut cb[..], mut g[..], mut fx[..], 0, 8, bail);
+    sx_tj(mut cb[..], mut g[..], mut fx[..], 0, 4, lone);
+    x_riplea(mut cb[..], mut g[..], 6, sl_at(g[..], sl_ev2()));
+    x_imm(mut cb[..], mut g[..], 2, 32);
+    x_call(mut cb[..], mut g[..], mut fx[..], s.recv);
+    sx_tj(mut cb[..], mut g[..], mut fx[..], 0, 8, bail);
+    // The next event: a press of this key with this time drops both.
+    let differ: i64 = x_new_label(mut g[..], mut fx[..]);
+    x_riplea(mut cb[..], mut g[..], 10, sl_at(g[..], sl_ev()));
+    x_riplea(mut cb[..], mut g[..], 11, sl_at(g[..], sl_ev2()));
+    x_ldw(mut cb[..], mut g[..], 1, 0, 11, 0);
+    x_alui(mut cb[..], mut g[..], 4, 0, 127);
+    sx_cj(mut cb[..], mut g[..], mut fx[..], 0, 2, 5, differ);
+    x_ldw(mut cb[..], mut g[..], 1, 0, 11, 1);
+    x_ldw(mut cb[..], mut g[..], 1, 1, 10, 1);
+    x_alurr(mut cb[..], mut g[..], 57, 0, 1);
+    x_jcc(mut cb[..], mut g[..], mut fx[..], 5, differ);
+    x_ldw(mut cb[..], mut g[..], 4, 0, 11, 4);
+    x_ldw(mut cb[..], mut g[..], 4, 1, 10, 4);
+    x_alurr(mut cb[..], mut g[..], 57, 0, 1);
+    x_jcc(mut cb[..], mut g[..], mut fx[..], 4, pump);
+    x_place(g[..], mut fx[..], differ);
+    sl_release(mut cb[..], mut g[..], mut fx[..], s);
+    x_riplea(mut cb[..], mut g[..], 7, sl_at(g[..], sl_ev()));
+    x_riplea(mut cb[..], mut g[..], 6, sl_at(g[..], sl_ev2()));
+    x_imm(mut cb[..], mut g[..], 1, 32);
+    x_rep_movsb(mut cb[..], mut g[..]);
+    x_jmp(mut cb[..], mut g[..], mut fx[..], dispatch);
+    x_place(g[..], mut fx[..], lone);
+    sl_release(mut cb[..], mut g[..], mut fx[..], s);
+    x_jmp(mut cb[..], mut g[..], mut fx[..], pump);
+    x_place(g[..], mut fx[..], notrel);
+    sx_cj(mut cb[..], mut g[..], mut fx[..], 0, 10, 5, notfocus);
+    x_ldw(mut cb[..], mut g[..], 1, 0, 10, 8);
+    sx_tj(mut cb[..], mut g[..], mut fx[..], 0, 5, pump);                             // FocusOut, mode Normal only
+    x_riplea(mut cb[..], mut g[..], 7, sl_at(g[..], sl_held()));
+    x_imm(mut cb[..], mut g[..], 1, 256);
+    x_imm(mut cb[..], mut g[..], 0, 0);
+    x_rep_stosb(mut cb[..], mut g[..]);                                   // a key let go elsewhere sends no release
+    x_imm(mut cb[..], mut g[..], 14, 3);
+    x_imm(mut cb[..], mut g[..], 15, 0);
+    x_call(mut cb[..], mut g[..], mut fx[..], s.push);
+    x_jmp(mut cb[..], mut g[..], mut fx[..], pump);
+    x_place(g[..], mut fx[..], notfocus);
+    sx_cj(mut cb[..], mut g[..], mut fx[..], 0, 33, 5, notclient);
+    x_ldw(mut cb[..], mut g[..], 4, 0, 10, 8);
+    x_ripld(mut cb[..], mut g[..], 1, sl_at(g[..], sl_protocols()));
+    x_alurr(mut cb[..], mut g[..], 57, 0, 1);
+    x_jcc(mut cb[..], mut g[..], mut fx[..], 5, pump);
+    x_ldw(mut cb[..], mut g[..], 4, 0, 10, 12);
+    x_ripld(mut cb[..], mut g[..], 1, sl_at(g[..], sl_delete()));
+    x_alurr(mut cb[..], mut g[..], 57, 0, 1);
+    x_jcc(mut cb[..], mut g[..], mut fx[..], 5, pump);
+    x_imm(mut cb[..], mut g[..], 14, 2);
+    x_imm(mut cb[..], mut g[..], 15, 0);
+    x_call(mut cb[..], mut g[..], mut fx[..], s.push);
+    x_jmp(mut cb[..], mut g[..], mut fx[..], pump);
+    x_place(g[..], mut fx[..], notclient);
+    sx_cj(mut cb[..], mut g[..], mut fx[..], 0, 1, 4, discard);                       // a reply, or a GenericEvent: more words follow
+    sx_cj(mut cb[..], mut g[..], mut fx[..], 0, 35, 5, pump);                         // everything else (an error too) is 32 bytes
+    x_place(g[..], mut fx[..], discard);
+    x_ldw(mut cb[..], mut g[..], 4, 14, 10, 4);
+    x_imuli(mut cb[..], mut g[..], 14, 14, 4);
+    x_place(g[..], mut fx[..], disc_top);
+    sx_tj(mut cb[..], mut g[..], mut fx[..], 14, 4, pump);
+    x_imm(mut cb[..], mut g[..], 2, 1024);
+    sx_cj(mut cb[..], mut g[..], mut fx[..], 14, 1024, 13, part);
+    x_mov(mut cb[..], mut g[..], 2, 14);
+    x_place(g[..], mut fx[..], part);
+    x_alurr(mut cb[..], mut g[..], 41, 14, 2);
+    x_riplea(mut cb[..], mut g[..], 6, sl_p(g[..], sl_req()));
+    x_call(mut cb[..], mut g[..], mut fx[..], s.recv);
+    sx_tj(mut cb[..], mut g[..], mut fx[..], 0, 8, bail);
+    x_jmp(mut cb[..], mut g[..], mut fx[..], disc_top);
+    x_place(g[..], mut fx[..], nothing);
+    x_imm(mut cb[..], mut g[..], 0, 0);
+    x_place(g[..], mut fx[..], bail);
+    return x_ret(mut cb[..], mut g[..]);
+}
+
+// The release in sl_ev becomes an event.
+fn sl_release(cb: []mut u8, g: []mut NG, fx: []mut i64, s: SlL) -> i64 {
+    x_riplea(mut cb[..], mut g[..], 10, sl_at(g[..], sl_ev()));
+    x_ldw(mut cb[..], mut g[..], 1, 1, 10, 1);
+    x_riplea(mut cb[..], mut g[..], 2, sl_at(g[..], sl_held()));
+    x_alurr(mut cb[..], mut g[..], 1, 2, 1);
+    x_imm(mut cb[..], mut g[..], 0, 0);
+    x_stw(mut cb[..], mut g[..], 1, 2, 0, 0);
+    x_imm(mut cb[..], mut g[..], 14, 1);
+    x_riplea(mut cb[..], mut g[..], 2, sl_at(g[..], sl_tab()));
+    x_alurr(mut cb[..], mut g[..], 1, 2, 1);
+    x_ldw(mut cb[..], mut g[..], 1, 15, 2, 0);
+    return x_call(mut cb[..], mut g[..], mut fx[..], s.push);
+}
+
+// window_close: closing the connection destroys the window, pixmap and GC on the server.
+fn sl_close(cb: []mut u8, g: []mut NG, fx: []mut i64, l: SxL) -> i64 {
+    nx_label(g[..], mut fx[..], rt_sys(10));
+    x_ripld(mut cb[..], mut g[..], 0, sw_at(g[..], sw_hwnd()));
+    sx_tj(mut cb[..], mut g[..], mut fx[..], 0, 4, l.bad4);
+    x_ripld(mut cb[..], mut g[..], 7, sl_at(g[..], sl_fd()));
+    sx_syscall(mut cb[..], mut g[..], 3);
+    x_imm(mut cb[..], mut g[..], 0, 0);
+    x_ripst(mut cb[..], mut g[..], sw_at(g[..], sw_hwnd()), 0);
+    return sx_ret_imm(mut cb[..], mut g[..], 0);
+}
+
+// Label 37: as on Windows; it keeps rdi.
+fn sl_cleanup(cb: []mut u8, g: []mut NG, fx: []mut i64) -> i64 {
+    nx_label(g[..], mut fx[..], rl_window_cleanup());
+    let done: i64 = x_new_label(mut g[..], mut fx[..]);
+    x_ripld(mut cb[..], mut g[..], 0, sw_at(g[..], sw_hwnd()));
+    sx_tj(mut cb[..], mut g[..], mut fx[..], 0, 4, done);
+    x_push(mut cb[..], mut g[..], 7);
+    x_ripld(mut cb[..], mut g[..], 7, sl_at(g[..], sl_fd()));
+    sx_syscall(mut cb[..], mut g[..], 3);
+    x_pop(mut cb[..], mut g[..], 7);
+    x_imm(mut cb[..], mut g[..], 0, 0);
+    x_ripst(mut cb[..], mut g[..], sw_at(g[..], sw_hwnd()), 0);
+    x_place(g[..], mut fx[..], done);
+    return x_ret(mut cb[..], mut g[..]);
+}
+
+fn sl_runtime(cb: []mut u8, g: []mut NG, fx: []mut i64, l: SxL) -> i64 {
+    let s: SlL = SlL { send: x_new_label(mut g[..], mut fx[..]), recv: x_new_label(mut g[..], mut fx[..]),
+                       disp: x_new_label(mut g[..], mut fx[..]), auth: x_new_label(mut g[..], mut fx[..]),
+                       home: x_new_label(mut g[..], mut fx[..]), dial: x_new_label(mut g[..], mut fx[..]),
+                       readauth: x_new_label(mut g[..], mut fx[..]), setup: x_new_label(mut g[..], mut fx[..]),
+                       atoms: x_new_label(mut g[..], mut fx[..]), keymap: x_new_label(mut g[..], mut fx[..]),
+                       create: x_new_label(mut g[..], mut fx[..]), sym: x_new_label(mut g[..], mut fx[..]),
+                       title: x_new_label(mut g[..], mut fx[..]), ready: x_new_label(mut g[..], mut fx[..]),
+                       push: x_new_label(mut g[..], mut fx[..]), conn: x_new_label(mut g[..], mut fx[..]) };
+    let pump: i64 = x_new_label(mut g[..], mut fx[..]);
+    sl_conn(mut cb[..], mut g[..], mut fx[..], l, s);
+    sl_io(mut cb[..], mut g[..], mut fx[..], l, s);
+    sl_getenv(mut cb[..], mut g[..], mut fx[..], s.disp, "DISPLAY");
+    sl_getenv(mut cb[..], mut g[..], mut fx[..], s.auth, "XAUTHORITY");
+    sl_getenv(mut cb[..], mut g[..], mut fx[..], s.home, "HOME");
+    sl_dial(mut cb[..], mut g[..], mut fx[..], l, s);
+    sl_readauth(mut cb[..], mut g[..], mut fx[..], s);
+    sl_setup(mut cb[..], mut g[..], mut fx[..], s);
+    sl_atoms(mut cb[..], mut g[..], mut fx[..], s);
+    sl_sym(mut cb[..], mut g[..], mut fx[..], s);
+    sl_keymap(mut cb[..], mut g[..], mut fx[..], s);
+    sl_title_prop(mut cb[..], mut g[..], mut fx[..], s);
+    sl_create(mut cb[..], mut g[..], mut fx[..], s);
+    sl_push(mut cb[..], mut g[..], mut fx[..], s);
+    sl_pump(mut cb[..], mut g[..], mut fx[..], l, s, pump);
+    sl_open(mut cb[..], mut g[..], mut fx[..], l, s);
+    sl_present(mut cb[..], mut g[..], mut fx[..], l, s);
+    sw_poll(mut cb[..], mut g[..], mut fx[..], l, pump);
+    sl_close(mut cb[..], mut g[..], mut fx[..], l);
+    return sl_cleanup(mut cb[..], mut g[..], mut fx[..]);
+}
+
+fn sw_runtime(cb: []mut u8, g: []mut NG, fx: []mut i64, l: SxL) -> i64 {
+    if !nx_win(g[..]) { return sl_runtime(mut cb[..], mut g[..], mut fx[..], l); }
+    let proc: i64 = x_new_label(mut g[..], mut fx[..]);
+    let pump: i64 = x_new_label(mut g[..], mut fx[..]);
+    let run: i64 = x_new_label(mut g[..], mut fx[..]);
+    sw_proc(mut cb[..], mut g[..], mut fx[..], proc);
+    sw_pump(mut cb[..], mut g[..], mut fx[..], pump);
+    sw_pump_run(mut cb[..], mut g[..], mut fx[..], run);
+    sw_open(mut cb[..], mut g[..], mut fx[..], l, proc, pump, run);
+    sw_present(mut cb[..], mut g[..], mut fx[..], l);
+    sw_poll(mut cb[..], mut g[..], mut fx[..], l, pump);
+    sw_close(mut cb[..], mut g[..], mut fx[..], l, pump);
+    return sw_cleanup(mut cb[..], mut g[..], mut fx[..]);
+}
+
+// Every routine for the services in g.sys (none: nothing is emitted).
+fn nx_sys_runtime(cb: []mut u8, g: []mut NG, fx: []mut i64) -> i64 {
+    if g[0].sys == 0 { return 0; }
+    let l: SxL = SxL { ret: x_new_label(mut g[..], mut fx[..]), zero: x_new_label(mut g[..], mut fx[..]),
+                       bad4: x_new_label(mut g[..], mut fx[..]), map: x_new_label(mut g[..], mut fx[..]),
+                       winerr: x_new_label(mut g[..], mut fx[..]), path: x_new_label(mut g[..], mut fx[..]),
+                       errclose: x_new_label(mut g[..], mut fx[..]), closeret: x_new_label(mut g[..], mut fx[..]),
+                       openerr: x_new_label(mut g[..], mut fx[..]) };
+    sx_tails(mut cb[..], mut g[..], mut fx[..], l);
+    if (g[0].sys / 1) % 2 == 1 {
+        sx_file_size(mut cb[..], mut g[..], mut fx[..], l);
+        sx_file_read(mut cb[..], mut g[..], mut fx[..], l);
+        sx_file_write(mut cb[..], mut g[..], mut fx[..], l);
+    }
+    if (g[0].sys / 2) % 2 == 1 {
+        sx_clock(mut cb[..], mut g[..], mut fx[..], l);
+        sx_sleep(mut cb[..], mut g[..], mut fx[..], l);
+    }
+    if (g[0].sys / 4) % 2 == 1 {
+        sx_restore(mut cb[..], mut g[..], mut fx[..], l);
+        sx_console_raw(mut cb[..], mut g[..], mut fx[..], l);
+        sx_console_poll(mut cb[..], mut g[..], mut fx[..], l);
+    }
+    if (g[0].sys / 8) % 2 == 1 {
+        sw_runtime(mut cb[..], mut g[..], mut fx[..], l);
+    }
+    return 0;
+}

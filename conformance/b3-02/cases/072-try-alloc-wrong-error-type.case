@@ -1,0 +1,13 @@
+// case: b302-072
+// expect: reject T015
+// spec: B3-02 §4.5
+// why: try alloc needs ! Alloc
+// ---
+error E { BAD = 1 }
+fn f() -> i64 ! E {
+    let b: own []u8 = try alloc [0; 2];
+    return len(b);
+}
+fn main() -> i64 {
+    return 0;
+}

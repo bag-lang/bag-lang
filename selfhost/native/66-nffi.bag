@@ -1,0 +1,377 @@
+// Integer C ABI import thunks. B9's rbx continues to point to the current
+// activation. Every argument is read from that activation's checked IR cells.
+
+fn nx_c_arg_reg(win: bool, index: i64) -> i64 {
+    if win {
+        let regs: [4]i64 = [1, 2, 8, 9]; // rcx, rdx, r8, r9
+        return regs[index];
+    }
+    let regs: [6]i64 = [7, 6, 2, 1, 8, 9]; // rdi, rsi, rdx, rcx, r8, r9
+    return regs[index];
+}
+
+fn nx_c_integer(t: i64) -> bool { return t >= 0 && t <= 5; }
+
+fn nx_c_record(t: i64) -> bool { return it_base(t) == 7 && !it_slice(t) && !it_own(t); }
+
+fn nx_c_fields(nm: []i64, g: []NG, sid: i64) -> i64 {
+    let first: i64 = nm[g[0].ff0 + sid];
+    if sid + 1 < g[0].nstructs { return nm[g[0].ff0 + sid + 1] - first; }
+    return (g[0].so0 - g[0].ft0) / 2 - first;
+}
+
+// Natural C layout of the fixed-width, integer-only B5 type set.
+fn nx_c_align(nm: []i64, g: []NG, t: i64) -> i64 {
+    if !nx_c_record(t) { return nx_esize(nm[..], g[..], t); }
+    let sid: i64 = it_sid(t);
+    let mut alignment: i64 = 1;
+    let mut k: i64 = 0;
+    while k < nx_c_fields(nm[..], g[..], sid) {
+        let a: i64 = nx_c_align(nm[..], g[..], nx_field_ty(nm[..], g[..], sid, k));
+        if a > alignment { alignment = a; }
+        k = k + 1;
+    }
+    return alignment;
+}
+
+fn nx_c_size(nm: []i64, g: []NG, t: i64) -> i64 {
+    if !nx_c_record(t) { return nx_esize(nm[..], g[..], t); }
+    let sid: i64 = it_sid(t);
+    let mut off: i64 = 0;
+    let mut k: i64 = 0;
+    while k < nx_c_fields(nm[..], g[..], sid) {
+        let field: i64 = nx_field_ty(nm[..], g[..], sid, k);
+        off = nx_round(off, nx_c_align(nm[..], g[..], field)) + nx_c_size(nm[..], g[..], field);
+        k = k + 1;
+    }
+    return nx_round(off, nx_c_align(nm[..], g[..], t));
+}
+
+// Marshal leaf fields between the packed and natural areas of this activation.
+fn nx_c_copy(cb: []mut u8, g: []mut NG, nm: []i64, t: i64, packed: i64, natural: i64, to_c: bool) -> i64 {
+    if !nx_c_record(t) {
+        let width: i64 = nx_esize(nm[..], g[..], t);
+        if to_c {
+            x_ldw(mut cb[..], mut g[..], width, 0, 3, packed);
+            return x_stw(mut cb[..], mut g[..], width, 3, natural, 0);
+        }
+        x_ldw(mut cb[..], mut g[..], width, 0, 3, natural);
+        return x_stw(mut cb[..], mut g[..], width, 3, packed, 0);
+    }
+    let sid: i64 = it_sid(t);
+    let mut off: i64 = 0;
+    let mut k: i64 = 0;
+    while k < nx_c_fields(nm[..], g[..], sid) {
+        let field: i64 = nx_field_ty(nm[..], g[..], sid, k);
+        off = nx_round(off, nx_c_align(nm[..], g[..], field));
+        nx_c_copy(mut cb[..], mut g[..], nm[..], field, packed + nx_field_off(nm[..], g[..], sid, k), natural + off, to_c);
+        off = off + nx_c_size(nm[..], g[..], field);
+        k = k + 1;
+    }
+    return 0;
+}
+
+fn nx_c_stage_size(nm: []i64, g: []NG, t: i64) -> i64 {
+    if nx_c_record(t) { return nx_round(nx_c_size(nm[..], g[..], t), 16); }
+    return 0;
+}
+
+fn nx_c_caller_layout(ins: []PInst, lw: []i64, ls: []LState, nm: []i64, g: []mut NG) -> i64 {
+    let mut max_stage: i64 = 0;
+    let mut k: i64 = 0;
+    while k < ls[0].ninst {
+        let i: Inst = unpack_inst(ins[k]);
+        if i.op == op_call_foreign() && i.dst >= 0 {
+            let mut bytes: i64 = nx_c_stage_size(nm[..], g[..], temp_ty(lw[..], ls[..], i.dst));
+            let mut a: i64 = 0;
+            while a < i.na {
+                bytes = bytes + nx_c_stage_size(nm[..], g[..], nx_aty(lw[..], ls[..], i, a));
+                a = a + 1;
+            }
+            if bytes > max_stage { max_stage = bytes; }
+        }
+        k = k + 1;
+    }
+    g[0].ffi_scratch = g[0].fsize;
+    if max_stage > 2147483647 - g[0].fsize {
+        g[0].too_big = true;
+        return 0;
+    }
+    if g[0].general { g[0].ffi_scratch = g[0].ffi_scratch - 16; }
+    g[0].fsize = g[0].fsize + max_stage;
+    return 0;
+}
+
+fn nx_c_small_record(win: bool, size: i64) -> bool {
+    if win { return size == 1 || size == 2 || size == 4 || size == 8; }
+    return size > 0 && size <= 16;
+}
+
+// One C argument word or value. A []u8 / []mut u8 argument is two words: the pointer
+// (cell) and the length (cell + 8), B5 §2. `cell` is the Bag-Lang value's cell.
+struct CImportArg {
+    source: i64,
+    size: i64,
+    t: i64,
+    reg: i64,
+    stack: i64,
+    by_ref: bool,
+    cell: i64
+}
+
+fn nx_c_empty_arg() -> CImportArg {
+    return CImportArg { source: 0, size: 0, t: 0, reg: 0 - 1, stack: 0, by_ref: false, cell: 0 };
+}
+
+fn nx_c_buffer(t: i64) -> bool { return it_slice(t) && !it_own(t) && it_base(t) == 1; }
+
+// Touch each page of a large outgoing SysV stack argument before calling C.
+fn nx_c_sysv_stack(cb: []mut u8, g: []mut NG, fx: []mut i64, bytes: i64) -> i64 {
+    let pages: i64 = bytes / 4096;
+    if pages > 0 {
+        let repeat: i64 = x_new_label(mut g[..], mut fx[..]);
+        x_imm(mut cb[..], mut g[..], 10, pages);
+        x_place(g[..], mut fx[..], repeat);
+        x_alui(mut cb[..], mut g[..], 5, 4, 4096);
+        x_st(mut cb[..], mut g[..], 4, 0, 10);
+        x_alui(mut cb[..], mut g[..], 5, 10, 1);
+        x_jcc(mut cb[..], mut g[..], mut fx[..], 5, repeat);
+    }
+    if bytes % 4096 != 0 { x_alui(mut cb[..], mut g[..], 5, 4, bytes % 4096); }
+    return 0;
+}
+
+fn nx_c_validate_record(cb: []mut u8, g: []mut NG, nm: []i64, fx: []mut i64, t: i64, packed: i64) -> i64 {
+    if t == it_bool() {
+        x_ldw(mut cb[..], mut g[..], 1, 0, 3, packed);
+        x_alui(mut cb[..], mut g[..], 7, 0, 1);
+        return nx_trap(mut cb[..], mut g[..], nm[..], mut fx[..], 7, rt_invalid_foreign());
+    }
+    if nx_c_record(t) {
+        let sid: i64 = it_sid(t);
+        let mut k: i64 = 0;
+        while k < nx_c_fields(nm[..], g[..], sid) {
+            nx_c_validate_record(mut cb[..], mut g[..], nm[..], mut fx[..], nx_field_ty(nm[..], g[..], sid, k),
+                                 packed + nx_field_off(nm[..], g[..], sid, k));
+            k = k + 1;
+        }
+    }
+    return 0;
+}
+
+fn nx_import_c(cb: []mut u8, g: []mut NG, fx: []mut i64, nm: []i64,
+               sy: []Sym, lw: []i64, ls: []LState, i: Inst) -> i64 {
+    if g[0].embed { return nx_import_part(mut cb[..], mut g[..], mut fx[..], nm[..], sy[..], lw[..], ls[..], i, 1); }
+    return nx_import_part(mut cb[..], mut g[..], mut fx[..], nm[..], sy[..], lw[..], ls[..], i, 0);
+}
+
+// Part 0: the marshalling, an inline thunk and the result (an image or standalone object).
+// Part 1: the marshalling, a call to thunk label lt0 + nx_lp_count() + fcall, and the result.
+// Part 2: that thunk alone. An embedded function emits its thunks after its stack-limit pad
+// (nx_function), so the function itself stays one contiguous unwind extent: a Win64 unwinder
+// would take a jump past an inline thunk for a tail-call epilogue.
+fn nx_import_part(cb: []mut u8, g: []mut NG, fx: []mut i64, nm: []i64,
+                  sy: []Sym, lw: []i64, ls: []LState, i: Inst, part: i64) -> i64 {
+    if !g[0].obj || i.dst < 0 || i.dst2 >= 0 || i.na > 12 { return 1; }
+    let result: i64 = temp_ty(lw[..], ls[..], i.dst);
+    if !nx_c_integer(result) && !nx_c_record(result) { return 1; }
+    let win: bool = g[0].target == 1;
+    let mut register_count: i64 = 6;
+    let mut area: i64 = 0;
+    if win { register_count = 4; area = 32; }
+    let out_size: i64 = nx_c_size(nm[..], g[..], result);
+    let record_result: bool = nx_c_record(result);
+    let hidden_result: bool = record_result && !nx_c_small_record(win, out_size);
+    let result_stage: i64 = g[0].ffi_scratch;
+    let mut stage: i64 = result_stage + nx_c_stage_size(nm[..], g[..], result);
+    let mut reg: i64 = 0;
+    if hidden_result { reg = 1; }
+    let mut plan: [24]CImportArg = [nx_c_empty_arg(); 24];
+    let mut np: i64 = 0;
+    let mut nbuf: i64 = 0;
+    let mut a: i64 = 0;
+    while a < i.na {
+        let t: i64 = nx_aty(lw[..], ls[..], i, a);
+        let rec: bool = nx_c_record(t);
+        if nx_c_buffer(t) {  // A2.7: (p, n), each an integer word
+            if !g[0].embed && !g[0].obj { return 1; }
+            let mut w: i64 = 0;
+            while w < 2 {
+                let mut q: CImportArg = CImportArg { source: nx_a(lw[..], ls[..], i, a) + 8 * w, size: 8, t: it_u64(),
+                                                     reg: 0 - 1, stack: area, by_ref: false, cell: nx_a(lw[..], ls[..], i, a) };
+                if reg < register_count {
+                    q.reg = reg;
+                    reg = reg + 1;
+                } else {
+                    area = area + 8;
+                }
+                plan[np] = q;
+                np = np + 1;
+                w = w + 1;
+            }
+            nbuf = nbuf + 1;
+            a = a + 1;
+            continue;
+        }
+        if !nx_c_integer(t) && !rec { return 1; }
+        let size: i64 = nx_c_size(nm[..], g[..], t);
+        let small: bool = !rec || nx_c_small_record(win, size);
+        let mut words: i64 = 1;
+        if rec && !win { words = nx_round(size, 8) / 8; }
+        let mut from: i64 = nx_a(lw[..], ls[..], i, a);
+        if rec {
+            from = stage;
+            stage = stage + nx_c_stage_size(nm[..], g[..], t);
+        }
+        let mut p: CImportArg = CImportArg { source: from, size: size, t: t,
+                                           reg: 0 - 1, stack: area, by_ref: win && !small,
+                                           cell: nx_a(lw[..], ls[..], i, a) };
+        if (win || small) && reg + words <= register_count {
+            p.reg = reg;
+            reg = reg + words;
+        } else {
+            area = area + 8 * words;
+        }
+        plan[np] = p;
+        np = np + 1;
+        a = a + 1;
+    }
+    // Win64 uses a fixed prologue allocation. SysV allocates large outgoing
+    // aggregate arguments after establishing RBP and keeps that CFA stable.
+    let mut fixed: i64 = area;
+    if !win && area > 96 { fixed = 0; }
+    let dst: i64 = nx_t(lw[..], ls[..], i.dst);
+
+    // Marshal with the private scratch registers before entering the thunk.
+    // Win64's RSI and RDI remain intact throughout the thunk itself.
+    if part != 2 && stage != result_stage {
+        x_lea(mut cb[..], mut g[..], 7, 3, result_stage);
+        x_imm(mut cb[..], mut g[..], 1, stage - result_stage);
+        x_xor_eax(mut cb[..], mut g[..]);
+        x_rep_stosb(mut cb[..], mut g[..]);
+    }
+    a = 0;
+    while a < np && part != 2 {
+        let arg: CImportArg = plan[a];
+        if nx_c_record(arg.t) {
+            nx_c_copy(mut cb[..], mut g[..], nm[..], arg.t, arg.cell, arg.source, true);
+        }
+        a = a + 1;
+    }
+    // A2.7 (embedded): the buffers lent to C stay in the borrow table while the call runs, so a
+    // callback into an export cannot take a conflicting borrow of the same bytes.
+    // Room for every buffer is reserved before the first is entered: a full table takes the
+    // resource pad with the table unchanged (R3-F01: entering them one at a time leaked the
+    // earlier entries when a later one did not fit).
+    if part == 1 && nbuf > 0 {
+        nx_borrow_reserve(mut cb[..], mut g[..], mut fx[..], nbuf);
+        let mut ab: i64 = 0;
+        while ab < i.na {
+            let bt: i64 = nx_aty(lw[..], ls[..], i, ab);
+            if nx_c_buffer(bt) { nx_borrow_push(mut cb[..], mut g[..], 3, nx_a(lw[..], ls[..], i, ab), it_mut(bt)); }
+            ab = ab + 1;
+        }
+    }
+
+    // Call a separate thunk so every advertised unwind interval has its own
+    // return address. RBP remains stable while RSP aligns below the fixed area.
+    let mut done: i64 = 0;
+    if part == 0 {
+        let thunk: i64 = x_new_label(mut g[..], mut fx[..]);
+        done = x_new_label(mut g[..], mut fx[..]);
+        x_call(mut cb[..], mut g[..], mut fx[..], thunk);
+        x_jmp(mut cb[..], mut g[..], mut fx[..], done);
+        x_place(g[..], mut fx[..], thunk);
+    } else if part == 1 {
+        x_call(mut cb[..], mut g[..], mut fx[..], g[0].lt0 + nx_lp_count() + g[0].fcall);
+        g[0].fcall = g[0].fcall + 1;
+    } else {
+        x_place(g[..], mut fx[..], g[0].lt0 + nx_lp_count() + g[0].fcall);
+        g[0].fcall = g[0].fcall + 1;
+    }
+    if part != 1 { nx_import_thunk(mut cb[..], mut g[..], mut fx[..], nm[..], sy[..], i, plan[0..np], fixed, area, hidden_result, result_stage); }
+    if part == 0 { x_place(g[..], mut fx[..], done); }
+    if part == 2 { return 0; }
+    if part == 1 && nbuf > 0 { x_ripalui(mut cb[..], mut g[..], 5, nx_ds(g[..], ds_borrow_count()), nbuf); }
+    return nx_import_result(mut cb[..], mut g[..], mut fx[..], nm[..], result, dst, result_stage, hidden_result);
+}
+
+fn nx_import_thunk(cb: []mut u8, g: []mut NG, fx: []mut i64, nm: []i64, sy: []Sym, i: Inst, plan: []CImportArg,
+                   fixed: i64, area: i64, hidden_result: bool, result_stage: i64) -> i64 {
+    let win: bool = g[0].target == 1;
+    let start: i64 = g[0].pos;
+    x_push(mut cb[..], mut g[..], 5);
+    if fixed != 0 { x_alui(mut cb[..], mut g[..], 5, 4, fixed); }
+    x_mov(mut cb[..], mut g[..], 5, 4);
+    let prologue: i64 = g[0].pos - start;
+    x_alui(mut cb[..], mut g[..], 4, 4, 0 - 16);
+
+    if !win && area > 96 { nx_c_sysv_stack(mut cb[..], mut g[..], mut fx[..], nx_round(area, 16)); }
+    let mut a: i64 = 0;
+    while a < len(plan) {
+        let arg: CImportArg = plan[a];
+        if arg.reg < 0 {
+            if arg.by_ref {
+                x_lea(mut cb[..], mut g[..], 0, 3, arg.source);
+                x_st(mut cb[..], mut g[..], 4, arg.stack, 0);
+            } else if !win && nx_c_record(arg.t) {
+                nx_copy(mut cb[..], mut g[..], 4, arg.stack, 3, arg.source, nx_round(arg.size, 8));
+            } else {
+                x_ldw(mut cb[..], mut g[..], arg.size, 0, 3, arg.source);
+                x_st(mut cb[..], mut g[..], 4, arg.stack, 0);
+            }
+        }
+        a = a + 1;
+    }
+    if hidden_result { x_lea(mut cb[..], mut g[..], nx_c_arg_reg(win, 0), 3, result_stage); }
+    a = 0;
+    while a < len(plan) {
+        let arg: CImportArg = plan[a];
+        if arg.reg >= 0 {
+            let r: i64 = nx_c_arg_reg(win, arg.reg);
+            if arg.by_ref {
+                x_lea(mut cb[..], mut g[..], r, 3, arg.source);
+            } else if !win && nx_c_record(arg.t) {
+                x_ld(mut cb[..], mut g[..], r, 3, arg.source);
+                if arg.size > 8 { x_ld(mut cb[..], mut g[..], nx_c_arg_reg(win, arg.reg + 1), 3, arg.source + 8); }
+            } else {
+                x_ldw(mut cb[..], mut g[..], arg.size, r, 3, arg.source);
+            }
+        }
+        a = a + 1;
+    }
+    x_call_ext(mut cb[..], mut g[..], sy[i.callee].index);
+    x_lea(mut cb[..], mut g[..], 4, 5, fixed);
+    x_pop(mut cb[..], mut g[..], 5);
+    x_ret(mut cb[..], mut g[..]);
+    if g[0].rec_rel { x_rec_rel(mut cb[..], mut g[..], start, 6, g[0].pos, 256 * fixed + prologue); }
+    return 0;
+}
+
+fn nx_import_result(cb: []mut u8, g: []mut NG, fx: []mut i64, nm: []i64, result: i64, dst: i64, result_stage: i64,
+                    hidden_result: bool) -> i64 {
+    let win: bool = g[0].target == 1;
+    let out_size: i64 = nx_c_size(nm[..], g[..], result);
+    if nx_c_record(result) {
+        if !hidden_result {
+            if win {
+                x_stw(mut cb[..], mut g[..], out_size, 3, result_stage, 0);
+            } else {
+                x_st(mut cb[..], mut g[..], 3, result_stage, 0);
+                if out_size > 8 { x_st(mut cb[..], mut g[..], 3, result_stage + 8, 2); }
+            }
+        }
+        nx_c_copy(mut cb[..], mut g[..], nm[..], result, dst, result_stage, false);
+        return nx_c_validate_record(mut cb[..], mut g[..], nm[..], mut fx[..], result, dst);
+    }
+
+    let width: i64 = nx_esize(nm[..], g[..], result);
+    if width == 1 { x_rr(mut cb[..], mut g[..], false, 4022, 0, 0); }  // movzx eax, al
+    if width == 2 { x_rr(mut cb[..], mut g[..], false, 4023, 0, 0); }  // movzx eax, ax
+    if width == 4 { x_rr(mut cb[..], mut g[..], false, 137, 0, 0); }   // mov eax, eax
+    if result == it_bool() {
+        x_alui(mut cb[..], mut g[..], 7, 0, 1);
+        nx_trap(mut cb[..], mut g[..], nm[..], mut fx[..], 7, rt_invalid_foreign());
+    }
+    return x_st(mut cb[..], mut g[..], 3, dst, 0);
+}

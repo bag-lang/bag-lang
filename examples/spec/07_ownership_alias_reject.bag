@@ -1,0 +1,11 @@
+// SPEC-08-003: Negative ownership example — overlapping mutable + immutable borrow MUST reject (T013/T022)
+fn two_borrows(a: []mut u8, b: []u8) -> i64 {
+    a[0] = b[0];
+    return 0;
+}
+
+fn main() -> i64 {
+    let mut buf: own []u8 = alloc [7 as u8; 4] else _e { return 2; }
+    let _r: i64 = two_borrows(mut buf[..], buf[..]);
+    return 0;
+}

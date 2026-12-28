@@ -1,0 +1,3 @@
+use lib;
+fn f() -> i64 ! lib::E { return 1; }
+fn main() -> i64 { let v: i64 = f() else lib::e { return 1; } return v; }

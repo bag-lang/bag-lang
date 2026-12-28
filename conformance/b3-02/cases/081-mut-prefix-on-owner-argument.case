@@ -1,0 +1,12 @@
+// case: b302-081
+// expect: reject P001
+// spec: B3-02 B3 §3.4
+// why: mut must be followed by a slice expression
+// ---
+fn take(p: own []u8) -> i64 {
+    return len(p);
+}
+fn main() -> i64 {
+    let mut x: own []u8 = alloc [1; 2] else e { return 99; }
+    return take(mut x);
+}

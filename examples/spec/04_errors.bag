@@ -1,0 +1,23 @@
+// SPEC-10: Typed recoverable errors, fail, try, and let ... else
+error ParseErr { NEGATIVE = 1, TOO_BIG = 2 }
+
+fn validate(x: i64) -> i64 ! ParseErr {
+    if x < 0 { fail ParseErr.NEGATIVE; }
+    if x > 100 { fail ParseErr.TOO_BIG; }
+    return x * 2;
+}
+
+fn double_checked(x: i64) -> i64 ! ParseErr {
+    let v: i64 = try validate(x);
+    return v + 1;
+}
+
+fn main() -> i64 {
+    let ok: i64 = double_checked(20) else _e { return 2; }
+    if ok != 41 { return 3; }
+    let _bad: i64 = double_checked(200) else e {
+        if e == ParseErr.TOO_BIG { return 0; }
+        return 4;
+    }
+    return 5;
+}

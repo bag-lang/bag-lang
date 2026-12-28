@@ -1,0 +1,14 @@
+// case: b9-spike-003
+// expect: return 6765
+// spec: B1-CORE §7.7, §7.10: calls, returns, parameters and recursion (fib 20)
+// ---
+fn fib(n: i64) -> i64 {
+    if n < 2 {
+        return n;
+    }
+    return fib(n - 1) + fib(n - 2);
+}
+
+fn main() -> i64 {
+    return fib(20);
+}

@@ -1,0 +1,7 @@
+// case: b8-036
+// expect: reject P001
+// spec: B8-CORE §3, §4.2
+// why: a field type is a value_type; '[' is not one
+// ---
+struct P { a: [4]u8 }
+fn main() -> i64 { return 0; }

@@ -1,0 +1,21 @@
+// case: b302-040
+// expect: return 2
+// spec: B3-02 §5.2
+// why: moving an owner inside a terminating let-else block is fine
+// ---
+error E { BAD = 1 }
+fn never() -> i64 ! E {
+    fail E.BAD;
+}
+fn consume(p: own []u8) -> i64 {
+    return len(p);
+}
+fn body() -> i64 ! Alloc {
+    let x: own []u8 = try alloc [0; 2];
+    let r = never() else e { return consume(x); }
+    return r;
+}
+fn main() -> i64 {
+    let r = body() else e { return 0 - (e as i64); }
+    return r;
+}

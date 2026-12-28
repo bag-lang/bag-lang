@@ -1,0 +1,24 @@
+// case: b1-011
+// expect: return 1
+// spec: §5.1
+// ---
+fn is_even(n: i64) -> bool {
+    if n == 0 {
+        return true;
+    }
+    return is_odd(n - 1);
+}
+
+fn is_odd(n: i64) -> bool {
+    if n == 0 {
+        return false;
+    }
+    return is_even(n - 1);
+}
+
+fn main() -> i64 {
+    if is_even(10) && !is_odd(10) {
+        return 1;
+    }
+    return 0;
+}

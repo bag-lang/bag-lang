@@ -1,0 +1,23 @@
+// case: b302-008
+// expect: return 3303
+// spec: B3-02 §4.6, §6.6
+// why: [1,1,10,10,10,1]: sum 33; fill wrote 3 elements
+// ---
+fn sum8(s: []u8) -> i64 {
+    let mut t = 0;
+    for i in 0..len(s) { t = t + (s[i] as i64); }
+    return t;
+}
+fn fill(s: []mut u8, v: u8) -> i64 {
+    for i in 0..len(s) { s[i] = v; }
+    return len(s);
+}
+fn body() -> i64 ! Alloc {
+    let mut b: own []u8 = try alloc [1; 6];
+    let n = fill(mut b[2..5], 10);
+    return sum8(b[..]) * 100 + n;
+}
+fn main() -> i64 {
+    let r = body() else e { return 0 - (e as i64); }
+    return r;
+}

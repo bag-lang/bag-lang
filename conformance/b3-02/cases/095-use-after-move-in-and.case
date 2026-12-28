@@ -1,0 +1,16 @@
+// case: b302-095
+// expect: reject T020
+// spec: B3-02 §5.5a
+// why: x is maybe after the &&, even in the branch where the call ran
+// ---
+fn take(p: own []u8) -> bool {
+    return true;
+}
+fn probe(c: bool) -> i64 {
+    let x: own []u8 = alloc [0; 1] else e { return 99; }
+    if c && take(x) { return len(x); }
+    return 0;
+}
+fn main() -> i64 {
+    return probe(true);
+}

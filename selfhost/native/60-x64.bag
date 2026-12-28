@@ -1,0 +1,624 @@
+// B9 native backend (ADR-0025, PROPOSED): an x86-64 machine-code encoder.
+// Everything below writes bytes into a code buffer `cb` at g[0].pos. Encodings
+// that refer to an address (rip-relative operands, rel32 calls and jumps) are
+// always the 4-byte forms, so a function has the same size in the measuring
+// pass as in the writing pass, whatever its addresses turn out to be.
+//
+// Registers are numbered as in the instruction set: 0 rax, 1 rcx, 2 rdx,
+// 3 rbx, 4 rsp, 5 rbp, 6 rsi, 7 rdi, 8..15 r8..r15. Condition codes: 0 o,
+// 2 b, 3 ae, 4 e, 5 ne, 6 be, 7 a, 8 s, 12 l, 13 ge, 14 le, 15 g.
+//
+// Labels and fixups live in fx: fx[0 .. lcap) the label offsets (-1 until
+// placed), then pairs (position of a rel32 field, label) from fx[lcap].
+
+struct NG {
+    pos: i64,        // the next byte of cb
+    va: i64,         // the virtual address of cb[0]
+    over: bool,      // cb was too small: the caller retries with a larger one
+    target: i64,     // 0 x86_64-linux (ELF), 1 x86_64-windows (PE)
+    io: bool,        // B8-CORE §9.2: an I/O program
+    general: bool,   // C-02 experimental general allocation profile
+    budget: i64,     // -1 means no injected allocation budget
+    calls: i64,      // -1 means no injected budget of active calls (general only)
+    too_big: bool,   // a frame past the signed 32-bit displacement of this encoding (general only)
+    text_va: i64,
+    rdata_va: i64,
+    bss_va: i64,
+    idata_va: i64,   // Windows: the import directory (the IAT follows, at idata_va + 96 without host services)
+    nlab: i64,       // labels in use
+    lcap: i64,
+    nfix: i64,
+    fcap: i64,
+    fix_over: bool,  // fx was too small
+    slack: i64,      // the largest parameter area of any function (frame commit margin)
+    main_off: i64,   // the offset of `main` in the text
+    ret_ty: i64,     // the function being emitted: return type and fallibility
+    fallible: bool,
+    fsize: i64,      // its frame size and parameter area
+    psize: i64,
+    // nm, the module tables (61-ncode.bag): [0, nfn) each function's text offset;
+    // [rt0, rt0 + 41) the runtime entry offsets; [s0, s0 + nstructs) struct sizes;
+    // [ff0, ff0 + nstructs) each struct's first field; [ft0, ...) (offset, type) per
+    // field; [so0, so0 + nstrings) each string literal's rdata offset.
+    nfn: i64,
+    rt0: i64,
+    s0: i64,
+    ff0: i64,
+    ft0: i64,
+    so0: i64,
+    nstructs: i64,
+    sys: i64,        // B8-CORE §4.9 (B-03): the allowed host services (1 files, 2 clock, 4 console, 8 window, 16 foreign)
+    obj: bool,       // A2.3: emit relocatable object
+    rec_rel: bool,   // A2.3: pass 2 in object mode (record relocations in cb tail)
+    obj_err: bool,   // A2.3: internal relocation invariant error
+    ffi_scratch: i64, // caller-frame staging for natural-layout C values
+    nrel: i64,       // A2.3: object records written at tail of cb (16 bytes each)
+    rdata_size: i64, // A2.3: .rodata/.rdata byte size in object mode
+    bss_end: i64,    // A2.3: bss_va + bss_size in object mode
+    embed: bool,     // A2.6b: an embedded library (structured trap returns, no process-owning runtime)
+    lt0: i64,        // A2.6b: the current function's first landing-pad label (embedded only)
+    ds_base: i64,    // A2.6b: offset of the embedded runtime state from bss_va
+    faults: bool,    // A2.6b: test-only deterministic fault injection hooks
+    pro_end: i64,    // A2.6b: the current embedded function's prologue length (unwind records)
+    fcall: i64,      // A2.6b: the current embedded function's foreign calls so far (thunk labels)
+    stack_budget: i64, // R3-F02 / D-A: embedded host-stack byte budget (0 = default 320 KiB)
+    opt: i64         // A8 Phase III (#148): active optimization pass bitmask (0 = historical)
+}
+
+fn nx_new_ng(target: i64, io: bool, general: bool, budget: i64) -> NG {
+    return NG { pos: 0, va: 0, over: false, target: target, io: io, general: general, budget: budget, calls: 0 - 1, too_big: false,
+                text_va: 0, rdata_va: 0, bss_va: 0, idata_va: 0,
+                nlab: 0, lcap: 0, nfix: 0, fcap: 0, fix_over: false, slack: 0, main_off: 0, ret_ty: 0,
+                fallible: false, fsize: 0, psize: 0, nfn: 0, rt0: 0, s0: 0, ff0: 0, ft0: 0, so0: 0, nstructs: 0, sys: 0,
+                obj: false, rec_rel: false, obj_err: false, ffi_scratch: 0, nrel: 0, rdata_size: 0, bss_end: 0,
+                embed: false, lt0: 0, ds_base: 0, faults: false, pro_end: 0, fcall: 0, stack_budget: 0, opt: 0 };
+}
+
+// ---- bytes ----
+
+fn x_b(cb: []mut u8, g: []mut NG, v: i64) -> i64 {
+    let p: i64 = g[0].pos;
+    let limit: i64 = len(cb) - g[0].nrel * 16;
+    if p < limit {
+        cb[p] = (((v % 256) + 256) % 256) as u8;
+    } else {
+        g[0].over = true;
+    }
+    g[0].pos = p + 1;
+    return 0;
+}
+
+// A2.3: write an explicit object record at the tail of cb (growing downward).
+// kind: 1 .bss (extra=0), 2 .bss (extra=4 -> COFF REL32_4 / ELF PC32-8),
+//       3 .rodata/.rdata (extra=0), 4 Win32 IAT import (sym=imp_id), 5 external C call (sym=fn_idx).
+//       6 import thunk unwind extent (off=start, sym=end, addend=0).
+fn x_put_u32_at(cb: []mut u8, at: i64, v: i64) -> i64 {
+    let mut u: i64 = v;
+    if u < 0 { u = u + 4294967296; }
+    cb[at] = (u % 256) as u8;
+    cb[at + 1] = ((u / 256) % 256) as u8;
+    cb[at + 2] = ((u / 65536) % 256) as u8;
+    cb[at + 3] = ((u / 16777216) % 256) as u8;
+    return 0;
+}
+
+fn x_rec_rel(cb: []mut u8, g: []mut NG, off: i64, kind: i64, sym: i64, addend: i64) -> i64 {
+    if off < 0 || off > 2147483647 || sym < 0 || sym > 2147483647 || addend < 0 || addend > 2147483647 {
+        g[0].obj_err = true;
+        return 0;
+    }
+    let slot: i64 = len(cb) - (g[0].nrel + 1) * 16;
+    if slot >= g[0].pos && slot >= 0 {
+        x_put_u32_at(mut cb[..], slot, off);
+        x_put_u32_at(mut cb[..], slot + 4, kind);
+        x_put_u32_at(mut cb[..], slot + 8, sym);
+        x_put_u32_at(mut cb[..], slot + 12, addend);
+    } else {
+        g[0].over = true;
+    }
+    g[0].nrel = g[0].nrel + 1;
+    return 0;
+}
+
+// 32 bits, two's complement for v in [-2^31, 2^32).
+fn x_d(cb: []mut u8, g: []mut NG, v: i64) -> i64 {
+    let mut u: i64 = v;
+    if u < 0 { u = u + 4294967296; }
+    x_b(mut cb[..], mut g[..], u % 256);
+    x_b(mut cb[..], mut g[..], (u / 256) % 256);
+    x_b(mut cb[..], mut g[..], (u / 65536) % 256);
+    x_b(mut cb[..], mut g[..], (u / 16777216) % 256);
+    return 0;
+}
+
+// 64 bits, two's complement.
+fn x_q(cb: []mut u8, g: []mut NG, v: i64) -> i64 {
+    let lo: i64 = ((v % 4294967296) + 4294967296) % 4294967296;
+    let mut hi: i64 = (v - lo) / 4294967296;
+    if hi < 0 { hi = hi + 4294967296; }
+    x_d(mut cb[..], mut g[..], lo);
+    x_d(mut cb[..], mut g[..], hi);
+    return 0;
+}
+
+fn x_qu(cb: []mut u8, g: []mut NG, v: u64) -> i64 {
+    let mut k: i64 = 0;
+    while k < 8 {
+        x_b(mut cb[..], mut g[..], ((v >> ((8 * k) as u32)) & 255) as i64);
+        k = k + 1;
+    }
+    return 0;
+}
+
+// Overwrites the 32-bit field at p (a fixup).
+fn x_put_d(cb: []mut u8, p: i64, v: i64) -> i64 {
+    let mut u: i64 = v;
+    if u < 0 { u = u + 4294967296; }
+    let mut k: i64 = 0;
+    while k < 4 {
+        if p + k < len(cb) { cb[p + k] = (u % 256) as u8; }
+        u = u / 256;
+        k = k + 1;
+    }
+    return 0;
+}
+
+fn x_va(g: []NG) -> i64 {
+    return g[0].va + g[0].pos;
+}
+
+// ---- prefixes and operands ----
+
+fn x_rex(cb: []mut u8, g: []mut NG, w: bool, r: i64, m: i64) -> i64 {
+    let mut v: i64 = 64;
+    if w { v = v + 8; }
+    if r >= 8 { v = v + 4; }
+    if m >= 8 { v = v + 1; }
+    if v != 64 { x_b(mut cb[..], mut g[..], v); }
+    return 0;
+}
+
+// One opcode byte, or two (0x0F xx) when op > 255.
+fn x_op(cb: []mut u8, g: []mut NG, op: i64) -> i64 {
+    if op > 255 { x_b(mut cb[..], mut g[..], op / 256); }
+    x_b(mut cb[..], mut g[..], op % 256);
+    return 0;
+}
+
+// op r, [m + disp32] (always the disp32 form).
+fn x_mem(cb: []mut u8, g: []mut NG, w: bool, op: i64, r: i64, m: i64, disp: i64) -> i64 {
+    x_rex(mut cb[..], mut g[..], w, r, m);
+    x_op(mut cb[..], mut g[..], op);
+    x_b(mut cb[..], mut g[..], 128 + (r % 8) * 8 + m % 8);
+    if m % 8 == 4 { x_b(mut cb[..], mut g[..], 36); }  // SIB: base rsp/r12, no index
+    x_d(mut cb[..], mut g[..], disp);
+    return 0;
+}
+
+// op r, m (register form).
+fn x_rr(cb: []mut u8, g: []mut NG, w: bool, op: i64, r: i64, m: i64) -> i64 {
+    x_rex(mut cb[..], mut g[..], w, r, m);
+    x_op(mut cb[..], mut g[..], op);
+    x_b(mut cb[..], mut g[..], 192 + (r % 8) * 8 + m % 8);
+    return 0;
+}
+
+// op r, [rip + target]; `extra` immediate bytes follow the displacement.
+fn x_rip(cb: []mut u8, g: []mut NG, w: bool, op: i64, r: i64, target: i64, extra: i64) -> i64 {
+    x_rex(mut cb[..], mut g[..], w, r, 0);
+    x_op(mut cb[..], mut g[..], op);
+    x_b(mut cb[..], mut g[..], 5 + (r % 8) * 8);
+    if g[0].rec_rel {
+        let pos: i64 = g[0].pos;
+        if g[0].rdata_va != 0 && target >= g[0].rdata_va && target <= g[0].rdata_va + g[0].rdata_size {
+            if extra != 0 { g[0].obj_err = true; }
+            let roff: i64 = target - g[0].rdata_va;
+            x_rec_rel(mut cb[..], mut g[..], pos, 3, 0, roff);
+            if g[0].target == 1 { return x_d(mut cb[..], mut g[..], roff); }
+            return x_d(mut cb[..], mut g[..], 0);
+        }
+        if g[0].bss_va != 0 && target >= g[0].bss_va && target <= g[0].bss_end {
+            let boff: i64 = target - g[0].bss_va;
+            if extra == 0 {
+                x_rec_rel(mut cb[..], mut g[..], pos, 1, 0, boff);
+            } else if extra == 4 {
+                x_rec_rel(mut cb[..], mut g[..], pos, 2, 0, boff);
+            } else {
+                g[0].obj_err = true;
+            }
+            if g[0].target == 1 { return x_d(mut cb[..], mut g[..], boff); }
+            return x_d(mut cb[..], mut g[..], 0);
+        }
+        if g[0].target == 1 && g[0].idata_va != 0 && target >= g[0].idata_va {
+            let imp_id: i64 = nx_imp_from_iat(g[..], target);
+            if extra != 0 || imp_id < 0 { g[0].obj_err = true; }
+            x_rec_rel(mut cb[..], mut g[..], pos, 4, imp_id, 0);
+            return x_d(mut cb[..], mut g[..], 0);
+        }
+        g[0].obj_err = true;
+        return x_d(mut cb[..], mut g[..], 0);
+    }
+    x_d(mut cb[..], mut g[..], target - (x_va(g[..]) + 4 + extra));
+    return 0;
+}
+
+// ---- moves ----
+
+fn x_ld(cb: []mut u8, g: []mut NG, r: i64, m: i64, disp: i64) -> i64 {
+    return x_mem(mut cb[..], mut g[..], true, 139, r, m, disp);  // mov r64, [m]
+}
+
+fn x_st(cb: []mut u8, g: []mut NG, m: i64, disp: i64, r: i64) -> i64 {
+    return x_mem(mut cb[..], mut g[..], true, 137, r, m, disp);  // mov [m], r64
+}
+
+// A zero-extending load of `width` bytes (1, 2, 4 or 8).
+fn x_ldw(cb: []mut u8, g: []mut NG, width: i64, r: i64, m: i64, disp: i64) -> i64 {
+    if width == 1 { return x_mem(mut cb[..], mut g[..], false, 4022, r, m, disp); }  // movzx r32, byte
+    if width == 2 { return x_mem(mut cb[..], mut g[..], false, 4023, r, m, disp); }  // movzx r32, word
+    if width == 4 { return x_mem(mut cb[..], mut g[..], false, 139, r, m, disp); }   // mov r32
+    return x_ld(mut cb[..], mut g[..], r, m, disp);
+}
+
+// A store of the low `width` bytes of r (r is rax, rcx or rdx for width 1).
+fn x_stw(cb: []mut u8, g: []mut NG, width: i64, m: i64, disp: i64, r: i64) -> i64 {
+    if width == 1 { return x_mem(mut cb[..], mut g[..], false, 136, r, m, disp); }
+    if width == 2 {
+        x_b(mut cb[..], mut g[..], 102);
+        return x_mem(mut cb[..], mut g[..], false, 137, r, m, disp);
+    }
+    if width == 4 { return x_mem(mut cb[..], mut g[..], false, 137, r, m, disp); }
+    return x_st(mut cb[..], mut g[..], m, disp, r);
+}
+
+fn x_lea(cb: []mut u8, g: []mut NG, r: i64, m: i64, disp: i64) -> i64 {
+    return x_mem(mut cb[..], mut g[..], true, 141, r, m, disp);
+}
+
+fn x_mov(cb: []mut u8, g: []mut NG, dst: i64, src: i64) -> i64 {
+    return x_rr(mut cb[..], mut g[..], true, 137, src, dst);
+}
+
+// mov r, imm: the shortest form (sizes depend only on the value).
+fn x_imm(cb: []mut u8, g: []mut NG, r: i64, v: i64) -> i64 {
+    if v >= 0 && v < 2147483648 {
+        x_rex(mut cb[..], mut g[..], false, 0, r);
+        x_b(mut cb[..], mut g[..], 184 + r % 8);
+        return x_d(mut cb[..], mut g[..], v);
+    }
+    return x_imm64(mut cb[..], mut g[..], r, v);
+}
+
+// mov r, imm64: always ten bytes.
+fn x_imm64(cb: []mut u8, g: []mut NG, r: i64, v: i64) -> i64 {
+    x_rex(mut cb[..], mut g[..], true, 0, r);
+    x_b(mut cb[..], mut g[..], 184 + r % 8);
+    return x_q(mut cb[..], mut g[..], v);
+}
+
+fn x_immu(cb: []mut u8, g: []mut NG, r: i64, v: u64) -> i64 {
+    if v < 2147483648 {
+        return x_imm(mut cb[..], mut g[..], r, v as i64);
+    }
+    x_rex(mut cb[..], mut g[..], true, 0, r);
+    x_b(mut cb[..], mut g[..], 184 + r % 8);
+    return x_qu(mut cb[..], mut g[..], v);
+}
+
+// mov r, [rip + t]; mov [rip + t], r; lea r, [rip + t].
+fn x_ripld(cb: []mut u8, g: []mut NG, r: i64, t: i64) -> i64 {
+    return x_rip(mut cb[..], mut g[..], true, 139, r, t, 0);
+}
+
+fn x_ripst(cb: []mut u8, g: []mut NG, t: i64, r: i64) -> i64 {
+    return x_rip(mut cb[..], mut g[..], true, 137, r, t, 0);
+}
+
+fn x_riplea(cb: []mut u8, g: []mut NG, r: i64, t: i64) -> i64 {
+    return x_rip(mut cb[..], mut g[..], true, 141, r, t, 0);
+}
+
+// ---- arithmetic ----
+
+// ALU op r, [m]: 3 add, 43 sub, 59 cmp, 35 and, 11 or, 51 xor (64-bit).
+fn x_alum(cb: []mut u8, g: []mut NG, op: i64, r: i64, m: i64, disp: i64) -> i64 {
+    return x_mem(mut cb[..], mut g[..], true, op, r, m, disp);
+}
+
+// ALU op dst, src (register form): 1 add, 41 sub, 57 cmp, 33 and, 9 or, 49 xor, 133 test.
+fn x_alurr(cb: []mut u8, g: []mut NG, op: i64, dst: i64, src: i64) -> i64 {
+    return x_rr(mut cb[..], mut g[..], true, op, src, dst);
+}
+
+// ALU op r, imm32 (sign-extended): ext 0 add, 1 or, 4 and, 5 sub, 6 xor, 7 cmp.
+fn x_alui(cb: []mut u8, g: []mut NG, ext: i64, r: i64, imm: i64) -> i64 {
+    x_rr(mut cb[..], mut g[..], true, 129, ext, r);
+    return x_d(mut cb[..], mut g[..], imm);
+}
+
+// ALU op qword [rip + t], imm32.
+fn x_ripalui(cb: []mut u8, g: []mut NG, ext: i64, t: i64, imm: i64) -> i64 {
+    x_rip(mut cb[..], mut g[..], true, 129, ext, t, 4);
+    return x_d(mut cb[..], mut g[..], imm);
+}
+
+// Unary group F7 on a register: 2 not, 3 neg, 4 mul, 6 div, 7 idiv.
+fn x_f7(cb: []mut u8, g: []mut NG, ext: i64, r: i64) -> i64 {
+    return x_rr(mut cb[..], mut g[..], true, 247, ext, r);
+}
+
+fn x_f7m(cb: []mut u8, g: []mut NG, ext: i64, m: i64, disp: i64) -> i64 {
+    return x_mem(mut cb[..], mut g[..], true, 247, ext, m, disp);
+}
+
+// imul r, [m].
+fn x_imulm(cb: []mut u8, g: []mut NG, r: i64, m: i64, disp: i64) -> i64 {
+    return x_mem(mut cb[..], mut g[..], true, 4015, r, m, disp);
+}
+
+// imul dst, src, imm32.
+fn x_imuli(cb: []mut u8, g: []mut NG, dst: i64, src: i64, imm: i64) -> i64 {
+    x_rr(mut cb[..], mut g[..], true, 105, dst, src);
+    return x_d(mut cb[..], mut g[..], imm);
+}
+
+// Shift r by cl: ext 4 shl, 5 shr.
+fn x_shcl(cb: []mut u8, g: []mut NG, ext: i64, r: i64) -> i64 {
+    return x_rr(mut cb[..], mut g[..], true, 211, ext, r);
+}
+
+// inc / dec qword [rip + t]: ext 0 inc, 1 dec.
+fn x_ripinc(cb: []mut u8, g: []mut NG, ext: i64, t: i64) -> i64 {
+    return x_rip(mut cb[..], mut g[..], true, 255, ext, t, 0);
+}
+
+// setcc al; movzx eax, al.
+fn x_setcc(cb: []mut u8, g: []mut NG, cc: i64) -> i64 {
+    x_b(mut cb[..], mut g[..], 15);
+    x_b(mut cb[..], mut g[..], 144 + cc);
+    x_b(mut cb[..], mut g[..], 192);
+    x_b(mut cb[..], mut g[..], 15);
+    x_b(mut cb[..], mut g[..], 182);
+    x_b(mut cb[..], mut g[..], 192);
+    return 0;
+}
+
+fn x_xor_eax(cb: []mut u8, g: []mut NG) -> i64 {
+    x_b(mut cb[..], mut g[..], 49);
+    x_b(mut cb[..], mut g[..], 192);
+    return 0;
+}
+
+fn x_cqo(cb: []mut u8, g: []mut NG) -> i64 {
+    x_b(mut cb[..], mut g[..], 72);
+    x_b(mut cb[..], mut g[..], 153);
+    return 0;
+}
+
+fn x_rep_movsb(cb: []mut u8, g: []mut NG) -> i64 {
+    x_b(mut cb[..], mut g[..], 243);
+    x_b(mut cb[..], mut g[..], 164);
+    return 0;
+}
+
+fn x_rep_stosb(cb: []mut u8, g: []mut NG) -> i64 {
+    x_b(mut cb[..], mut g[..], 243);
+    x_b(mut cb[..], mut g[..], 170);
+    return 0;
+}
+
+fn x_syscall(cb: []mut u8, g: []mut NG) -> i64 {
+    x_b(mut cb[..], mut g[..], 15);
+    x_b(mut cb[..], mut g[..], 5);
+    return 0;
+}
+
+fn x_ret(cb: []mut u8, g: []mut NG) -> i64 {
+    return x_b(mut cb[..], mut g[..], 195);
+}
+
+// push / pop of r (rex for r8..r15).
+fn x_push(cb: []mut u8, g: []mut NG, r: i64) -> i64 {
+    x_rex(mut cb[..], mut g[..], false, 0, r);
+    return x_b(mut cb[..], mut g[..], 80 + r % 8);
+}
+
+fn x_pop(cb: []mut u8, g: []mut NG, r: i64) -> i64 {
+    x_rex(mut cb[..], mut g[..], false, 0, r);
+    return x_b(mut cb[..], mut g[..], 88 + r % 8);
+}
+
+// ---- control flow ----
+
+// call / jmp / jcc to an absolute address (rel32).
+fn x_rel32_ok(v: i64) -> bool {
+    return v >= 0 - 2147483648 && v <= 2147483647;
+}
+
+fn x_rel32(cb: []mut u8, g: []mut NG, t: i64) -> i64 {
+    let disp: i64 = t - (x_va(g[..]) + 4);
+    if g[0].rec_rel && !x_rel32_ok(disp) {
+        g[0].obj_err = true;
+        return x_d(mut cb[..], mut g[..], 0);
+    }
+    return x_d(mut cb[..], mut g[..], disp);
+}
+
+fn x_call_va(cb: []mut u8, g: []mut NG, t: i64) -> i64 {
+    x_b(mut cb[..], mut g[..], 232);
+    return x_rel32(mut cb[..], mut g[..], t);
+}
+
+fn x_jmp_va(cb: []mut u8, g: []mut NG, t: i64) -> i64 {
+    x_b(mut cb[..], mut g[..], 233);
+    return x_rel32(mut cb[..], mut g[..], t);
+}
+
+fn x_jcc_va(cb: []mut u8, g: []mut NG, cc: i64, t: i64) -> i64 {
+    x_b(mut cb[..], mut g[..], 15);
+    x_b(mut cb[..], mut g[..], 128 + cc);
+    return x_rel32(mut cb[..], mut g[..], t);
+}
+
+// call qword [rip + t] (a Windows import).
+fn x_call_ind(cb: []mut u8, g: []mut NG, t: i64) -> i64 {
+    return x_rip(mut cb[..], mut g[..], false, 255, 2, t, 0);
+}
+
+// call rel32 to an external C symbol (recorded explicitly in object mode).
+fn x_call_ext(cb: []mut u8, g: []mut NG, ext_idx: i64) -> i64 {
+    x_b(mut cb[..], mut g[..], 232);
+    if g[0].rec_rel {
+        x_rec_rel(mut cb[..], mut g[..], g[0].pos, 5, ext_idx, 0);
+    }
+    return x_d(mut cb[..], mut g[..], 0);
+}
+
+fn x_new_label(g: []mut NG, fx: []mut i64) -> i64 {
+    let l: i64 = g[0].nlab;
+    if l < g[0].lcap {
+        fx[l] = 0 - 1;
+    } else {
+        g[0].fix_over = true;
+    }
+    g[0].nlab = l + 1;
+    return l;
+}
+
+fn x_place(g: []NG, fx: []mut i64, l: i64) -> i64 {
+    if l < g[0].lcap { fx[l] = g[0].pos; }
+    return 0;
+}
+
+fn x_fixup(g: []mut NG, fx: []mut i64, l: i64) -> i64 {
+    let n: i64 = g[0].nfix;
+    if n < g[0].fcap {
+        fx[g[0].lcap + 2 * n] = g[0].pos;
+        fx[g[0].lcap + 2 * n + 1] = l;
+    } else {
+        g[0].fix_over = true;
+    }
+    g[0].nfix = n + 1;
+    return 0;
+}
+
+// jmp / jcc to label l (resolved by x_patch).
+fn x_jmp(cb: []mut u8, g: []mut NG, fx: []mut i64, l: i64) -> i64 {
+    x_b(mut cb[..], mut g[..], 233);
+    x_fixup(mut g[..], mut fx[..], l);
+    return x_d(mut cb[..], mut g[..], 0);
+}
+
+fn x_jcc(cb: []mut u8, g: []mut NG, fx: []mut i64, cc: i64, l: i64) -> i64 {
+    x_b(mut cb[..], mut g[..], 15);
+    x_b(mut cb[..], mut g[..], 128 + cc);
+    x_fixup(mut g[..], mut fx[..], l);
+    return x_d(mut cb[..], mut g[..], 0);
+}
+
+fn x_call(cb: []mut u8, g: []mut NG, fx: []mut i64, l: i64) -> i64 {
+    x_b(mut cb[..], mut g[..], 232);
+    x_fixup(mut g[..], mut fx[..], l);
+    return x_d(mut cb[..], mut g[..], 0);
+}
+
+// Resolves every fixup. Returns 1 if a label was never placed (an internal error).
+fn x_patch(cb: []mut u8, g: []NG, fx: []i64) -> i64 {
+    if g[0].fix_over || g[0].over { return 0; }
+    let mut k: i64 = 0;
+    while k < g[0].nfix {
+        let p: i64 = fx[g[0].lcap + 2 * k];
+        let l: i64 = fx[g[0].lcap + 2 * k + 1];
+        if fx[l] < 0 { return 1; }
+        let disp: i64 = fx[l] - (p + 4);
+        if g[0].rec_rel && !x_rel32_ok(disp) { return 1; }
+        x_put_d(mut cb[..], p, disp);
+        k = k + 1;
+    }
+    return 0;
+}
+
+// Starts a code unit at virtual address va with labels 0 .. nfixed - 1 reserved.
+fn x_begin(g: []mut NG, fx: []mut i64, va: i64, nfixed: i64) -> i64 {
+    g[0].pos = 0;
+    g[0].va = va;
+    g[0].over = false;
+    g[0].fix_over = false;
+    g[0].nrel = 0;
+    g[0].obj_err = false;
+    g[0].nlab = 0;
+    g[0].nfix = 0;
+    g[0].lcap = len(fx) / 2;
+    g[0].fcap = (len(fx) - g[0].lcap) / 2;
+    let mut k: i64 = 0;
+    while k < nfixed {
+        x_new_label(mut g[..], mut fx[..]);
+        k = k + 1;
+    }
+    return 0;
+}
+
+// Pads with int3 to a multiple of 16.
+fn x_align16(cb: []mut u8, g: []mut NG) -> i64 {
+    while g[0].pos % 16 != 0 {
+        x_b(mut cb[..], mut g[..], 204);
+    }
+    return 0;
+}
+
+// ---- A8 Phase III backend encoding helpers (only invoked when opt >= 64) ----
+
+// op r, [m + disp]: uses disp8 when -128 <= disp <= 127 and peep bit (1024) is active.
+fn x_mem_opt(cb: []mut u8, g: []mut NG, w: bool, op: i64, r: i64, m: i64, disp: i64) -> i64 {
+    if (g[0].opt / 1024) % 2 == 1 && disp >= 0 - 128 && disp <= 127 {
+        x_rex(mut cb[..], mut g[..], w, r, m);
+        x_op(mut cb[..], mut g[..], op);
+        x_b(mut cb[..], mut g[..], 64 + (r % 8) * 8 + m % 8);
+        if m % 8 == 4 { x_b(mut cb[..], mut g[..], 36); }
+        return x_b(mut cb[..], mut g[..], disp);
+    }
+    return x_mem(mut cb[..], mut g[..], w, op, r, m, disp);
+}
+
+fn x_ld_opt(cb: []mut u8, g: []mut NG, r: i64, m: i64, disp: i64) -> i64 {
+    return x_mem_opt(mut cb[..], mut g[..], true, 139, r, m, disp);
+}
+
+fn x_st_opt(cb: []mut u8, g: []mut NG, m: i64, disp: i64, r: i64) -> i64 {
+    return x_mem_opt(mut cb[..], mut g[..], true, 137, r, m, disp);
+}
+
+fn x_alum_opt(cb: []mut u8, g: []mut NG, op: i64, r: i64, m: i64, disp: i64) -> i64 {
+    return x_mem_opt(mut cb[..], mut g[..], true, op, r, m, disp);
+}
+
+// ALU op r, imm: uses imm8 (0x83) when -128 <= imm <= 127 and peep bit (1024) is active.
+fn x_alui_opt(cb: []mut u8, g: []mut NG, ext: i64, r: i64, imm: i64) -> i64 {
+    if (g[0].opt / 1024) % 2 == 1 && imm >= 0 - 128 && imm <= 127 {
+        x_rr(mut cb[..], mut g[..], true, 131, ext, r);
+        return x_b(mut cb[..], mut g[..], imm);
+    }
+    return x_alui(mut cb[..], mut g[..], ext, r, imm);
+}
+
+// Shift r64 by imm8 (0..63): ext 4 shl, 5 shr (REX.W C1 /ext ib).
+fn x_shimm(cb: []mut u8, g: []mut NG, ext: i64, r: i64, imm8: i64) -> i64 {
+    x_rr(mut cb[..], mut g[..], true, 193, ext, r);
+    return x_b(mut cb[..], mut g[..], imm8);
+}
+
+// imul dst, src (64-bit register form: REX.W 0F AF /r).
+fn x_imulrr(cb: []mut u8, g: []mut NG, dst: i64, src: i64) -> i64 {
+    return x_rr(mut cb[..], mut g[..], true, 4015, dst, src);
+}
+
+// mov qword [m + disp], imm32 (sign-extended).
+fn x_st_imm32(cb: []mut u8, g: []mut NG, m: i64, disp: i64, imm: i64) -> i64 {
+    x_mem_opt(mut cb[..], mut g[..], true, 199, 0, m, disp);
+    return x_d(mut cb[..], mut g[..], imm);
+}
+
+// xor r32, r32 (zero-extends to r64; clobbers flags).
+fn x_xor_r32(cb: []mut u8, g: []mut NG, r: i64) -> i64 {
+    return x_rr(mut cb[..], mut g[..], false, 49, r, r);
+}

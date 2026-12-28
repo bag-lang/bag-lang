@@ -1,0 +1,13 @@
+// case: b302-062
+// expect: reject T020
+// spec: B3-02 §5.2
+// why: x[0] = g(x): the value moves x before the store
+// ---
+fn g(p: own []u8) -> u8 {
+    return 1;
+}
+fn main() -> i64 {
+    let mut x: own []u8 = alloc [1; 2] else e { return 99; }
+    x[0] = g(x);
+    return 0;
+}

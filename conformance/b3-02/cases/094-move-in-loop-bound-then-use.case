@@ -1,0 +1,13 @@
+// case: b302-094
+// expect: reject T020
+// spec: B3-02 §5.5
+// why: the bound moves x before the loop; the loop-entry state has x dead
+// ---
+fn consume(p: own []u8) -> i64 {
+    return len(p);
+}
+fn main() -> i64 {
+    let x: own []u8 = alloc [1; 1] else e { return 99; }
+    for i in 0..consume(x) { }
+    return len(x);
+}

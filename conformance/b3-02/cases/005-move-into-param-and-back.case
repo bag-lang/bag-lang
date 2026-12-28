@@ -1,0 +1,15 @@
+// case: b302-005
+// expect: return 42
+// spec: B3-02 §4.6, §5.7
+// why: callee moves its parameter into let mut, writes, returns it
+// ---
+fn bump(p: own []i64) -> own []i64 {
+    let mut q = p;
+    q[0] = q[0] + 41;
+    return q;
+}
+fn main() -> i64 {
+    let a = alloc [1; 3] else e { return 99; }
+    let b = bump(a);
+    return b[0];
+}

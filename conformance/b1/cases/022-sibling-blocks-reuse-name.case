@@ -1,0 +1,13 @@
+// case: b1-022
+// expect: return 3
+// spec: §5.3
+// ---
+fn main() -> i64 {
+    {
+        let a = 1;
+    }
+    {
+        let a = 2;
+    }
+    return 3;
+}

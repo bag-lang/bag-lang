@@ -1,0 +1,12 @@
+// case: b8-083
+// expect: return 0
+// spec: B8-CORE §6.4
+// why: the only exit from loop is the break, after which b is dead; the reassignment is fine
+// ---
+fn main() -> i64 {
+    let mut b = alloc [0 as u8; 1] else e { return 1; }
+    loop { drop b; break; }
+    let c = alloc [0 as u8; 2] else e { return 2; }
+    b = c;
+    return len(b) - 2;
+}

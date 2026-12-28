@@ -1,0 +1,1350 @@
+// IR -> C11 emission (B8-04b): compiler/src/emit_c.cpp, line for line, so that
+// the C is byte-identical to `bagc emit-c`. The driver lowers every function
+// four times (the B3-02 heap holds one function's IR at a time): pass 1 finds
+// the module facts (owned buffers, struct allocations) and numbers the string
+// literals in first-use order; pass 2 writes the prototypes; pass 3 the frame
+// structs; pass 4 the bodies, each preceded by its chunk helpers.
+//
+// ek layout: [0, 3 * nkeys) the frame layout counters of the current function
+// (value, slice and owner storage per key; -1 when the key is unused); [s0, s0 +
+// 2 * hsize) the string table (token or -1, number); [l0, l0 + nstrings) the
+// string tokens by number. Keys are 0..6 for the value bases and 7 + sid for
+// structs (emit_c.cpp key()).
+
+struct EState {
+    nkeys: i64,
+    nstructs: i64,
+    s0: i64,
+    hsize: i64,
+    l0: i64,
+    nstrings: i64,
+    heap: bool,
+    rec: bool,
+    io: bool,
+    nlines: i64
+}
+
+fn make_estate(nstructs: i64, maxstr: i64, io: bool, nlines: i64) -> EState {
+    let nkeys: i64 = 7 + nstructs;
+    let hsize: i64 = pow2_at_least(2 * maxstr + 2);
+    return EState { nkeys: nkeys, nstructs: nstructs, s0: 3 * nkeys, hsize: hsize, l0: 3 * nkeys + 2 * hsize,
+                    nstrings: 0, heap: false, rec: false, io: io, nlines: nlines };
+}
+
+fn ek_size(es: EState, maxstr: i64) -> i64 {
+    return es.l0 + maxstr + 1;
+}
+
+// ---- C types ----
+
+fn write_c_scalar(b: i64) -> i64 {
+    match b {
+        0 => { write_stdout("int64_t"); }
+        1 => { write_stdout("uint8_t"); }
+        2 => { write_stdout("uint16_t"); }
+        3 => { write_stdout("uint32_t"); }
+        4 => { write_stdout("uint64_t"); }
+        5 => { write_stdout("bool"); }
+        6 => { write_stdout("uint8_t"); }
+        else => { write_stdout("?"); }
+    }
+    return 0;
+}
+
+fn write_tag(b: i64) -> i64 {
+    match b {
+        0 => { write_stdout("i64"); }
+        1 => { write_stdout("u8"); }
+        2 => { write_stdout("u16"); }
+        3 => { write_stdout("u32"); }
+        4 => { write_stdout("u64"); }
+        5 => { write_stdout("b"); }
+        6 => { write_stdout("e"); }
+        else => { write_stdout("S"); }
+    }
+    return 0;
+}
+
+fn key_of(t: i64) -> i64 {
+    if it_base(t) == 7 {
+        return 7 + it_sid(t);
+    }
+    return it_base(t);
+}
+
+fn write_key(k: i64) -> i64 {
+    if k >= 7 {
+        write_stdout("S");
+        return write_decimal(k - 7);
+    }
+    return write_tag(k);
+}
+
+fn write_c_value(t: i64) -> i64 {
+    if it_base(t) == 7 {
+        write_stdout("struct bag_");
+        return write_key(key_of(t));
+    }
+    return write_c_scalar(it_base(t));
+}
+
+fn write_c_max(b: i64) -> i64 {
+    match b {
+        1 => { write_stdout("UINT8_MAX"); }
+        2 => { write_stdout("UINT16_MAX"); }
+        3 => { write_stdout("UINT32_MAX"); }
+        4 => { write_stdout("UINT64_MAX"); }
+        else => { write_stdout("INT64_MAX"); }
+    }
+    return 0;
+}
+
+fn write_c_type(t: i64) -> i64 {
+    if it_slice(t) {
+        write_stdout("struct bag_slice_");
+        return write_key(key_of(t));
+    }
+    if it_own(t) {
+        write_stdout("struct bag_own_");
+        return write_key(key_of(t));
+    }
+    return write_c_value(t);
+}
+
+// ---- names ----
+
+fn write_c_fn(source: []u8, sy: []Sym, s: i64) -> i64 {
+    write_stdout("bag_fn_");
+    write_decimal(sy[s].index);
+    write_stdout("_");
+    return write_sym_prefix(source[..], sy[..], s, 40);
+}
+
+fn write_c_frame(source: []u8, sy: []Sym, s: i64) -> i64 {
+    write_stdout("bag_frame_");
+    write_decimal(sy[s].index);
+    write_stdout("_");
+    return write_sym_prefix(source[..], sy[..], s, 40);
+}
+
+fn fn_sym_of(source: []u8, nd: []Node, sy: []Sym, wk: []i64, cs: []CheckState, ls: []LState) -> i64 {
+    return sym_at(source[..], sy[..], wk[..], cs[..], nd[ls[0].fn_node].pos);
+}
+
+// ---- frame layout (emit_c.cpp layout_of) ----
+
+fn class_of(t: i64) -> i64 {
+    if it_slice(t) { return 1; }
+    if it_own(t) { return 2; }
+    return 0;
+}
+
+// The index of a new value of type t (n elements for an array) in its frame array.
+fn e_place(ek: []mut i64, es: []EState, t: i64, n: i64) -> i64 {
+    let at: i64 = class_of(t) * es[0].nkeys + key_of(t);
+    if ek[at] < 0 {
+        ek[at] = 0;
+    }
+    let index: i64 = ek[at];
+    if class_of(t) == 0 {
+        ek[at] = index + n;
+    } else {
+        ek[at] = index + 1;
+    }
+    return index;
+}
+
+fn e_layout(sl: []mut Slot, lw: []mut i64, ls: []LState, ek: []mut i64, es: []EState) -> i64 {
+    let mut k: i64 = 0;
+    while k < 3 * es[0].nkeys {
+        ek[k] = 0 - 1;
+        k = k + 1;
+    }
+    let mut s: i64 = 0;
+    while s < ls[0].nslot {
+        let mut n: i64 = 1;
+        if sl[s].array { n = sl[s].alen; }
+        sl[s].pkey = key_of(sl[s].ty);
+        sl[s].pidx = e_place(mut ek[..], es[..], sl[s].ty, n);
+        s = s + 1;
+    }
+    let mut t: i64 = 0;
+    while t < ls[0].ntemp {
+        lw[ls[0].x0 + t] = e_place(mut ek[..], es[..], temp_ty(lw[..], ls[..], t), 1);
+        t = t + 1;
+    }
+    return 0;
+}
+
+// A place without its "F->" (the frame comment's form).
+fn write_place_body(t: i64, index: i64) -> i64 {
+    if it_slice(t) {
+        write_stdout("s_");
+    } else if it_own(t) {
+        write_stdout("o_");
+    }
+    write_key(key_of(t));
+    write_stdout("[");
+    write_decimal(index);
+    write_stdout("]");
+    return 0;
+}
+
+fn write_place(t: i64, index: i64) -> i64 {
+    write_stdout("F->");
+    return write_place_body(t, index);
+}
+
+fn write_slot_lv(sl: []Slot, s: i64) -> i64 {
+    return write_place(sl[s].ty, sl[s].pidx);
+}
+
+fn write_temp(lw: []i64, ls: []LState, t: i64) -> i64 {
+    return write_place(temp_ty(lw[..], ls[..], t), lw[ls[0].x0 + t]);
+}
+
+// Operand n of instruction i.
+fn arg_of(lw: []i64, ls: []LState, i: Inst, n: i64) -> i64 {
+    return lw[ls[0].p0 + i.a0 + n];
+}
+
+fn write_arg(lw: []i64, ls: []LState, i: Inst, n: i64) -> i64 {
+    return write_temp(lw[..], ls[..], arg_of(lw[..], ls[..], i, n));
+}
+
+fn arg_base(lw: []i64, ls: []LState, i: Inst, n: i64) -> i64 {
+    return it_base(temp_ty(lw[..], ls[..], arg_of(lw[..], ls[..], i, n)));
+}
+
+fn write_dst(lw: []i64, ls: []LState, i: Inst) -> i64 {
+    if i.dst >= 0 {
+        write_temp(lw[..], ls[..], i.dst);
+    }
+    return 0;
+}
+
+// n_of: the array length, at least 1.
+fn write_count(ek: []i64, at: i64) -> i64 {
+    if ek[at] <= 0 {
+        write_stdout("1");
+        return 0;
+    }
+    return write_decimal(ek[at]);
+}
+
+// An array slot's element: F->key[start + <then the caller writes k>].
+fn write_array_elem_open(sl: []Slot, s: i64) -> i64 {
+    write_stdout("F->");
+    write_key(sl[s].pkey);
+    write_stdout("[");
+    write_decimal(sl[s].pidx);
+    write_stdout(" + ");
+    return 0;
+}
+
+// The checked lvalue of element (operand 0) of sequence slot s (emit_c.cpp element).
+fn write_element(lw: []i64, ls: []LState, sl: []Slot, i: Inst) -> i64 {
+    let s: i64 = i.slot;
+    if sl[s].array {
+        write_array_elem_open(sl[..], s);
+        write_stdout("bag_index(");
+        write_arg(lw[..], ls[..], i, 0);
+        write_stdout(", INT64_C(");
+        write_decimal(sl[s].alen);
+        write_stdout("))]");
+        return 0;
+    }
+    write_slot_lv(sl[..], s);
+    write_stdout(".p[bag_index(");
+    write_arg(lw[..], ls[..], i, 0);
+    write_stdout(", ");
+    write_slot_lv(sl[..], s);
+    write_stdout(".n)]");
+    return 0;
+}
+
+fn write_seq_len(sl: []Slot, s: i64) -> i64 {
+    if sl[s].array {
+        write_stdout("INT64_C(");
+        write_decimal(sl[s].alen);
+        write_stdout(")");
+        return 0;
+    }
+    write_slot_lv(sl[..], s);
+    write_stdout(".n");
+    return 0;
+}
+
+fn write_c_label(bl: []IBlock, b: i64) -> i64 {
+    write_stdout("L_");
+    return write_label(bl[..], b, false);
+}
+
+// ---- string literals ----
+
+fn str_hash(source: []u8, token: i64) -> i64 {
+    let mut h: i64 = 0;
+    let mut k: i64 = token + 1;
+    while source[k] != '"' {
+        let x: Escape = str_byte(source[..], k);
+        h = (h * 31 + (x.value as i64)) % 1000000007;
+        k = x.next;
+    }
+    return h;
+}
+
+// The string table position of the string with token's bytes (its entry, or the empty one to fill).
+fn str_find(source: []u8, ek: []i64, es: []EState, token: i64) -> i64 {
+    let mut k: i64 = hash_slot(str_hash(source[..], token), es[0].hsize);
+    loop {
+        let at: i64 = es[0].s0 + 2 * k;
+        if ek[at] < 0 || str_same(source[..], ek[at], token) {
+            return at;
+        }
+        k = (k + 1) % es[0].hsize;
+    }
+}
+
+fn str_intern(source: []u8, ek: []mut i64, es: []mut EState, token: i64) -> i64 {
+    let at: i64 = str_find(source[..], ek[..], es[..], token);
+    if ek[at] < 0 {
+        ek[at] = token;
+        ek[at + 1] = es[0].nstrings;
+        ek[es[0].l0 + es[0].nstrings] = token;
+        es[0].nstrings = es[0].nstrings + 1;
+    }
+    return 0;
+}
+
+fn write_string_table(source: []u8, ek: []i64, es: []EState) -> i64 {
+    if es[0].nstrings == 0 {
+        return 0;
+    }
+    write_stdout("\n/* String literals (B8-CORE \xc2\xa74.6): never written. */\n");
+    let mut n: i64 = 0;
+    while n < es[0].nstrings {
+        let token: i64 = ek[es[0].l0 + n];
+        let size: i64 = str_len(source[..], token);
+        write_stdout("static uint8_t bag_str_");
+        write_decimal(n);
+        write_stdout("[");
+        if size == 0 { write_decimal(1); } else { write_decimal(size); }
+        write_stdout("] = {");
+        if size == 0 { write_stdout("0"); }
+        let mut k: i64 = token + 1;
+        let mut first: bool = true;
+        while source[k] != '"' {
+            let x: Escape = str_byte(source[..], k);
+            if !first { write_stdout(","); }
+            write_decimal(x.value as i64);
+            first = false;
+            k = x.next;
+        }
+        write_stdout("};\n");
+        n = n + 1;
+    }
+    return 0;
+}
+
+// ---- pass 1: module facts ----
+
+fn e_scan(source: []u8, ins: []PInst, bl: []IBlock, sl: []Slot, lw: []i64, ls: []LState, ek: []mut i64,
+          es: []mut EState) -> i64 {
+    let mut s: i64 = 0;
+    while s < ls[0].nslot {
+        if it_own(sl[s].ty) { es[0].heap = true; }
+        s = s + 1;
+    }
+    let mut t: i64 = 0;
+    while t < ls[0].ntemp {
+        if it_own(temp_ty(lw[..], ls[..], t)) { es[0].heap = true; }
+        t = t + 1;
+    }
+    let mut b: i64 = 0;
+    while b < ls[0].nblock {
+        let mut k: i64 = bl[b].first;
+        while k >= 0 {
+            let i: Inst = unpack_inst(ins[k]);
+            if i.op == op_alloc() && it_base(i.ty) == 7 { es[0].rec = true; }
+            if i.op == op_const_str() {
+                str_intern(source[..], mut ek[..], mut es[..], i.str);
+            }
+            k = i.next;
+        }
+        b = b + 1;
+    }
+    return 0;
+}
+
+// ---- the module's fixed parts ----
+
+fn e_runtime(es: []EState) -> i64 {
+    let heap: bool = es[0].heap;
+    let io: bool = es[0].io;
+    rt_head();
+    if heap { rt_heap_decls(); }
+    if io { rt_io_decls(); } else { rt_no_io_decls(); }
+    rt_mid();
+    if heap { rt_heap_sweep(); }
+    if io { rt_io_trap_out(); } else { rt_trap_out(); }
+    rt_tail();
+    if heap { rt_heap(); }
+    if io { rt_io(); }
+    if heap && es[0].rec { rt_heap_rec(); }
+    return 0;
+}
+
+fn e_struct_decls(source: []u8, nd: []Node, tn: []TName, sy: []Sym, wk: []i64, cs: []CheckState, lw: []i64,
+                  es: []EState) -> i64 {
+    if es[0].nstructs == 0 {
+        return 0;
+    }
+    write_stdout("\n/* Structs (B8-CORE \xc2\xa74.3; layout unspecified, ADR-0024 D4). */\n");
+    let mut k: i64 = 0;
+    while k < es[0].nstructs {
+        let d: i64 = lw[k];
+        write_stdout("struct bag_S");
+        write_decimal(k);
+        write_stdout(" {  /* ");
+        write_stdout(source[nd[d].pos..name_end(source[..], nd[d].pos)]);
+        write_stdout(" */\n");
+        let mut f: i64 = nd[d].a;
+        let mut j: i64 = 0;
+        while f >= 0 {
+            write_stdout("    ");
+            write_c_value(value_ty(source[..], tn[..], sy[..], wk[..], cs[..], nd[f].b));
+            write_stdout(" f");
+            write_decimal(j);
+            write_stdout(";  /* ");
+            write_stdout(source[nd[f].pos..name_end(source[..], nd[f].pos)]);
+            write_stdout(" */\n");
+            f = nd[f].next;
+            j = j + 1;
+        }
+        write_stdout("};\nstruct bag_slice_S");
+        write_decimal(k);
+        write_stdout(" { struct bag_S");
+        write_decimal(k);
+        write_stdout(" *p; int64_t n; };\n");
+        if es[0].heap {
+            write_stdout("struct bag_own_S");
+            write_decimal(k);
+            write_stdout(" { struct bag_S");
+            write_decimal(k);
+            write_stdout(" *p; int64_t n; };\n");
+        }
+        k = k + 1;
+    }
+    return 0;
+}
+
+fn e_header(source: []u8, nd: []Node, tn: []TName, sy: []Sym, wk: []i64, cs: []CheckState, lw: []i64, ek: []i64,
+            es: []EState) -> i64 {
+    write_stdout("/* Generated by bagc from stdin.\n");
+    write_stdout(" * Semantics: docs/spec/B1-CORE.md, docs/spec/B3-CORE.md; backend contract: docs/adr/0013, 0016. */\n");
+    e_runtime(es[..]);
+    e_struct_decls(source[..], nd[..], tn[..], sy[..], wk[..], cs[..], lw[..], es[..]);
+    write_string_table(source[..], ek[..], es[..]);
+    write_stdout("\n/* Prototypes (functions may be mutually recursive). */\n");
+    return 0;
+}
+
+fn e_main(source: []u8, nd: []Node, sy: []Sym, wk: []i64, cs: []CheckState, es: []EState, root: i64) -> i64 {
+    write_stdout("int main(void) {\n   ");
+    write_stdout(" (void)bag_add; (void)bag_sub; (void)bag_mul; (void)bag_neg; (void)bag_div; (void)bag_rem;");
+    write_stdout(" (void)bag_from_i64; (void)bag_from_u64; (void)bag_to_i64; (void)bag_index; (void)bag_range;");
+    let mut b: i64 = 1;
+    while b <= 4 {
+        let mut op: i64 = 0;
+        while op < 7 {
+            write_stdout(" (void)bag_");
+            match op {
+                0 => { write_stdout("add"); }
+                1 => { write_stdout("sub"); }
+                2 => { write_stdout("mul"); }
+                3 => { write_stdout("div"); }
+                4 => { write_stdout("rem"); }
+                5 => { write_stdout("shl"); }
+                else => { write_stdout("shr"); }
+            }
+            write_stdout("_");
+            write_tag(b);
+            write_stdout(";");
+            op = op + 1;
+        }
+        b = b + 1;
+    }
+    if es[0].heap { write_stdout(" (void)bag_heap_alloc; (void)bag_heap_free;"); }
+    if es[0].heap && es[0].rec { write_stdout(" (void)bag_heap_alloc_rec;"); }
+    if es[0].io { write_stdout(" (void)bag_io_read; (void)bag_io_write;"); }
+    write_stdout("\n   ");
+    let mut f: i64 = root;
+    while f >= 0 {
+        if nd[f].kind == NodeKind.IFn {
+            write_stdout(" (void)");
+            write_c_fn(source[..], sy[..], sym_at(source[..], sy[..], wk[..], cs[..], nd[f].pos));
+            write_stdout(";");
+        }
+        f = nd[f].next;
+    }
+    let m: i64 = sym_find(source[..], sy[..], wk[..], cs[..], "main");
+    if es[0].io {
+        write_stdout("\n#ifdef _WIN32\n    _setmode(_fileno(stdin), _O_BINARY);\n    _setmode(_fileno(stdout), _O_BINARY);\n");
+        write_stdout("    _setmode(_fileno(stderr), _O_BINARY);\n#endif\n");
+        write_stdout("#ifdef SIGPIPE\n    signal(SIGPIPE, SIG_IGN);\n#endif\n#ifdef SIGXFSZ\n    signal(SIGXFSZ, SIG_IGN);\n#endif\n    int64_t r = ");
+        write_c_fn(source[..], sy[..], m);
+        write_stdout("();\n    char line[40];\n    snprintf(line, sizeof line, \"return %\" PRId64 \"\\n\", r);\n");
+        write_stdout("    bag_io_outcome(line);\n    return r == 0 ? 0 : 1;\n}\n");
+        return 0;
+    }
+    write_stdout("\n#ifdef _WIN32\n    _setmode(_fileno(stdout), _O_BINARY);\n#endif\n");
+    write_stdout("#ifdef SIGPIPE\n    signal(SIGPIPE, SIG_IGN);\n#endif\n#ifdef SIGXFSZ\n    signal(SIGXFSZ, SIG_IGN);\n#endif\n    int64_t r = ");
+    write_c_fn(source[..], sy[..], m);
+    write_stdout("();\n    if (printf(\"return %\" PRId64 \"\\n\", r) < 0 || fflush(stdout) != 0) bag_io_fail();\n    return 0;\n}\n");
+    return 0;
+}
+
+// ---- per function ----
+
+fn fn_ret_ty(source: []u8, nd: []Node, tn: []TName, sy: []Sym, wk: []i64, cs: []CheckState, ls: []LState) -> i64 {
+    return to_ty(source[..], tn[..], sy[..], wk[..], cs[..], nd[ls[0].fn_node].b);
+}
+
+fn e_signature(source: []u8, nd: []Node, tn: []TName, sy: []Sym, wk: []i64, cs: []CheckState, ins: []PInst, bl: []IBlock, sl: []Slot, lw: []i64, ls: []LState, ek: []i64, es: []EState, lines: []i64) -> i64 {
+    let f: i64 = ls[0].fn_node;
+    let fallible: bool = nd[f].c >= 0;
+    write_stdout("static ");
+    write_c_type(fn_ret_ty(source[..], nd[..], tn[..], sy[..], wk[..], cs[..], ls[..]));
+    write_stdout(" ");
+    write_c_fn(source[..], sy[..], fn_sym_of(source[..], nd[..], sy[..], wk[..], cs[..], ls[..]));
+    write_stdout("(");
+    let mut p: i64 = 0;
+    while p < ls[0].nparams {
+        if p > 0 { write_stdout(", "); }
+        write_c_type(sl[p].ty);
+        write_stdout(" p");
+        write_decimal(p);
+        p = p + 1;
+    }
+    if fallible {
+        if ls[0].nparams > 0 { write_stdout(", "); }
+        write_stdout("uint8_t *bag_err");
+    }
+    if ls[0].nparams == 0 && !fallible {
+        write_stdout("void");
+    }
+    write_stdout(")");
+    return 0;
+}
+
+fn e_frame(source: []u8, nd: []Node, tn: []TName, sy: []Sym, wk: []i64, cs: []CheckState, ins: []PInst, bl: []IBlock, sl: []Slot, lw: []i64, ls: []LState, ek: []i64, es: []EState, lines: []i64) -> i64 {
+    let fs: i64 = fn_sym_of(source[..], nd[..], sy[..], wk[..], cs[..], ls[..]);
+    let n: i64 = es[0].nkeys;
+    write_stdout("struct ");
+    write_c_frame(source[..], sy[..], fs);
+    write_stdout(" {  /* ");
+    write_sym(source[..], sy[..], fs);
+    write_stdout(" */\n");
+    let mut b: i64 = 0;
+    while b < 7 {
+        write_stdout("    ");
+        write_c_scalar(b);
+        write_stdout(" ");
+        write_tag(b);
+        write_stdout("[");
+        write_count(ek[..], b);
+        write_stdout("];\n");
+        b = b + 1;
+    }
+    b = 0;
+    while b < 6 {
+        write_stdout("    struct bag_slice_");
+        write_tag(b);
+        write_stdout(" s_");
+        write_tag(b);
+        write_stdout("[");
+        write_count(ek[..], n + b);
+        write_stdout("];\n");
+        b = b + 1;
+    }
+    if es[0].heap {
+        b = 0;
+        while b < 6 {
+            write_stdout("    struct bag_own_");
+            write_tag(b);
+            write_stdout(" o_");
+            write_tag(b);
+            write_stdout("[");
+            write_count(ek[..], 2 * n + b);
+            write_stdout("];\n");
+            b = b + 1;
+        }
+    }
+    let mut k: i64 = 7;
+    while k < n {
+        if ek[k] >= 0 {
+            write_stdout("    struct bag_");
+            write_key(k);
+            write_stdout(" ");
+            write_key(k);
+            write_stdout("[");
+            write_count(ek[..], k);
+            write_stdout("];\n");
+        }
+        if ek[n + k] >= 0 {
+            write_stdout("    struct bag_slice_");
+            write_key(k);
+            write_stdout(" s_");
+            write_key(k);
+            write_stdout("[");
+            write_count(ek[..], n + k);
+            write_stdout("];\n");
+        }
+        if ek[2 * n + k] >= 0 {
+            write_stdout("    struct bag_own_");
+            write_key(k);
+            write_stdout(" o_");
+            write_key(k);
+            write_stdout("[");
+            write_count(ek[..], 2 * n + k);
+            write_stdout("];\n");
+        }
+        k = k + 1;
+    }
+    write_stdout("    /* slots:");
+    let mut s: i64 = 0;
+    while s < ls[0].nslot {
+        write_stdout(" ");
+        write_slot_name(source[..], sy[..], sl[s]);
+        write_stdout("=");
+        write_place_body(sl[s].ty, sl[s].pidx);
+        if sl[s].array {
+            write_stdout("+");
+            write_decimal(sl[s].alen);
+        }
+        s = s + 1;
+    }
+    write_stdout(" */\n};\n\n");
+    return 0;
+}
+
+fn write_release() -> i64 {
+    write_stdout("free(F); bag_live[bag_depth - 1] = NULL; bag_depth--; ");
+    return 0;
+}
+
+fn write_arith(op: i64, b: i64) -> i64 {
+    write_stdout("bag_");
+    if op == op_add() { write_stdout("add"); }
+    if op == op_sub() { write_stdout("sub"); }
+    if op == op_mul() { write_stdout("mul"); }
+    if op == op_div() { write_stdout("div"); }
+    if op == op_rem() { write_stdout("rem"); }
+    if b != 0 {
+        write_stdout("_");
+        write_tag(b);
+    }
+    return 0;
+}
+
+fn write_cmp(op: i64) -> i64 {
+    if op == op_lt() { write_stdout("<"); }
+    if op == op_le() { write_stdout("<="); }
+    if op == op_gt() { write_stdout(">"); }
+    if op == op_ge() { write_stdout(">="); }
+    if op == op_eq() { write_stdout("=="); }
+    if op == op_ne() { write_stdout("!="); }
+    if op == op_and() { write_stdout("&"); }
+    if op == op_or() { write_stdout("|"); }
+    if op == op_xor() { write_stdout("^"); }
+    return 0;
+}
+
+// emit_c.cpp cast_c: `v as to` for v (operand 0 of i) of base `from`.
+fn write_cast(lw: []i64, ls: []LState, i: Inst, from: i64, to: i64) -> i64 {
+    if to == 0 {
+        if from == 0 {
+            return write_arg(lw[..], ls[..], i, 0);
+        }
+        write_stdout("bag_to_i64((uint64_t)");
+        write_arg(lw[..], ls[..], i, 0);
+        write_stdout(")");
+        return 0;
+    }
+    write_stdout("(");
+    write_c_scalar(to);
+    write_stdout(")");
+    if from == 0 {
+        write_stdout("bag_from_i64(");
+    } else {
+        write_stdout("bag_from_u64((uint64_t)");
+    }
+    write_arg(lw[..], ls[..], i, 0);
+    write_stdout(", ");
+    write_c_max(to);
+    write_stdout(")");
+    return 0;
+}
+
+fn write_args(lw: []i64, ls: []LState, i: Inst, from: i64) -> i64 {
+    let mut a: i64 = from;
+    while a < i.na {
+        if a > from { write_stdout(", "); }
+        write_arg(lw[..], ls[..], i, a);
+        a = a + 1;
+    }
+    return 0;
+}
+
+fn e_slice(lw: []i64, ls: []LState, sl: []Slot, i: Inst) -> i64 {
+    let s: i64 = i.slot;
+    if i.na > 0 {
+        write_stdout("bag_range(");
+        write_args(lw[..], ls[..], i, 0);
+        write_stdout(", ");
+        write_seq_len(sl[..], s);
+        write_stdout("); ");
+    }
+    write_dst(lw[..], ls[..], i);
+    write_stdout(" = (");
+    write_c_type(temp_ty(lw[..], ls[..], i.dst));
+    write_stdout("){");
+    if sl[s].array {
+        write_stdout("&");
+        write_array_elem_open(sl[..], s);
+        write_stdout("0]");
+    } else {
+        write_slot_lv(sl[..], s);
+        write_stdout(".p");
+    }
+    if i.na == 0 {
+        write_stdout(", ");
+        write_seq_len(sl[..], s);
+        write_stdout("};");
+        return 0;
+    }
+    write_stdout(" + ");
+    write_arg(lw[..], ls[..], i, 0);
+    write_stdout(", ");
+    write_arg(lw[..], ls[..], i, 1);
+    write_stdout(" - ");
+    write_arg(lw[..], ls[..], i, 0);
+    write_stdout("};");
+    return 0;
+}
+
+fn e_alloc(source: []u8, nd: []Node, sy: []Sym, wk: []i64, cs: []CheckState, lw: []i64, ls: []LState, i: Inst) -> i64 {
+    let elem: i64 = it_elem(i.ty);
+    write_stdout("{ uint8_t e_; ");
+    write_c_value(elem);
+    write_stdout(" *p_ = (");
+    write_c_value(elem);
+    write_stdout(" *)");
+    if it_base(i.ty) == 7 {
+        write_stdout("bag_heap_alloc_rec(");
+        write_arg(lw[..], ls[..], i, 1);
+        write_stdout(", UINT64_C(");
+        write_decimal(sy[sym_at(source[..], sy[..], wk[..], cs[..], nd[lw[it_sid(i.ty)]].pos)].size);
+        write_stdout("), sizeof(");
+    } else {
+        write_stdout("bag_heap_alloc(");
+        write_arg(lw[..], ls[..], i, 1);
+        write_stdout(", sizeof(");
+    }
+    write_c_value(elem);
+    write_stdout("), &e_); if (p_ != NULL) { int64_t k; for (k = 0; k < ");
+    write_arg(lw[..], ls[..], i, 1);
+    write_stdout("; k++) p_[k] = ");
+    write_arg(lw[..], ls[..], i, 0);
+    write_stdout("; } ");
+    write_dst(lw[..], ls[..], i);
+    write_stdout(".p = p_; ");
+    write_dst(lw[..], ls[..], i);
+    write_stdout(".n = p_ != NULL ? ");
+    write_arg(lw[..], ls[..], i, 1);
+    write_stdout(" : 0; ");
+    write_temp(lw[..], ls[..], i.dst2);
+    write_stdout(" = e_; }");
+    return 0;
+}
+
+// Ret and Fail: leave the frame and return.
+fn e_return(source: []u8, nd: []Node, tn: []TName, sy: []Sym, wk: []i64, cs: []CheckState, ins: []PInst, bl: []IBlock, sl: []Slot, lw: []i64, ls: []LState, ek: []i64, es: []EState, lines: []i64, i: Inst) -> i64 {
+    let ret: i64 = fn_ret_ty(source[..], nd[..], tn[..], sy[..], wk[..], cs[..], ls[..]);
+    if i.op == op_ret() {
+        write_stdout("{ const ");
+        write_c_type(ret);
+        write_stdout(" r = ");
+        write_arg(lw[..], ls[..], i, 0);
+        write_stdout("; ");
+        if nd[ls[0].fn_node].c >= 0 { write_stdout("*bag_err = 0; "); }
+        write_release();
+        write_stdout("return r; }");
+        return 0;
+    }
+    if it_base(ret) == 7 && !it_own(ret) {
+        write_stdout("{ static const ");
+        write_c_type(ret);
+        write_stdout(" z_; const uint8_t e = ");
+        write_arg(lw[..], ls[..], i, 0);
+        write_stdout("; *bag_err = e; ");
+        write_release();
+        write_stdout("return z_; }");
+        return 0;
+    }
+    write_stdout("{ const uint8_t e = ");
+    write_arg(lw[..], ls[..], i, 0);
+    write_stdout("; *bag_err = e; ");
+    write_release();
+    write_stdout("return (");
+    write_c_type(ret);
+    if it_own(ret) { write_stdout("){NULL, 0}; }"); } else { write_stdout(")0; }"); }
+    return 0;
+}
+
+// Ops on one slot that need no operand temporaries beyond the first: Load, Store, Len, Take, Drop, ArrayFill, ArraySet.
+fn e_slot_op(lw: []i64, ls: []LState, sl: []Slot, i: Inst) -> i64 {
+    let op: i64 = i.op;
+    let s: i64 = i.slot;
+    if op == op_load() || op == op_len() || op == op_take() {
+        write_dst(lw[..], ls[..], i);
+        write_stdout(" = ");
+        if op == op_len() {
+            write_seq_len(sl[..], s);
+            write_stdout(";");
+            return 0;
+        }
+        write_slot_lv(sl[..], s);
+        write_stdout(";");
+        if op == op_load() { return 0; }
+        write_stdout(" ");
+    }
+    if op == op_store() {
+        write_slot_lv(sl[..], s);
+        write_stdout(" = ");
+        write_arg(lw[..], ls[..], i, 0);
+        write_stdout(";");
+        return 0;
+    }
+    if op == op_drop() {
+        write_stdout("bag_heap_free(");
+        write_slot_lv(sl[..], s);
+        write_stdout(".p); ");
+    }
+    if op == op_take() || op == op_drop() {
+        write_slot_lv(sl[..], s);
+        write_stdout(".p = NULL; ");
+        write_slot_lv(sl[..], s);
+        write_stdout(".n = 0;");
+        return 0;
+    }
+    if op == op_array_fill() {
+        let mut count: i64 = sl[s].alen;
+        if i.imm > 0 { count = i.imm; }
+        write_stdout("{ int64_t k; for (k = 0; k < INT64_C(");
+        write_decimal(count);
+        write_stdout("); k++) ");
+        write_array_elem_open(sl[..], s);
+        if i.uimm > 0 {
+            write_u64(i.uimm);
+            write_stdout(" + ");
+        }
+        write_stdout("k] = ");
+        write_arg(lw[..], ls[..], i, 0);
+        write_stdout("; }");
+        return 0;
+    }
+    if op == op_array_data() {
+        let et: i64 = sl[s].ty;
+        write_stdout("{ static const ");
+        write_c_value(et);
+        write_stdout(" values[] = {\n");
+        let mut k: i64 = 0;
+        while k < i.nq {
+            let raw: i64 = lw[ls[0].p0 + i.q0 + k];
+            if et == it_bool() {
+                if raw != 0 { write_stdout("        true,\n"); } else { write_stdout("        false,\n"); }
+            } else if et == it_i64() {
+                if raw == 0 - 9223372036854775807 - 1 {
+                    write_stdout("        (-INT64_C(9223372036854775807) - 1),\n");
+                } else {
+                    write_stdout("        INT64_C(");
+                    write_i64(raw);
+                    write_stdout("),\n");
+                }
+            } else {
+                write_stdout("        UINT64_C(");
+                write_u64(unsigned_bits(raw));
+                write_stdout("),\n");
+            }
+            k = k + 1;
+        }
+        write_stdout("    }; for (int64_t k = 0; k < INT64_C(");
+        write_decimal(i.nq);
+        write_stdout("); ++k) ");
+        write_array_elem_open(sl[..], s);
+        if i.uimm > 0 {
+            write_u64(i.uimm);
+            write_stdout(" + ");
+        }
+        write_stdout("k] = values[k]; }");
+        return 0;
+    }
+    // ArraySet
+    write_array_elem_open(sl[..], s);
+    write_u64(i.uimm);
+    write_stdout("] = ");
+    write_arg(lw[..], ls[..], i, 0);
+    write_stdout(";");
+    return 0;
+}
+
+// One C line for instruction k, with its source position (emit_c.cpp emit_function's switch).
+fn e_line(source: []u8, nd: []Node, tn: []TName, sy: []Sym, wk: []i64, cs: []CheckState, ins: []PInst, bl: []IBlock, sl: []Slot, lw: []i64, ls: []LState, ek: []i64, es: []EState, lines: []i64, k: i64) -> i64 {
+    let i: Inst = unpack_inst(ins[k]);
+    let op: i64 = i.op;
+    write_stdout("    ");
+    if op == op_load() || op == op_store() || op == op_len() || op == op_take() || op == op_drop() ||
+       op == op_array_fill() || op == op_array_set() || op == op_array_data() {
+        e_slot_op(lw[..], ls[..], sl[..], i);
+    } else if op == op_index_store() || op == op_store_field() || op == op_index_store_field() {
+        if op == op_store_field() {
+            write_slot_lv(sl[..], i.slot);
+        } else {
+            write_element(lw[..], ls[..], sl[..], i);
+        }
+        let mut q: i64 = 0;
+        while q < i.nq {
+            write_stdout(".f");
+            write_decimal(lw[ls[0].p0 + i.q0 + q]);
+            q = q + 1;
+        }
+        write_stdout(" = ");
+        write_arg(lw[..], ls[..], i, i.na - 1);
+        write_stdout(";");
+    } else if op == op_slice() {
+        e_slice(lw[..], ls[..], sl[..], i);
+    } else if op == op_jmp() {
+        write_stdout("goto ");
+        write_c_label(bl[..], i.target);
+        write_stdout(";");
+    } else if op == op_br() {
+        write_stdout("if (");
+        write_arg(lw[..], ls[..], i, 0);
+        write_stdout(") goto ");
+        write_c_label(bl[..], i.target);
+        write_stdout("; else goto ");
+        write_c_label(bl[..], i.target2);
+        write_stdout(";");
+    } else if op == op_match() {
+        e_match(bl[..], lw[..], ls[..], i);
+    } else if op == op_ret() || op == op_fail() {
+        e_return(source[..], nd[..], tn[..], sy[..], wk[..], cs[..], ins[..], bl[..], sl[..], lw[..], ls[..], ek[..], es[..], lines[..], i);
+    } else if op == op_alloc() {
+        e_alloc(source[..], nd[..], sy[..], wk[..], cs[..], lw[..], ls[..], i);
+    } else {
+        e_value(source[..], nd[..], tn[..], sy[..], wk[..], cs[..], ins[..], bl[..], sl[..], lw[..], ls[..], ek[..], es[..], lines[..], i);
+    }
+    write_stdout("  /* ");
+    write_line_col(lines[..], es[0].nlines, i.pos);
+    write_stdout(" */\n");
+    return 0;
+}
+
+fn e_match(bl: []IBlock, lw: []i64, ls: []LState, i: Inst) -> i64 {
+    let base: i64 = ls[0].p0 + i.q0;
+    let mut singleton: bool = i.nq <= 1023;
+    let mut k: i64 = 0;
+    while singleton && k < i.nq {
+        singleton = lw[base + 3 * k] == lw[base + 3 * k + 1];
+        k = k + 1;
+    }
+    if singleton {
+        write_stdout("switch ((uint64_t)");
+        write_arg(lw[..], ls[..], i, 0);
+        write_stdout(") {\n");
+        k = 0;
+        while k < i.nq {
+            let at: i64 = base + 3 * k;
+            write_stdout("    case UINT64_C(");
+            write_u64(match_low(lw[..], at));
+            write_stdout("): goto ");
+            write_c_label(bl[..], lw[at + 2]);
+            write_stdout(";\n");
+            k = k + 1;
+        }
+        write_stdout("    default: goto ");
+        write_c_label(bl[..], i.target);
+        write_stdout(";\n    }");
+        return 0;
+    }
+    write_stdout("{\n        static const struct { uint64_t lo, hi; int arm; } cases[] = {\n");
+    k = 0;
+    while k < i.nq {
+        let at: i64 = base + 3 * k;
+        write_stdout("            {UINT64_C(");
+        write_u64(match_low(lw[..], at));
+        write_stdout("), UINT64_C(");
+        write_u64(match_high(lw[..], at));
+        write_stdout("), ");
+        write_decimal(lw[at + 2] - i.target2);
+        write_stdout("},\n");
+        k = k + 1;
+    }
+    write_stdout("        };\n        const uint64_t key = (uint64_t)");
+    write_arg(lw[..], ls[..], i, 0);
+    write_stdout(";\n        size_t lo = 0, hi = sizeof cases / sizeof cases[0];\n        int arm = ");
+    write_decimal(i.target - i.target2);
+    write_stdout(";\n        while (lo < hi) {\n");
+    write_stdout("            size_t mid = lo + (hi - lo) / 2;\n");
+    write_stdout("            if (key < cases[mid].lo) hi = mid;\n");
+    write_stdout("            else if (key > cases[mid].hi) lo = mid + 1;\n");
+    write_stdout("            else { arm = cases[mid].arm; break; }\n");
+    write_stdout("        }\n        switch (arm) {\n");
+    let mut target: i64 = i.target2;
+    while target < i.target2 + i.imm {
+        if target != i.target {
+            write_stdout("        case ");
+            write_decimal(target - i.target2);
+            write_stdout(": goto ");
+            write_c_label(bl[..], target);
+            write_stdout(";\n");
+        }
+        target = target + 1;
+    }
+    write_stdout("        default: goto ");
+    write_c_label(bl[..], i.target);
+    write_stdout(";\n        }\n    }");
+    return 0;
+}
+
+// The instructions of the form `dst = expression;`.
+fn e_value(source: []u8, nd: []Node, tn: []TName, sy: []Sym, wk: []i64, cs: []CheckState, ins: []PInst, bl: []IBlock, sl: []Slot, lw: []i64, ls: []LState, ek: []i64, es: []EState, lines: []i64, i: Inst) -> i64 {
+    let op: i64 = i.op;
+    write_dst(lw[..], ls[..], i);
+    write_stdout(" = ");
+    if op == op_const_i64() {
+        write_stdout("INT64_C(");
+        write_i64(i.imm);
+        write_stdout(");");
+    } else if op == op_const_bool() {
+        if i.imm != 0 { write_stdout("true;"); } else { write_stdout("false;"); }
+    } else if op == op_const_u() {
+        write_stdout("(");
+        write_c_scalar(it_base(i.ty));
+        write_stdout(")UINT64_C(");
+        write_u64(i.uimm);
+        write_stdout(");");
+    } else if op == op_const_err() {
+        write_stdout("(uint8_t)");
+        write_u64(i.uimm);
+        write_stdout(";");
+    } else if op == op_add() || op == op_sub() || op == op_mul() || op == op_div() || op == op_rem() {
+        write_arith(op, arg_base(lw[..], ls[..], i, 0));
+        write_stdout("(");
+        write_args(lw[..], ls[..], i, 0);
+        write_stdout(");");
+    } else if op == op_neg() {
+        write_stdout("bag_neg(");
+        write_arg(lw[..], ls[..], i, 0);
+        write_stdout(");");
+    } else if op == op_not() {
+        write_stdout("!");
+        write_arg(lw[..], ls[..], i, 0);
+        write_stdout(";");
+    } else if op == op_bitnot() {
+        let b: i64 = arg_base(lw[..], ls[..], i, 0);
+        write_stdout("(");
+        write_c_scalar(b);
+        write_stdout(")((uint64_t)");
+        write_c_max(b);
+        write_stdout(" - (uint64_t)");
+        write_arg(lw[..], ls[..], i, 0);
+        write_stdout(");");
+    } else if op >= op_lt() && op <= op_ne() {
+        write_stdout("(");
+        write_arg(lw[..], ls[..], i, 0);
+        write_stdout(" ");
+        write_cmp(op);
+        write_stdout(" ");
+        write_arg(lw[..], ls[..], i, 1);
+        write_stdout(");");
+    } else if op == op_and() || op == op_or() || op == op_xor() {
+        write_stdout("(");
+        write_c_scalar(arg_base(lw[..], ls[..], i, 0));
+        write_stdout(")((uint64_t)");
+        write_arg(lw[..], ls[..], i, 0);
+        write_stdout(" ");
+        write_cmp(op);
+        write_stdout(" (uint64_t)");
+        write_arg(lw[..], ls[..], i, 1);
+        write_stdout(");");
+    } else if op == op_shl() || op == op_shr() {
+        if op == op_shl() { write_stdout("bag_shl_"); } else { write_stdout("bag_shr_"); }
+        write_tag(arg_base(lw[..], ls[..], i, 0));
+        write_stdout("(");
+        write_args(lw[..], ls[..], i, 0);
+        write_stdout(");");
+    } else if op == op_cast() {
+        write_cast(lw[..], ls[..], i, arg_base(lw[..], ls[..], i, 0), it_base(i.ty));
+        write_stdout(";");
+    } else if op == op_iserr() {
+        write_stdout("(");
+        write_arg(lw[..], ls[..], i, 0);
+        write_stdout(" != 0);");
+    } else if op == op_index_load() {
+        write_element(lw[..], ls[..], sl[..], i);
+        write_stdout(";");
+    } else if op == op_call() {
+        write_c_fn(source[..], sy[..], i.callee);
+        write_stdout("(");
+        write_args(lw[..], ls[..], i, 0);
+        if i.dst2 >= 0 {
+            if i.na > 0 { write_stdout(", "); }
+            write_stdout("&");
+            write_temp(lw[..], ls[..], i.dst2);
+        }
+        write_stdout(");");
+    } else if op == op_struct_new() {
+        write_stdout("(");
+        write_c_value(i.ty);
+        write_stdout("){");
+        write_args(lw[..], ls[..], i, 0);
+        write_stdout("};");
+    } else if op == op_field() {
+        write_arg(lw[..], ls[..], i, 0);
+        write_stdout(".f");
+        write_u64(i.uimm);
+        write_stdout(";");
+    } else if op == op_const_str() {
+        write_stdout("(struct bag_slice_u8){bag_str_");
+        write_decimal(ek[str_find(source[..], ek[..], es[..], i.str) + 1]);
+        write_stdout(", INT64_C(");
+        write_decimal(str_len(source[..], i.str));
+        write_stdout(")};");
+    } else {  // Io
+        if i.callee == 1 {
+            write_stdout("bag_io_read(");
+        } else if i.callee == 3 {
+            write_stdout("bag_io_write(1, ");
+        } else {
+            write_stdout("bag_io_write(0, ");
+        }
+        write_arg(lw[..], ls[..], i, 0);
+        write_stdout(");");
+    }
+    return 0;
+}
+
+// emit_c.cpp split_safe: a Bag-Lang call or a jump must not sit in a helper C frame.
+fn split_safe(op: i64) -> bool {
+    return op != op_call() && !is_terminator(op);
+}
+
+fn chunk_limit() -> i64 { return 128; }
+
+fn is_chunked_struct(p: PInst) -> bool {
+    return inst_op(p) == op_struct_new() && dec_u32(p.na) >= chunk_limit();
+}
+
+fn split_safe_inst(p: PInst) -> bool {
+    return split_safe(inst_op(p)) && !is_chunked_struct(p);
+}
+
+fn write_noinline_guard() -> i64 {
+    write_stdout("#ifndef BAG_NOINLINE\n");
+    write_stdout("#if defined(__GNUC__) || defined(__clang__)\n");
+    write_stdout("#define BAG_NOINLINE __attribute__((noinline))\n");
+    write_stdout("#elif defined(_MSC_VER)\n");
+    write_stdout("#define BAG_NOINLINE __declspec(noinline)\n");
+    write_stdout("#else\n");
+    write_stdout("#define BAG_NOINLINE\n");
+    write_stdout("#endif\n");
+    write_stdout("#endif\n\n");
+    return 0;
+}
+
+fn write_chunk_name(source: []u8, sy: []Sym, fs: i64, n: i64) -> i64 {
+    write_c_fn(source[..], sy[..], fs);
+    write_stdout("_part_");
+    write_decimal(n);
+    return 0;
+}
+
+// Walks the blocks with emit_c.cpp's chunking of runs of split-safe lines: `body` false writes the chunk
+// helpers, true writes the function body (labels, lines, and a call per chunk). Chunks are numbered from n0
+// in the function; returns the next number.
+fn e_walk(source: []u8, nd: []Node, tn: []TName, sy: []Sym, wk: []i64, cs: []CheckState, ins: []PInst, bl: []IBlock, sl: []Slot, lw: []i64, ls: []LState, ek: []i64, es: []EState, lines: []i64, body: bool, n0: i64) -> i64 {
+    let fs: i64 = fn_sym_of(source[..], nd[..], sy[..], wk[..], cs[..], ls[..]);
+    let mut nchunks: i64 = n0;
+    let mut b: i64 = 0;
+    while b < ls[0].nblock {
+        if body && bl[b].target {
+            write_c_label(bl[..], b);
+            write_stdout(":;\n");
+        }
+        let mut k: i64 = bl[b].first;
+        while k >= 0 {
+            if is_chunked_struct(ins[k]) {
+                let i: Inst = unpack_inst(ins[k]);
+                let mut base: i64 = 0;
+                while base < i.na {
+                    if body {
+                        write_stdout("    ");
+                        write_chunk_name(source[..], sy[..], fs, nchunks);
+                        write_stdout("(F);\n");
+                    } else {
+                        if nchunks == 0 { write_noinline_guard(); }
+                        write_stdout("static BAG_NOINLINE void ");
+                        write_chunk_name(source[..], sy[..], fs, nchunks);
+                        write_stdout("(struct ");
+                        write_c_frame(source[..], sy[..], fs);
+                        write_stdout(" *F) {\n");
+                        if base == 0 {
+                            write_stdout("    ");
+                            write_dst(lw[..], ls[..], i);
+                            write_stdout(" = (");
+                            write_c_value(i.ty);
+                            write_stdout("){0};  /* ");
+                            write_line_col(lines[..], es[0].nlines, i.pos);
+                            write_stdout(" */\n");
+                        }
+                        let mut end_f: i64 = base + chunk_limit();
+                        if end_f > i.na { end_f = i.na; }
+                        let mut field: i64 = base;
+                        while field < end_f {
+                            write_stdout("    ");
+                            write_dst(lw[..], ls[..], i);
+                            write_stdout(".f");
+                            write_decimal(field);
+                            write_stdout(" = ");
+                            write_arg(lw[..], ls[..], i, field);
+                            write_stdout(";\n");
+                            field = field + 1;
+                        }
+                        write_stdout("}\n\n");
+                    }
+                    nchunks = nchunks + 1;
+                    base = base + chunk_limit();
+                }
+                k = inst_next(ins[k]);
+                continue;
+            }
+            if !split_safe_inst(ins[k]) {
+                if body { e_line(source[..], nd[..], tn[..], sy[..], wk[..], cs[..], ins[..], bl[..], sl[..], lw[..], ls[..], ek[..], es[..], lines[..], k); }
+                k = inst_next(ins[k]);
+                continue;
+            }
+            let mut run: i64 = 0;
+            let mut j: i64 = k;
+            while j >= 0 && split_safe_inst(ins[j]) {
+                run = run + 1;
+                j = inst_next(ins[j]);
+            }
+            if run < chunk_limit() {
+                while k != j {
+                    if body { e_line(source[..], nd[..], tn[..], sy[..], wk[..], cs[..], ins[..], bl[..], sl[..], lw[..], ls[..], ek[..], es[..], lines[..], k); }
+                    k = inst_next(ins[k]);
+                }
+                continue;
+            }
+            while k != j {
+                if body {
+                    write_stdout("    ");
+                    write_chunk_name(source[..], sy[..], fs, nchunks);
+                    write_stdout("(F);\n");
+                } else {
+                    if nchunks == 0 { write_noinline_guard(); }
+                    write_stdout("static BAG_NOINLINE void ");
+                    write_chunk_name(source[..], sy[..], fs, nchunks);
+                    write_stdout("(struct ");
+                    write_c_frame(source[..], sy[..], fs);
+                    write_stdout(" *F) {\n");
+                }
+                let mut c: i64 = 0;
+                while k != j && c < chunk_limit() {
+                    if !body { e_line(source[..], nd[..], tn[..], sy[..], wk[..], cs[..], ins[..], bl[..], sl[..], lw[..], ls[..], ek[..], es[..], lines[..], k); }
+                    k = inst_next(ins[k]);
+                    c = c + 1;
+                }
+                if !body { write_stdout("}\n\n"); }
+                nchunks = nchunks + 1;
+            }
+        }
+        b = b + 1;
+    }
+    return nchunks;
+}
+
+fn e_mark_targets(ins: []PInst, bl: []mut IBlock, ls: []LState) -> i64 {
+    let mut b: i64 = 0;
+    while b < ls[0].nblock {
+        bl[b].target = false;
+        b = b + 1;
+    }
+    let mut k: i64 = 0;
+    while k < ls[0].ninst {
+        let op: i64 = inst_op(ins[k]);
+        if op == op_jmp() || op == op_br() || op == op_match() {
+            let i: Inst = unpack_inst(ins[k]);
+            if op == op_jmp() || op == op_br() {
+                bl[i.target].target = true;
+            }
+            if op == op_br() {
+                bl[i.target2].target = true;
+            }
+            if op == op_match() {
+                let mut arm: i64 = i.target2;
+                while arm < i.target2 + i.imm {
+                    bl[arm].target = true;
+                    arm = arm + 1;
+                }
+            }
+        }
+        k = k + 1;
+    }
+    return 0;
+}
+
+fn e_body(source: []u8, nd: []Node, tn: []TName, sy: []Sym, wk: []i64, cs: []CheckState, ins: []PInst, bl: []IBlock, sl: []Slot, lw: []i64, ls: []LState, ek: []i64, es: []EState, lines: []i64) -> i64 {
+    let fs: i64 = fn_sym_of(source[..], nd[..], sy[..], wk[..], cs[..], ls[..]);
+    e_walk(source[..], nd[..], tn[..], sy[..], wk[..], cs[..], ins[..], bl[..], sl[..], lw[..], ls[..], ek[..], es[..], lines[..], false, 0);
+    e_signature(source[..], nd[..], tn[..], sy[..], wk[..], cs[..], ins[..], bl[..], sl[..], lw[..], ls[..], ek[..], es[..], lines[..]);
+    write_stdout(" {  /* ");
+    write_sym(source[..], sy[..], fs);
+    write_stdout(" */\n    struct ");
+    write_c_frame(source[..], sy[..], fs);
+    write_stdout(" *F;\n    if (++bag_depth > 1000) bag_trap(\"STACK_LIMIT\");\n    F = bag_frame_alloc(sizeof *F);\n");
+    let mut p: i64 = 0;
+    while p < ls[0].nparams {
+        write_stdout("    ");
+        write_slot_lv(sl[..], p);
+        write_stdout(" = p");
+        write_decimal(p);
+        write_stdout(";\n");
+        p = p + 1;
+    }
+    e_walk(source[..], nd[..], tn[..], sy[..], wk[..], cs[..], ins[..], bl[..], sl[..], lw[..], ls[..], ek[..], es[..], lines[..], true, 0);
+    write_stdout("}\n\n");
+    return 0;
+}
+
+// One pass over the function just lowered (see the top of this file).
+fn emit_pass(source: []u8, nd: []Node, tn: []TName, sy: []Sym, wk: []i64, cs: []CheckState, ins: []PInst,
+             bl: []mut IBlock, sl: []mut Slot, lw: []mut i64, ls: []LState, ek: []mut i64, es: []mut EState,
+             lines: []i64, pass: i64) -> i64 {
+    if pass == 1 {
+        return e_scan(source[..], ins[..], bl[..], sl[..], lw[..], ls[..], mut ek[..], mut es[..]);
+    }
+    e_layout(mut sl[..], mut lw[..], ls[..], mut ek[..], es[..]);
+    e_mark_targets(ins[..], mut bl[..], ls[..]);
+    if pass == 2 {
+        e_signature(source[..], nd[..], tn[..], sy[..], wk[..], cs[..], ins[..], bl[..], sl[..], lw[..], ls[..], ek[..], es[..], lines[..]);
+        write_stdout(";\n");
+    } else if pass == 3 {
+        e_frame(source[..], nd[..], tn[..], sy[..], wk[..], cs[..], ins[..], bl[..], sl[..], lw[..], ls[..], ek[..], es[..], lines[..]);
+    } else {
+        e_body(source[..], nd[..], tn[..], sy[..], wk[..], cs[..], ins[..], bl[..], sl[..], lw[..], ls[..], ek[..], es[..], lines[..]);
+    }
+    return 0;
+}

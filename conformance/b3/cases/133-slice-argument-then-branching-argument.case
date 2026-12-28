@@ -1,0 +1,6 @@
+// case: b3-133
+// expect: return 2
+// spec: B3-CORE §7.2
+// ---
+fn f(s: []i64, ok: bool) -> i64 { if ok { return len(s); } return 0; }
+fn main() -> i64 { let a = [1, 2, 3]; let b = true; return f(a[0..2], b && b); }

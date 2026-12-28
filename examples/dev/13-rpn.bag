@@ -1,0 +1,97 @@
+// A small reverse-Polish calculator: one expression per input line, digits and + - * /.
+// It reports errors by line and never traps on bad input, using its own error type.
+error Calc { UNDERFLOW = 1, DIV_ZERO = 2, BAD_CHAR = 3, LEFTOVER = 4, TOO_DEEP = 5, TOO_BIG = 6 }
+
+fn print_i64(v: i64) -> i64 {
+    let mut d: [24]u8 = [0; 24];
+    let mut k: i64 = 24;
+    let mut n: i64 = v;
+    if n < 0 {
+        write_stdout("-");
+        n = 0 - n;
+    }
+    if n == 0 {
+        k = 23;
+        d[23] = '0';
+    }
+    while n > 0 {
+        k = k - 1;
+        d[k] = ((n % 10) + 48) as u8;
+        n = n / 10;
+    }
+    write_stdout(d[k..24]);
+    return 0;
+}
+
+fn apply(op: u8, a: i64, b: i64) -> i64 ! Calc {
+    let lim: i64 = 1000000000;
+    if a > lim || a < 0 - lim || b > lim || b < 0 - lim { fail Calc.TOO_BIG; }
+    match op {
+        '+' => { return a + b; }
+        '-' => { return a - b; }
+        '*' => { return a * b; }
+        else => {
+            if b == 0 { fail Calc.DIV_ZERO; }
+            return a / b;
+        }
+    }
+}
+
+fn eval_line(s: []u8) -> i64 ! Calc {
+    let mut st: [32]i64 = [0; 32];
+    let mut sp: i64 = 0;
+    let mut i: i64 = 0;
+    while i < len(s) {
+        let c: u8 = s[i];
+        if c == ' ' {
+            i = i + 1;
+            continue;
+        }
+        if c >= '0' && c <= '9' {
+            let mut v: i64 = 0;
+            while i < len(s) && s[i] >= '0' && s[i] <= '9' {
+                if v > 100000000 { fail Calc.TOO_BIG; }
+                v = v * 10 + (s[i] as i64) - 48;
+                i = i + 1;
+            }
+            if sp == len(st) { fail Calc.TOO_DEEP; }
+            st[sp] = v;
+            sp = sp + 1;
+            continue;
+        }
+        if c != '+' && c != '-' && c != '*' && c != '/' { fail Calc.BAD_CHAR; }
+        if sp < 2 { fail Calc.UNDERFLOW; }
+        st[sp - 2] = try apply(c, st[sp - 2], st[sp - 1]);
+        sp = sp - 1;
+        i = i + 1;
+    }
+    if sp != 1 { fail Calc.LEFTOVER; }
+    return st[0];
+}
+
+fn report(s: []u8) -> i64 {
+    let v: i64 = eval_line(s[..]) else e {
+        write_stdout("error ");
+        print_i64(e as i64);
+        write_stdout("\n");
+        return 1;
+    }
+    print_i64(v);
+    write_stdout("\n");
+    return 0;
+}
+
+fn main() -> i64 {
+    let mut input: own []u8 = alloc [0; 65536] else e0 { return 90; }
+    let n: i64 = read_stdin(mut input[..]);
+    let mut start: i64 = 0;
+    let mut failures: i64 = 0;
+    for i in 0..n {
+        if input[i] == '\n' {
+            failures = failures + report(input[start..i]);
+            start = i + 1;
+        }
+    }
+    if failures > 0 { return 2; }
+    return 0;
+}

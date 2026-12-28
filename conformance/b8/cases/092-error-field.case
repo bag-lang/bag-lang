@@ -1,0 +1,8 @@
+// case: b8-092
+// expect: return 2
+// spec: B8-CORE §4.2
+// why: error types are allowed as struct fields
+// ---
+error E { A = 1, B = 2 }
+struct R { e: E, v: i64 }
+fn main() -> i64 { let r = R { e: E.B, v: 0 }; return r.e as i64 + r.v; }

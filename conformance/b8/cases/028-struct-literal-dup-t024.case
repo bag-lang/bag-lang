@@ -1,0 +1,6 @@
+// case: b8-028
+// expect: reject T024
+// spec: B8-CORE §4.4
+// ---
+struct P { x: i64 }
+fn main() -> i64 { let p = P { x: 1, x: 2 }; return p.x; }

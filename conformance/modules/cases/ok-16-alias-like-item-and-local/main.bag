@@ -1,0 +1,3 @@
+use lib as thing;
+fn local_user(x: i64) -> i64 { return x; }
+fn main() -> i64 { let thing: i64 = thing::one(); return local_user(thing); }

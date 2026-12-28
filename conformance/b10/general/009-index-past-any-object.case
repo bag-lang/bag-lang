@@ -1,0 +1,11 @@
+// case: b10-general-index-past-any-object
+// expect: trap BOUNDS
+// profile: general
+// spec: proposed ADR-0026; docs/spec/B10-GENERAL.md
+// why: a size index past the i64 range is past every object, not an overflow
+// ---
+fn main() -> i64 {
+    let a: [2]u8 = [1, 2];
+    let i: size = 9223372036854775813;
+    return a[i] as i64;
+}

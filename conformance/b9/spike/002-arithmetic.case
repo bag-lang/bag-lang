@@ -1,0 +1,16 @@
+// case: b9-spike-002
+// expect: return -7
+// spec: B1-CORE §7.3-§7.6: (7 * 6 - 2) / 4 = 10; 10 % 7 = 3; -(3 + 4) = -7; -17 / 5 = -3 and -17 % 5 = -2 truncate
+// ---
+fn main() -> i64 {
+    let a: i64 = (7 * 6 - 2) / 4;
+    let b: i64 = a % 7;
+    let c: i64 = 0 - 17;
+    if c / 5 != 0 - 3 {
+        return 1;
+    }
+    if c % 5 != 0 - 2 {
+        return 2;
+    }
+    return -(b + 4);
+}

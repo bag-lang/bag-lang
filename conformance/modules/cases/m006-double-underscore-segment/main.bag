@@ -1,0 +1,2 @@
+use a__b;
+fn main() -> i64 { return 0; }

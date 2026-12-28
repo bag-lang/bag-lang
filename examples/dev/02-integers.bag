@@ -1,0 +1,15 @@
+// Fixed-width integers, explicit conversions, and the checked arithmetic that traps
+// rather than wraps. The program ends with `trap OVERFLOW`, exit status 3.
+fn main() -> i64 {
+    let a: u8 = 200;
+    let b: u8 = 55;
+    let c: u8 = a + b;                 // 255: fits
+    let wide: u32 = (c as u32) * 256;  // no implicit widening: `as` is required
+    let high: u32 = wide >> 8;
+    if high != 255 { return 1; }
+    if (0xF0 as u8) & (0x3C as u8) != 0x30 { return 2; }
+    if 7 / 2 != 3 || -7 / 2 != -3 || -7 % 2 != -1 { return 3; }
+    write_stdout("about to overflow\n");
+    let d: u8 = c + 1;                 // 256 does not fit in u8: traps
+    return d as i64;
+}

@@ -1,0 +1,10 @@
+use a;
+use b;
+struct T { v: i64 }
+fn main() -> i64 {
+    let t: T = T { v: 1 };
+    let x: a::T = a::T { w: 2 };
+    let y: b::T = b::T.ONE;
+    if y == b::T.TWO { return 0; }
+    return t.v + x.w;
+}

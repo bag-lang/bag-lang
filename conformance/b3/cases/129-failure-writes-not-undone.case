@@ -1,0 +1,7 @@
+// case: b3-129
+// expect: return 9
+// spec: B3-CORE §7.7
+// ---
+error E { A = 1 }
+fn w(s: []mut i64) -> i64 ! E { s[0] = 9; fail E.A; }
+fn main() -> i64 { let mut a = [0]; let x = w(mut a[..]) else e { return a[0]; } return x; }

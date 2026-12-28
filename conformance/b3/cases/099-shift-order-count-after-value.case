@@ -1,0 +1,5 @@
+// case: b3-099
+// expect: trap DIV_ZERO
+// spec: B3-CORE §7.2: x evaluated first (DIV_ZERO), count never
+// ---
+fn main() -> i64 { let z: u8 = 0; let c: u32 = 9; return ((1 / z) << c) as i64; }

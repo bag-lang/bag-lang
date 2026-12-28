@@ -1,0 +1,11 @@
+// case: b10-general-size-div-zero
+// expect: trap DIV_ZERO
+// profile: general
+// spec: proposed ADR-0026; docs/spec/B10-GENERAL.md
+// why: division by zero is the same trap as for every integer
+// ---
+fn main() -> i64 {
+    let a: size = 3;
+    let z: size = a - 3;
+    return (a / z) as i64;
+}

@@ -1,0 +1,8 @@
+// case: b1-030
+// expect: trap DIV_ZERO
+// spec: §7.6
+// ---
+fn main() -> i64 {
+    let z = 0;
+    return 1 % z;
+}

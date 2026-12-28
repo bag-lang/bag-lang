@@ -1,0 +1,1534 @@
+// Parser for B8-CORE (B8-03a), one function per production of
+// compiler/src/parser.cpp, with the same diagnostics and positions. Tokens come
+// from the lexer on demand (two tokens of lookahead); the input has already
+// been lexed once without error. A failed rule records the first diagnostic in
+// ParseState.err and returns -1; every caller returns as soon as err is set.
+
+struct ParseState {
+    cur: Token,
+    nxt: Token,
+    count: i64,
+    err: i64,
+    err_pos: i64,
+    block_level: i64,
+    expr_nest: i64,
+    tnames: i64,
+    general: bool,    // ADR-0026 (proposed): no nesting or member-count limits
+    size_ok: bool,    // general, and `size` names the extent type, not a declared type
+    extent_ok: bool,  // general, and `extent(x)` is the builtin, not a declared function
+    last_type_pos: i64 // source byte offset of the last named type parsed by p_value_type, or -1
+}
+
+fn make_parse_state(source: []u8) -> ParseState {
+    let first: Token = next_token(source[..], 0, 1, 1);
+    let second: Token = next_token(source[..], first.next, first.next_line, first.next_column);
+    return ParseState { cur: first, nxt: second, count: 0, err: 0, err_pos: 0,
+                        block_level: 0, expr_nest: 0, tnames: 2, general: false, size_ok: false, extent_ok: false,
+                        last_type_pos: 0 - 1 };
+}
+
+// The parse state of a general-profile program (ADR-0026). `size` and `extent` are not
+// keywords: a program's own declaration of either name wins.
+fn make_general_parse_state(source: []u8) -> ParseState {
+    let mut s: ParseState = make_parse_state(source[..]);
+    s.general = true;
+    s.size_ok = true;
+    s.extent_ok = true;
+    let mut t: Token = s.cur;
+    while t.kind != TokenKind.Eof {
+        let n: Token = next_token(source[..], t.next, t.next_line, t.next_column);
+        if t.kind == TokenKind.Kw && n.kind == TokenKind.Ident {
+            if (tok_text(source[..], t, "struct") || tok_text(source[..], t, "enum") || tok_text(source[..], t, "error")) &&
+               tok_text(source[..], n, "size") {
+                s.size_ok = false;
+            }
+            if tok_text(source[..], t, "fn") && tok_text(source[..], n, "extent") { s.extent_ok = false; }
+        }
+        t = n;
+    }
+    return s;
+}
+
+fn p_fail(st: []mut ParseState, code: i64, pos: i64) -> i64 {
+    if st[0].err == 0 {
+        st[0].err = code;
+        st[0].err_pos = pos;
+    }
+    return 0 - 1;
+}
+
+fn p_advance(source: []u8, st: []mut ParseState) -> i64 {
+    if st[0].cur.kind == TokenKind.Eof {
+        return 0;
+    }
+    let after: Token = st[0].nxt;
+    st[0].cur = after;
+    st[0].nxt = next_token(source[..], after.next, after.next_line, after.next_column);
+    return 0;
+}
+
+fn tok_text(source: []u8, t: Token, text: []u8) -> bool {
+    return bytes_equal(source[t.start..t.end], text[..]);
+}
+
+fn is_punct(source: []u8, t: Token, text: []u8) -> bool {
+    return t.kind == TokenKind.Punct && tok_text(source[..], t, text[..]);
+}
+
+fn is_kw(source: []u8, t: Token, text: []u8) -> bool {
+    return t.kind == TokenKind.Kw && tok_text(source[..], t, text[..]);
+}
+
+fn at_p(source: []u8, st: []ParseState, text: []u8) -> bool {
+    return is_punct(source[..], st[0].cur, text[..]);
+}
+
+fn at_k(source: []u8, st: []ParseState, text: []u8) -> bool {
+    return is_kw(source[..], st[0].cur, text[..]);
+}
+
+// lexer.cpp kReserved: rejected as identifiers (P003).
+fn is_reserved_word(word: []u8) -> bool {
+    match word[0] {
+        'b' => { return bytes_equal(word[..], "break"); }
+        'c' => { return bytes_equal(word[..], "continue") || bytes_equal(word[..], "const"); }
+        'e' => { return bytes_equal(word[..], "enum") || bytes_equal(word[..], "effects") ||
+                        bytes_equal(word[..], "extern"); }
+        'l' => { return bytes_equal(word[..], "loop"); }
+        'm' => { return bytes_equal(word[..], "match") || bytes_equal(word[..], "module"); }
+        'p' => { return bytes_equal(word[..], "pub"); }
+        's' => { return bytes_equal(word[..], "struct") || bytes_equal(word[..], "static"); }
+        't' => { return bytes_equal(word[..], "type"); }
+        'u' => { return bytes_equal(word[..], "unsafe") || bytes_equal(word[..], "use"); }
+        'w' => { return bytes_equal(word[..], "while"); }
+        else => { return false; }
+    }
+}
+
+fn is_reserved_token(source: []u8, t: Token) -> bool {
+    return t.kind == TokenKind.Kw && is_reserved_word(source[t.start..t.end]);
+}
+
+// parser.cpp unexpected(): P001 at the current token.
+fn p_unexpected(st: []mut ParseState) -> i64 {
+    let at: i64 = st[0].cur.start;
+    return p_fail(mut st[..], 2001, at);
+}
+
+// §3.7: a reserved keyword where IDENT is accepted is P003.
+fn p_reject_reserved(source: []u8, st: []mut ParseState) -> bool {
+    if is_reserved_token(source[..], st[0].cur) {
+        let at: i64 = st[0].cur.start;
+        p_fail(mut st[..], 2003, at);
+        return false;
+    }
+    return true;
+}
+
+fn p_expect_punct(source: []u8, st: []mut ParseState, text: []u8) -> bool {
+    if !at_p(source[..], st[..], text[..]) {
+        p_unexpected(mut st[..]);
+        return false;
+    }
+    p_advance(source[..], mut st[..]);
+    return true;
+}
+
+fn p_expect_kw(source: []u8, st: []mut ParseState, text: []u8) -> bool {
+    if !at_k(source[..], st[..], text[..]) {
+        p_unexpected(mut st[..]);
+        return false;
+    }
+    p_advance(source[..], mut st[..]);
+    return true;
+}
+
+// Returns the identifier's offset, or -1.
+fn p_expect_ident(source: []u8, st: []mut ParseState) -> i64 {
+    if !p_reject_reserved(source[..], mut st[..]) {
+        return 0 - 1;
+    }
+    if st[0].cur.kind != TokenKind.Ident {
+        return p_unexpected(mut st[..]);
+    }
+    let at: i64 = st[0].cur.start;
+    p_advance(source[..], mut st[..]);
+    return at;
+}
+
+fn p_expect_int(source: []u8, st: []mut ParseState) -> i64 {
+    if st[0].cur.kind != TokenKind.Int {
+        return p_unexpected(mut st[..]);
+    }
+    let at: i64 = st[0].cur.start;
+    p_advance(source[..], mut st[..]);
+    return at;
+}
+
+// The first node arena size: `count_source` counts tokens that can start or form AST nodes;
+// drivers retry with `counts.tokens` if an input ever exceeds this tight estimate.
+fn first_node_cap(nodes: i64) -> i64 {
+    return nodes + 32;
+}
+
+fn new_node(nd: []mut Node, st: []mut ParseState, kind: NodeKind, pos: i64, ts: i64) -> i64 {
+    let index: i64 = st[0].count;
+    if index >= len(nd) {
+        return p_fail(mut st[..], capacity_code(), pos);  // the driver retries with room for every token
+    }
+    let mut n: Node = empty_node();
+    n.kind = kind;
+    n.pos = pos;
+    n.ts = ts;
+    nd[index] = n;
+    st[0].count = index + 1;
+    return index;
+}
+
+// check_depth: P004 at the expression's span.
+fn p_check_depth(nd: []Node, st: []mut ParseState, e: i64) -> bool {
+    if !st[0].general && nd[e].depth > 256 {
+        p_fail(mut st[..], 2004, nd[e].pos);
+        return false;
+    }
+    return true;
+}
+
+// The Nest guard: P004 at the current token beyond 256 nested expressions.
+fn p_nest(st: []mut ParseState) -> bool {
+    st[0].expr_nest = st[0].expr_nest + 1;
+    if !st[0].general && st[0].expr_nest > 256 {
+        let at: i64 = st[0].cur.start;
+        p_fail(mut st[..], 2004, at);
+        return false;
+    }
+    return true;
+}
+
+fn p_unnest(st: []mut ParseState) -> i64 {
+    st[0].expr_nest = st[0].expr_nest - 1;
+    return 0;
+}
+
+fn max_i64(a: i64, b: i64) -> i64 {
+    if a > b { return a; }
+    return b;
+}
+
+// scalar = "i64" | "u8" | "u16" | "u32" | "u64" | "bool"; -1 if none.
+fn scalar_at(source: []u8, t: Token) -> i64 {
+    if t.kind != TokenKind.Kw { return 0 - 1; }
+    if tok_text(source[..], t, "i64") { return 0; }
+    if tok_text(source[..], t, "u8") { return 1; }
+    if tok_text(source[..], t, "u16") { return 2; }
+    if tok_text(source[..], t, "u32") { return 3; }
+    if tok_text(source[..], t, "u64") { return 4; }
+    if tok_text(source[..], t, "bool") { return 5; }
+    return 0 - 1;
+}
+
+// A scalar in this parse's profile: `size`, only in a type's position (ADR-0026 D3), is 6.
+fn scalar_here(source: []u8, st: []ParseState) -> i64 {
+    if st[0].size_ok && st[0].cur.kind == TokenKind.Ident && tok_text(source[..], st[0].cur, "size") { return 6; }
+    return scalar_at(source[..], st[0].cur);
+}
+
+fn p_scalar(source: []u8, st: []mut ParseState) -> i64 {
+    let s: i64 = scalar_here(source[..], st[..]);
+    if s < 0 {
+        return p_unexpected(mut st[..]);
+    }
+    p_advance(source[..], mut st[..]);
+    return s;
+}
+
+// The type an IDENT names, as far as the parser can tell (B8-CORE §3.1).
+fn named_type(source: []u8, st: []mut ParseState, tn: []mut TName, start: i64) -> i64 {
+    let end: i64 = token_end(source[..], start);
+    let mut count: [1]i64 = [st[0].tnames];
+    let id: i64 = tname_intern(source[..], mut tn[..], mut count[..], start, end);
+    st[0].tnames = count[0];
+    let mut kind: i64 = tn[id].kind;
+    if id == 1 {
+        kind = 1;
+    }
+    if kind == 0 {
+        kind = 1;  // not declared: Kind::Error, reported by the checker
+    }
+    return ty_named(kind, id);
+}
+
+fn is_type_name(source: []u8, st: []ParseState, tn: []TName, t: Token) -> bool {
+    let id: i64 = tname_find(source[..], tn[..], st[0].tnames, t.start, t.end);
+    return id == 1 || (id > 1 && tn[id].kind != 0);
+}
+
+// value_type = scalar | IDENT; returns a type code or -1.
+fn p_value_type(source: []u8, st: []mut ParseState, tn: []mut TName) -> i64 {
+    if scalar_here(source[..], st[..]) >= 0 {
+        st[0].last_type_pos = 0 - 1;
+        return ty_of(p_scalar(source[..], mut st[..]));
+    }
+    let name: i64 = p_expect_ident(source[..], mut st[..]);
+    if name < 0 {
+        st[0].last_type_pos = 0 - 1;
+        return 0 - 1;
+    }
+    st[0].last_type_pos = name;
+    return named_type(source[..], mut st[..], mut tn[..], name);
+}
+
+// owned = "own" "[" "]" elem_type
+fn p_owned(source: []u8, st: []mut ParseState, tn: []mut TName) -> i64 {
+    if !p_expect_kw(source[..], mut st[..], "own") { return 0 - 1; }
+    if !p_expect_punct(source[..], mut st[..], "[") { return 0 - 1; }
+    if !p_expect_punct(source[..], mut st[..], "]") { return 0 - 1; }
+    let e: i64 = p_value_type(source[..], mut st[..], mut tn[..]);
+    if e < 0 { return 0 - 1; }
+    return ty_sequence(4, e);
+}
+
+// Array lengths above the B3 limit are kept, saturated, for the checker's T018.
+fn array_len(source: []u8, start: i64) -> i64 {
+    let v: LitValue = literal_value(source[..], start);
+    if !v.ok || v.value > 4294967295 {
+        return 4294967295;
+    }
+    return v.value as i64;
+}
+
+// Whether the STR token at offset `start` decodes to exactly "C".
+fn p_str_is_c(source: []u8, start: i64) -> bool {
+    let end: i64 = token_end(source[..], start);
+    let mut k: i64 = start + 1;
+    let mut n: i64 = 0;
+    let mut b: u8 = 0;
+    while k < end - 1 {
+        if source[k] == '\\' {
+            let e: Escape = scan_escape(source[..], k);
+            b = e.value;
+            k = e.next;
+        } else {
+            b = source[k];
+            k = k + 1;
+        }
+        n = n + 1;
+        if n > 1 { return false; }
+    }
+    return n == 1 && b == 'C';
+}
+
+// extern_item = "extern" STR ( struct_decl | extern_fn ) (B5 proposed, A2.1)
+fn p_extern_item(source: []u8, st: []mut ParseState, nd: []mut Node, tn: []mut TName) -> i64 {
+    p_advance(source[..], mut st[..]);  // skip "extern"
+    if st[0].cur.kind != TokenKind.Str {
+        return p_unexpected(mut st[..]);
+    }
+    let abi: i64 = st[0].cur.start;
+    p_advance(source[..], mut st[..]);
+    if !p_str_is_c(source[..], abi) {
+        return p_fail(mut st[..], 5001, abi);
+    }
+    if at_k(source[..], st[..], "struct") {
+        let d: i64 = p_struct_decl(source[..], mut st[..], mut nd[..], mut tn[..]);
+        if d < 0 { return 0 - 1; }
+        nd[d].flags = nd[d].flags | f_extern_c();
+        return d;
+    }
+    if at_k(source[..], st[..], "fn") {
+        return p_function_ext(source[..], mut st[..], mut nd[..], mut tn[..], true);
+    }
+    return p_unexpected(mut st[..]);
+}
+
+// struct_decl = "struct" IDENT "{" field { "," field } "}"
+fn p_struct_decl(source: []u8, st: []mut ParseState, nd: []mut Node, tn: []mut TName) -> i64 {
+    let kw: i64 = st[0].cur.start;
+    p_advance(source[..], mut st[..]);
+    let name: i64 = p_expect_ident(source[..], mut st[..]);
+    if name < 0 { return 0 - 1; }
+    let d: i64 = new_node(mut nd[..], mut st[..], NodeKind.IStruct, name, name);
+    if d < 0 { return 0 - 1; }
+    if !p_expect_punct(source[..], mut st[..], "{") { return 0 - 1; }
+    let mut count: i64 = 0;
+    let mut tail: i64 = 0 - 1;
+    loop {
+        if !st[0].general && count == 1023 {
+            return p_fail(mut st[..], 2004, st[0].cur.start);
+        }
+        let f: i64 = p_expect_ident(source[..], mut st[..]);
+        if f < 0 { return 0 - 1; }
+        if !p_expect_punct(source[..], mut st[..], ":") { return 0 - 1; }
+        let t: i64 = p_value_type(source[..], mut st[..], mut tn[..]);
+        if t < 0 { return 0 - 1; }
+        let fnode: i64 = new_node(mut nd[..], mut st[..], NodeKind.IField, f, f);
+        if fnode < 0 { return 0 - 1; }
+        nd[fnode].b = t;
+        nd[fnode].d = st[0].last_type_pos;
+        if tail < 0 { nd[d].a = fnode; } else { nd[tail].next = fnode; }
+        tail = fnode;
+        count = count + 1;
+        if !at_p(source[..], st[..], ",") { break; }
+        p_advance(source[..], mut st[..]);
+    }
+    let close_end: i64 = st[0].cur.end;
+    if !p_expect_punct(source[..], mut st[..], "}") { return 0 - 1; }
+    nd[d].c = close_end;
+    nd[d].d = kw;
+    return d;
+}
+
+// enum_decl = "enum" IDENT "{" IDENT { "," IDENT } "}"
+fn p_enum_decl(source: []u8, st: []mut ParseState, nd: []mut Node) -> i64 {
+    let kw: i64 = st[0].cur.start;
+    p_advance(source[..], mut st[..]);
+    let name: i64 = p_expect_ident(source[..], mut st[..]);
+    if name < 0 { return 0 - 1; }
+    let d: i64 = new_node(mut nd[..], mut st[..], NodeKind.IEnum, name, name);
+    if d < 0 { return 0 - 1; }
+    if !p_expect_punct(source[..], mut st[..], "{") { return 0 - 1; }
+    let mut count: i64 = 0;
+    let mut tail: i64 = 0 - 1;
+    loop {
+        if !st[0].general && count == 1023 {
+            return p_fail(mut st[..], 2004, st[0].cur.start);
+        }
+        let v: i64 = p_expect_ident(source[..], mut st[..]);
+        if v < 0 { return 0 - 1; }
+        let vnode: i64 = new_node(mut nd[..], mut st[..], NodeKind.IEnumVar, v, v);
+        if vnode < 0 { return 0 - 1; }
+        if tail < 0 { nd[d].a = vnode; } else { nd[tail].next = vnode; }
+        tail = vnode;
+        count = count + 1;
+        if !at_p(source[..], st[..], ",") { break; }
+        p_advance(source[..], mut st[..]);
+    }
+    let close_end: i64 = st[0].cur.end;
+    if !p_expect_punct(source[..], mut st[..], "}") { return 0 - 1; }
+    nd[d].c = close_end;
+    nd[d].d = kw;
+    return d;
+}
+
+// error_decl = "error" IDENT "{" variant { "," variant } "}" ; variant = IDENT "=" INT
+fn p_error_decl(source: []u8, st: []mut ParseState, nd: []mut Node) -> i64 {
+    let kw: i64 = st[0].cur.start;
+    p_advance(source[..], mut st[..]);
+    let name: i64 = p_expect_ident(source[..], mut st[..]);
+    if name < 0 { return 0 - 1; }
+    let d: i64 = new_node(mut nd[..], mut st[..], NodeKind.IError, name, name);
+    if d < 0 { return 0 - 1; }
+    if !p_expect_punct(source[..], mut st[..], "{") { return 0 - 1; }
+    let mut tail: i64 = 0 - 1;
+    loop {
+        let v: i64 = p_expect_ident(source[..], mut st[..]);
+        if v < 0 { return 0 - 1; }
+        if !p_expect_punct(source[..], mut st[..], "=") { return 0 - 1; }
+        let value: i64 = p_expect_int(source[..], mut st[..]);
+        if value < 0 { return 0 - 1; }
+        let vnode: i64 = new_node(mut nd[..], mut st[..], NodeKind.IErrVar, v, v);
+        if vnode < 0 { return 0 - 1; }
+        nd[vnode].b = value;
+        if tail < 0 { nd[d].a = vnode; } else { nd[tail].next = vnode; }
+        tail = vnode;
+        if !at_p(source[..], st[..], ",") { break; }
+        p_advance(source[..], mut st[..]);
+    }
+    let close_end: i64 = st[0].cur.end;
+    if !p_expect_punct(source[..], mut st[..], "}") { return 0 - 1; }
+    nd[d].c = close_end;
+    nd[d].d = kw;
+    return d;
+}
+
+// param = IDENT ":" ( value_type | "[" "]" [ "mut" ] elem_type | owned )
+fn p_param(source: []u8, st: []mut ParseState, nd: []mut Node, tn: []mut TName) -> i64 {
+    let name: i64 = p_expect_ident(source[..], mut st[..]);
+    if name < 0 { return 0 - 1; }
+    if !p_expect_punct(source[..], mut st[..], ":") { return 0 - 1; }
+    let mut t: i64 = 0 - 1;
+    if at_k(source[..], st[..], "own") {
+        t = p_owned(source[..], mut st[..], mut tn[..]);
+    } else if at_p(source[..], st[..], "[") {
+        p_advance(source[..], mut st[..]);
+        if !p_expect_punct(source[..], mut st[..], "]") { return 0 - 1; }
+        let mut is_mut: bool = false;
+        if at_k(source[..], st[..], "mut") {
+            p_advance(source[..], mut st[..]);
+            is_mut = true;
+        }
+        let e: i64 = p_value_type(source[..], mut st[..], mut tn[..]);
+        if e < 0 { return 0 - 1; }
+        t = ty_sequence(3, e);
+        if is_mut { t = ty_with_mut(t); }
+    } else {
+        t = p_value_type(source[..], mut st[..], mut tn[..]);
+    }
+    if t < 0 { return 0 - 1; }
+    let p: i64 = new_node(mut nd[..], mut st[..], NodeKind.IParam, name, name);
+    if p < 0 { return 0 - 1; }
+    nd[p].b = t;
+    nd[p].d = st[0].last_type_pos;
+    return p;
+}
+
+// function = "fn" IDENT "(" [ param { "," param } ] ")" "->" ( value_type | owned ) [ "!" IDENT ] [ "as" STR ] ( ";" | block )
+fn p_function(source: []u8, st: []mut ParseState, nd: []mut Node, tn: []mut TName) -> i64 {
+    return p_function_ext(source[..], mut st[..], mut nd[..], mut tn[..], false);
+}
+
+fn p_function_ext(source: []u8, st: []mut ParseState, nd: []mut Node, tn: []mut TName, is_extern: bool) -> i64 {
+    if !p_expect_kw(source[..], mut st[..], "fn") { return 0 - 1; }
+    let name: i64 = p_expect_ident(source[..], mut st[..]);
+    if name < 0 { return 0 - 1; }
+    let f: i64 = new_node(mut nd[..], mut st[..], NodeKind.IFn, name, name);
+    if f < 0 { return 0 - 1; }
+    if !p_expect_punct(source[..], mut st[..], "(") { return 0 - 1; }
+    if !at_p(source[..], st[..], ")") {
+        let first: i64 = p_param(source[..], mut st[..], mut nd[..], mut tn[..]);
+        if first < 0 { return 0 - 1; }
+        nd[f].a = first;
+        let mut tail: i64 = first;
+        let mut count: i64 = 1;
+        while at_p(source[..], st[..], ",") {
+            p_advance(source[..], mut st[..]);
+            if !st[0].general && count == 127 {
+                return p_fail(mut st[..], 2004, st[0].cur.start);
+            }
+            let p: i64 = p_param(source[..], mut st[..], mut nd[..], mut tn[..]);
+            if p < 0 { return 0 - 1; }
+            nd[tail].next = p;
+            tail = p;
+            count = count + 1;
+        }
+    }
+    if !p_expect_punct(source[..], mut st[..], ")") { return 0 - 1; }
+    if !p_expect_punct(source[..], mut st[..], "->") { return 0 - 1; }
+    let mut ret: i64 = 0 - 1;
+    if at_k(source[..], st[..], "own") {
+        ret = p_owned(source[..], mut st[..], mut tn[..]);
+    } else {
+        ret = p_value_type(source[..], mut st[..], mut tn[..]);
+    }
+    if ret < 0 { return 0 - 1; }
+    nd[f].b = ret;
+    nd[f].depth = st[0].last_type_pos;
+    if at_p(source[..], st[..], "!") {
+        p_advance(source[..], mut st[..]);
+        let e: i64 = p_expect_ident(source[..], mut st[..]);
+        if e < 0 { return 0 - 1; }
+        nd[f].c = e;
+    }
+    if is_extern {
+        if at_k(source[..], st[..], "as") {
+            p_advance(source[..], mut st[..]);
+            if st[0].cur.kind != TokenKind.Str {
+                return p_unexpected(mut st[..]);
+            }
+            nd[f].ty = st[0].cur.start;
+            p_advance(source[..], mut st[..]);
+        }
+        if at_p(source[..], st[..], ";") {
+            p_advance(source[..], mut st[..]);
+            nd[f].flags = nd[f].flags | f_extern_import();
+            nd[f].d = 0 - 1;
+            return f;
+        }
+        nd[f].flags = nd[f].flags | f_extern_export();
+    }
+    let body: i64 = p_block(source[..], mut st[..], mut nd[..], mut tn[..]);
+    if body < 0 { return 0 - 1; }
+    nd[f].d = body;
+    return f;
+}
+
+// let_type = value_type | "[" INT "]" elem_type | owned
+fn p_let_type(source: []u8, st: []mut ParseState, tn: []mut TName) -> i64 {
+    if at_k(source[..], st[..], "own") {
+        return p_owned(source[..], mut st[..], mut tn[..]);
+    }
+    if at_p(source[..], st[..], "[") {
+        p_advance(source[..], mut st[..]);
+        let n: i64 = p_expect_int(source[..], mut st[..]);
+        if n < 0 { return 0 - 1; }
+        let length: i64 = array_len(source[..], n);
+        if !p_expect_punct(source[..], mut st[..], "]") { return 0 - 1; }
+        let e: i64 = p_value_type(source[..], mut st[..], mut tn[..]);
+        if e < 0 { return 0 - 1; }
+        return ty_with_len(ty_sequence(2, e), length);
+    }
+    return p_value_type(source[..], mut st[..], mut tn[..]);
+}
+
+// block = "{" { statement } "}"; returns an SBlock node.
+fn p_block(source: []u8, st: []mut ParseState, nd: []mut Node, tn: []mut TName) -> i64 {
+    st[0].block_level = st[0].block_level + 1;
+    if !st[0].general && st[0].block_level > 128 {
+        return p_fail(mut st[..], 2004, st[0].cur.start);
+    }
+    let open: i64 = st[0].cur.start;
+    if !p_expect_punct(source[..], mut st[..], "{") { return 0 - 1; }
+    let b: i64 = new_node(mut nd[..], mut st[..], NodeKind.SBlock, open, open);
+    if b < 0 { return 0 - 1; }
+    let mut tail: i64 = 0 - 1;
+    while !at_p(source[..], st[..], "}") {
+        if st[0].cur.kind == TokenKind.Eof {
+            return p_unexpected(mut st[..]);
+        }
+        let s: i64 = p_statement(source[..], mut st[..], mut nd[..], mut tn[..]);
+        if s < 0 { return 0 - 1; }
+        if tail < 0 { nd[b].a = s; } else { nd[tail].next = s; }
+        tail = s;
+    }
+    nd[b].c = st[0].cur.end;
+    p_advance(source[..], mut st[..]);
+    st[0].block_level = st[0].block_level - 1;
+    return b;
+}
+
+fn p_statement(source: []u8, st: []mut ParseState, nd: []mut Node, tn: []mut TName) -> i64 {
+    let t: Token = st[0].cur;
+    if t.kind == TokenKind.Kw {
+        if tok_text(source[..], t, "let") { return p_let(source[..], mut st[..], mut nd[..], mut tn[..]); }
+        if tok_text(source[..], t, "if") { return p_if(source[..], mut st[..], mut nd[..], mut tn[..]); }
+        if tok_text(source[..], t, "for") { return p_for(source[..], mut st[..], mut nd[..], mut tn[..]); }
+        if tok_text(source[..], t, "return") {
+            return p_keyword_expr(source[..], mut st[..], mut nd[..], mut tn[..], NodeKind.SReturn);
+        }
+        if tok_text(source[..], t, "fail") {
+            return p_keyword_expr(source[..], mut st[..], mut nd[..], mut tn[..], NodeKind.SFail);
+        }
+        if tok_text(source[..], t, "try") { return p_call_stmt(source[..], mut st[..], mut nd[..], mut tn[..]); }
+        if tok_text(source[..], t, "drop") { return p_drop(source[..], mut st[..], mut nd[..]); }
+        if tok_text(source[..], t, "while") { return p_while(source[..], mut st[..], mut nd[..], mut tn[..]); }
+        if tok_text(source[..], t, "loop") {
+            p_advance(source[..], mut st[..]);
+            let body: i64 = p_block(source[..], mut st[..], mut nd[..], mut tn[..]);
+            if body < 0 { return 0 - 1; }
+            let s: i64 = new_node(mut nd[..], mut st[..], NodeKind.SLoop, t.start, t.start);
+            if s < 0 { return 0 - 1; }
+            nd[s].b = body;
+            return s;
+        }
+        if tok_text(source[..], t, "break") || tok_text(source[..], t, "continue") {
+            p_advance(source[..], mut st[..]);
+            if !p_expect_punct(source[..], mut st[..], ";") { return 0 - 1; }
+            if tok_text(source[..], t, "break") {
+                return new_node(mut nd[..], mut st[..], NodeKind.SBreak, t.start, t.start);
+            }
+            return new_node(mut nd[..], mut st[..], NodeKind.SContinue, t.start, t.start);
+        }
+        if tok_text(source[..], t, "match") { return p_match(source[..], mut st[..], mut nd[..], mut tn[..]); }
+    }
+    if is_punct(source[..], t, "{") {
+        return p_block(source[..], mut st[..], mut nd[..], mut tn[..]);
+    }
+    if !p_reject_reserved(source[..], mut st[..]) { return 0 - 1; }
+    if t.kind == TokenKind.Ident {
+        let n: Token = st[0].nxt;
+        if is_punct(source[..], n, "=") || is_punct(source[..], n, "[") || is_punct(source[..], n, ".") {
+            return p_assign(source[..], mut st[..], mut nd[..], mut tn[..]);
+        }
+        if is_punct(source[..], n, "(") {
+            return p_call_stmt(source[..], mut st[..], mut nd[..], mut tn[..]);
+        }
+        p_advance(source[..], mut st[..]);
+        return p_unexpected(mut st[..]);
+    }
+    return p_unexpected(mut st[..]);
+}
+
+// let_stmt = "let" [ "mut" ] IDENT [ ":" let_type ] "=" expr ( ";" | "else" IDENT block )
+fn p_let(source: []u8, st: []mut ParseState, nd: []mut Node, tn: []mut TName) -> i64 {
+    let kw: i64 = st[0].cur.start;
+    p_advance(source[..], mut st[..]);
+    let mut is_mut: bool = false;
+    if at_k(source[..], st[..], "mut") {
+        p_advance(source[..], mut st[..]);
+        is_mut = true;
+    }
+    let name: i64 = p_expect_ident(source[..], mut st[..]);
+    if name < 0 { return 0 - 1; }
+    let mut annotation: i64 = 0 - 1;
+    let mut ann_tpos: i64 = 0 - 1;
+    if at_p(source[..], st[..], ":") {
+        p_advance(source[..], mut st[..]);
+        annotation = p_let_type(source[..], mut st[..], mut tn[..]);
+        if annotation < 0 { return 0 - 1; }
+        ann_tpos = st[0].last_type_pos;
+    }
+    if !p_expect_punct(source[..], mut st[..], "=") { return 0 - 1; }
+    let init: i64 = p_binary(source[..], mut st[..], mut nd[..], mut tn[..], 1);
+    if init < 0 { return 0 - 1; }
+    let s: i64 = new_node(mut nd[..], mut st[..], NodeKind.SLet, kw, name);
+    if s < 0 { return 0 - 1; }
+    nd[s].a = init;
+    nd[s].c = annotation;
+    nd[s].depth = ann_tpos;
+    if is_mut { nd[s].flags = f_mut(); }
+    if at_k(source[..], st[..], "else") {
+        let k: NodeKind = nd[init].kind;
+        if (k != NodeKind.ECall && k != NodeKind.EAlloc) || has_flag(nd[init], f_parens()) {
+            return p_unexpected(mut st[..]);
+        }
+        p_advance(source[..], mut st[..]);
+        nd[s].kind = NodeKind.SLetElse;
+        let e: i64 = p_expect_ident(source[..], mut st[..]);
+        if e < 0 { return 0 - 1; }
+        nd[s].d = e;
+        let body: i64 = p_block(source[..], mut st[..], mut nd[..], mut tn[..]);
+        if body < 0 { return 0 - 1; }
+        nd[s].b = body;
+        return s;
+    }
+    if !p_expect_punct(source[..], mut st[..], ";") { return 0 - 1; }
+    return s;
+}
+
+// assign_stmt = place "=" expr ";" ; place = IDENT [ "[" expr "]" ] { "." IDENT }
+fn p_assign(source: []u8, st: []mut ParseState, nd: []mut Node, tn: []mut TName) -> i64 {
+    let name: i64 = st[0].cur.start;
+    p_advance(source[..], mut st[..]);
+    let mut kind: NodeKind = NodeKind.SAssign;
+    let mut index: i64 = 0 - 1;
+    if at_p(source[..], st[..], "[") {
+        if !p_nest(mut st[..]) { return 0 - 1; }
+        p_advance(source[..], mut st[..]);
+        kind = NodeKind.SAssignIndex;
+        index = p_binary(source[..], mut st[..], mut nd[..], mut tn[..], 1);
+        if index < 0 { return 0 - 1; }
+        if !p_expect_punct(source[..], mut st[..], "]") { return 0 - 1; }
+        p_unnest(mut st[..]);
+    }
+    let mut path: i64 = 0 - 1;
+    let mut tail: i64 = 0 - 1;
+    while at_p(source[..], st[..], ".") {
+        p_advance(source[..], mut st[..]);
+        let f: i64 = p_expect_ident(source[..], mut st[..]);
+        if f < 0 { return 0 - 1; }
+        let pn: i64 = new_node(mut nd[..], mut st[..], NodeKind.NPath, f, f);
+        if pn < 0 { return 0 - 1; }
+        if tail < 0 { path = pn; } else { nd[tail].next = pn; }
+        tail = pn;
+    }
+    if !p_expect_punct(source[..], mut st[..], "=") { return 0 - 1; }
+    let value: i64 = p_binary(source[..], mut st[..], mut nd[..], mut tn[..], 1);
+    if value < 0 { return 0 - 1; }
+    if !p_expect_punct(source[..], mut st[..], ";") { return 0 - 1; }
+    let s: i64 = new_node(mut nd[..], mut st[..], kind, name, name);
+    if s < 0 { return 0 - 1; }
+    nd[s].a = value;
+    nd[s].b = path;
+    nd[s].c = index;
+    return s;
+}
+
+// call_stmt = [ "try" ] call ";"
+fn p_call_stmt(source: []u8, st: []mut ParseState, nd: []mut Node, tn: []mut TName) -> i64 {
+    if at_k(source[..], st[..], "try") && is_kw(source[..], st[0].nxt, "alloc") {
+        p_advance(source[..], mut st[..]);
+        return p_unexpected(mut st[..]);
+    }
+    let mut e: i64 = 0 - 1;
+    if at_k(source[..], st[..], "try") {
+        e = p_try(source[..], mut st[..], mut nd[..], mut tn[..]);
+    } else {
+        e = p_call(source[..], mut st[..], mut nd[..], mut tn[..]);
+    }
+    if e < 0 { return 0 - 1; }
+    if !p_expect_punct(source[..], mut st[..], ";") { return 0 - 1; }
+    let s: i64 = new_node(mut nd[..], mut st[..], NodeKind.SCall, nd[e].pos, nd[e].pos);
+    if s < 0 { return 0 - 1; }
+    nd[s].a = e;
+    return s;
+}
+
+// "if" expr block [ "else" ( if_stmt | block ) ]
+fn p_if(source: []u8, st: []mut ParseState, nd: []mut Node, tn: []mut TName) -> i64 {
+    let kw: i64 = st[0].cur.start;
+    p_advance(source[..], mut st[..]);
+    let cond: i64 = p_binary(source[..], mut st[..], mut nd[..], mut tn[..], 1);
+    if cond < 0 { return 0 - 1; }
+    let body: i64 = p_block(source[..], mut st[..], mut nd[..], mut tn[..]);
+    if body < 0 { return 0 - 1; }
+    let s: i64 = new_node(mut nd[..], mut st[..], NodeKind.SIf, kw, kw);
+    if s < 0 { return 0 - 1; }
+    nd[s].a = cond;
+    nd[s].b = body;
+    if at_k(source[..], st[..], "else") {
+        p_advance(source[..], mut st[..]);
+        let mut e: i64 = 0 - 1;
+        if at_k(source[..], st[..], "if") {
+            // §3.8: an `else if` is nested in the else branch, one level deeper.
+            st[0].block_level = st[0].block_level + 1;
+            if !st[0].general && st[0].block_level > 128 {
+                return p_fail(mut st[..], 2004, st[0].cur.start);
+            }
+            e = p_if(source[..], mut st[..], mut nd[..], mut tn[..]);
+            if e < 0 { return 0 - 1; }
+            st[0].block_level = st[0].block_level - 1;
+        } else {
+            e = p_block(source[..], mut st[..], mut nd[..], mut tn[..]);
+            if e < 0 { return 0 - 1; }
+        }
+        nd[s].c = e;
+    }
+    return s;
+}
+
+// for_stmt = "for" IDENT "in" expr ".." expr block
+fn p_for(source: []u8, st: []mut ParseState, nd: []mut Node, tn: []mut TName) -> i64 {
+    let kw: i64 = st[0].cur.start;
+    p_advance(source[..], mut st[..]);
+    let name: i64 = p_expect_ident(source[..], mut st[..]);
+    if name < 0 { return 0 - 1; }
+    if !p_expect_kw(source[..], mut st[..], "in") { return 0 - 1; }
+    let lo: i64 = p_binary(source[..], mut st[..], mut nd[..], mut tn[..], 1);
+    if lo < 0 { return 0 - 1; }
+    if !p_expect_punct(source[..], mut st[..], "..") { return 0 - 1; }
+    let hi: i64 = p_binary(source[..], mut st[..], mut nd[..], mut tn[..], 1);
+    if hi < 0 { return 0 - 1; }
+    let body: i64 = p_block(source[..], mut st[..], mut nd[..], mut tn[..]);
+    if body < 0 { return 0 - 1; }
+    let s: i64 = new_node(mut nd[..], mut st[..], NodeKind.SFor, kw, name);
+    if s < 0 { return 0 - 1; }
+    nd[s].a = lo;
+    nd[s].b = hi;
+    nd[s].c = body;
+    return s;
+}
+
+// while_stmt = "while" expr block
+fn p_while(source: []u8, st: []mut ParseState, nd: []mut Node, tn: []mut TName) -> i64 {
+    let kw: i64 = st[0].cur.start;
+    p_advance(source[..], mut st[..]);
+    let cond: i64 = p_binary(source[..], mut st[..], mut nd[..], mut tn[..], 1);
+    if cond < 0 { return 0 - 1; }
+    let body: i64 = p_block(source[..], mut st[..], mut nd[..], mut tn[..]);
+    if body < 0 { return 0 - 1; }
+    let s: i64 = new_node(mut nd[..], mut st[..], NodeKind.SWhile, kw, kw);
+    if s < 0 { return 0 - 1; }
+    nd[s].a = cond;
+    nd[s].b = body;
+    return s;
+}
+
+// match_stmt = "match" expr "{" { arm } [ "else" "=>" block ] "}"
+// arm = pattern { "|" pattern } "=>" block
+fn p_match(source: []u8, st: []mut ParseState, nd: []mut Node, tn: []mut TName) -> i64 {
+    let kw: i64 = st[0].cur.start;
+    p_advance(source[..], mut st[..]);
+    let scrutinee: i64 = p_binary(source[..], mut st[..], mut nd[..], mut tn[..], 1);
+    if scrutinee < 0 { return 0 - 1; }
+    if !p_expect_punct(source[..], mut st[..], "{") { return 0 - 1; }
+    let s: i64 = new_node(mut nd[..], mut st[..], NodeKind.SMatch, kw, kw);
+    if s < 0 { return 0 - 1; }
+    nd[s].a = scrutinee;
+    let mut patterns: i64 = 0;
+    let mut arm_tail: i64 = 0 - 1;
+    while !at_p(source[..], st[..], "}") {
+        let arm: i64 = new_node(mut nd[..], mut st[..], NodeKind.NArm, st[0].cur.start, st[0].cur.start);
+        if arm < 0 { return 0 - 1; }
+        let mut is_else: bool = false;
+        if at_k(source[..], st[..], "else") {
+            p_advance(source[..], mut st[..]);
+            is_else = true;
+            nd[arm].flags = f_else();
+        } else {
+            let mut tail: i64 = 0 - 1;
+            loop {
+                if !st[0].general && patterns == 65536 {
+                    return p_fail(mut st[..], 2004, st[0].cur.start);
+                }
+                patterns = patterns + 1;
+                let p: i64 = p_pattern(source[..], mut st[..], mut nd[..], mut tn[..]);
+                if p < 0 { return 0 - 1; }
+                if tail < 0 { nd[arm].a = p; } else { nd[tail].next = p; }
+                tail = p;
+                if !at_p(source[..], st[..], "|") { break; }
+                p_advance(source[..], mut st[..]);
+            }
+        }
+        if !p_expect_punct(source[..], mut st[..], "=>") { return 0 - 1; }
+        let body: i64 = p_block(source[..], mut st[..], mut nd[..], mut tn[..]);
+        if body < 0 { return 0 - 1; }
+        nd[arm].b = body;
+        if arm_tail < 0 { nd[s].b = arm; } else { nd[arm_tail].next = arm; }
+        arm_tail = arm;
+        if is_else && !at_p(source[..], st[..], "}") {
+            return p_unexpected(mut st[..]);
+        }
+    }
+    p_advance(source[..], mut st[..]);
+    return s;
+}
+
+// pattern = IDENT "." IDENT | INT | CHAR | "-" INT
+fn p_pattern(source: []u8, st: []mut ParseState, nd: []mut Node, tn: []mut TName) -> i64 {
+    let t: Token = st[0].cur;
+    if t.kind == TokenKind.Int || t.kind == TokenKind.Char {
+        return p_primary(source[..], mut st[..], mut nd[..], mut tn[..]);
+    }
+    if at_p(source[..], st[..], "-") {
+        p_advance(source[..], mut st[..]);
+        if st[0].cur.kind != TokenKind.Int {
+            return p_unexpected(mut st[..]);
+        }
+        let lit: i64 = p_primary(source[..], mut st[..], mut nd[..], mut tn[..]);
+        if lit < 0 { return 0 - 1; }
+        let e: i64 = new_node(mut nd[..], mut st[..], NodeKind.EUnary, t.start, t.start);
+        if e < 0 { return 0 - 1; }
+        nd[e].op = 19;
+        nd[e].a = lit;
+        nd[e].depth = 2;
+        return e;
+    }
+    if !p_reject_reserved(source[..], mut st[..]) { return 0 - 1; }
+    if t.kind != TokenKind.Ident || !is_punct(source[..], st[0].nxt, ".") {
+        return p_unexpected(mut st[..]);
+    }
+    p_advance(source[..], mut st[..]);
+    p_advance(source[..], mut st[..]);
+    let member: i64 = p_expect_ident(source[..], mut st[..]);
+    if member < 0 { return 0 - 1; }
+    let e: i64 = new_node(mut nd[..], mut st[..], NodeKind.EVariant, t.start, t.start);
+    if e < 0 { return 0 - 1; }
+    nd[e].b = member;
+    return e;
+}
+
+// "return" expr ";" and "fail" expr ";"
+fn p_keyword_expr(source: []u8, st: []mut ParseState, nd: []mut Node, tn: []mut TName, kind: NodeKind) -> i64 {
+    let kw: i64 = st[0].cur.start;
+    p_advance(source[..], mut st[..]);
+    let e: i64 = p_binary(source[..], mut st[..], mut nd[..], mut tn[..], 1);
+    if e < 0 { return 0 - 1; }
+    if !p_expect_punct(source[..], mut st[..], ";") { return 0 - 1; }
+    let s: i64 = new_node(mut nd[..], mut st[..], kind, kw, kw);
+    if s < 0 { return 0 - 1; }
+    nd[s].a = e;
+    return s;
+}
+
+// drop_stmt = "drop" IDENT ";"
+fn p_drop(source: []u8, st: []mut ParseState, nd: []mut Node) -> i64 {
+    let kw: i64 = st[0].cur.start;
+    p_advance(source[..], mut st[..]);
+    let name: i64 = p_expect_ident(source[..], mut st[..]);
+    if name < 0 { return 0 - 1; }
+    if !p_expect_punct(source[..], mut st[..], ";") { return 0 - 1; }
+    return new_node(mut nd[..], mut st[..], NodeKind.SDrop, kw, name);
+}
+
+// Binary operator code and precedence of the current token (0: not a binary operator).
+fn binary_op(source: []u8, t: Token) -> i64 {
+    if t.kind != TokenKind.Punct { return 0; }
+    if tok_text(source[..], t, "||") { return 1; }
+    if tok_text(source[..], t, "&&") { return 2; }
+    if tok_text(source[..], t, "==") { return 3; }
+    if tok_text(source[..], t, "!=") { return 4; }
+    if tok_text(source[..], t, "<") { return 5; }
+    if tok_text(source[..], t, "<=") { return 6; }
+    if tok_text(source[..], t, ">") { return 7; }
+    if tok_text(source[..], t, ">=") { return 8; }
+    if tok_text(source[..], t, "|") { return 9; }
+    if tok_text(source[..], t, "^") { return 10; }
+    if tok_text(source[..], t, "&") { return 11; }
+    if tok_text(source[..], t, "<<") { return 12; }
+    if tok_text(source[..], t, ">>") { return 13; }
+    if tok_text(source[..], t, "+") { return 14; }
+    if tok_text(source[..], t, "-") { return 15; }
+    if tok_text(source[..], t, "*") { return 16; }
+    if tok_text(source[..], t, "/") { return 17; }
+    if tok_text(source[..], t, "%") { return 18; }
+    return 0;
+}
+
+fn precedence_of(op: i64) -> i64 {
+    if op == 0 { return 0; }
+    if op <= 2 { return op; }
+    if op <= 8 { return 3; }
+    if op <= 11 { return op - 5; }
+    if op <= 13 { return 7; }
+    if op <= 15 { return 8; }
+    return 9;
+}
+
+// Precedence climbing: left-associative chains are built by the loop.
+fn p_binary(source: []u8, st: []mut ParseState, nd: []mut Node, tn: []mut TName, min_prec: i64) -> i64 {
+    let mut e: i64 = p_operand(source[..], mut st[..], mut nd[..], mut tn[..]);
+    if e < 0 { return 0 - 1; }
+    let mut saw_comparison: bool = false;
+    loop {
+        let op: i64 = binary_op(source[..], st[0].cur);
+        let prec: i64 = precedence_of(op);
+        if prec < min_prec || prec == 0 { return e; }
+        if prec == 3 && saw_comparison {
+            return p_fail(mut st[..], 2002, st[0].cur.start);
+        }
+        p_advance(source[..], mut st[..]);
+        let rhs: i64 = p_binary(source[..], mut st[..], mut nd[..], mut tn[..], prec + 1);
+        if rhs < 0 { return 0 - 1; }
+        let b: i64 = new_node(mut nd[..], mut st[..], NodeKind.EBinary, nd[e].pos, 0 - 1);
+        if b < 0 { return 0 - 1; }
+        nd[b].op = op as u8;
+        nd[b].a = e;
+        nd[b].b = rhs;
+        nd[b].depth = 1 + max_i64(nd[e].depth, nd[rhs].depth);
+        if !p_check_depth(nd[..], mut st[..], b) { return 0 - 1; }
+        e = b;
+        if prec == 3 { saw_comparison = true; }
+    }
+}
+
+// cast_expr = unary { "as" scalar } ; unary = ( "-" | "!" | "~" ) unary | postfix ;
+// postfix = primary { "[" index "]" | "." IDENT } ; index = ".." | expr [ ".." expr ].
+// One function, iterative over prefix operators, postfix suffixes and casts, so
+// that each level of expression nesting costs at most three Bag-Lang calls
+// (B1-CORE §7.10 limits call depth to 1 000; §3.8 allows depth 256).
+fn p_operand(source: []u8, st: []mut ParseState, nd: []mut Node, tn: []mut TName) -> i64 {
+    let mut ops: [257]i64 = [0; 257];
+    let mut op_pos: [257]i64 = [0; 257];
+    let mut nops: i64 = 0;
+    loop {
+        let t: Token = st[0].cur;
+        let mut op: i64 = 0;
+        if is_punct(source[..], t, "-") { op = 19; }
+        if is_punct(source[..], t, "!") { op = 20; }
+        if is_punct(source[..], t, "~") { op = 21; }
+        if op == 0 || nops == 257 { break; }  // only the general profile reaches 257: see below
+        if !p_nest(mut st[..]) { return 0 - 1; }
+        ops[nops] = op;
+        op_pos[nops] = t.start;
+        nops = nops + 1;
+        p_advance(source[..], mut st[..]);
+    }
+    let mut e: i64 = 0 - 1;
+    let t0: Token = st[0].cur;
+    if nops == 257 {  // a longer run of prefix operators continues in another call
+        e = p_operand(source[..], mut st[..], mut nd[..], mut tn[..]);
+        if e < 0 { return 0 - 1; }
+    } else if is_punct(source[..], t0, "(") {
+        if !p_nest(mut st[..]) { return 0 - 1; }
+        p_advance(source[..], mut st[..]);
+        e = p_binary(source[..], mut st[..], mut nd[..], mut tn[..], 1);
+        if e < 0 { return 0 - 1; }
+        if !p_expect_punct(source[..], mut st[..], ")") { return 0 - 1; }
+        nd[e].pos = t0.start;
+        nd[e].depth = nd[e].depth + 1;
+        nd[e].flags = nd[e].flags | f_parens();
+        if !p_check_depth(nd[..], mut st[..], e) { return 0 - 1; }
+        p_unnest(mut st[..]);
+    } else if t0.kind == TokenKind.Ident && is_punct(source[..], st[0].nxt, "(") &&
+              !(st[0].extent_ok && tok_text(source[..], t0, "extent")) {
+        e = p_call(source[..], mut st[..], mut nd[..], mut tn[..]);
+    } else if is_punct(source[..], t0, "[") {
+        // Array literals, `alloc` and struct literals nest expressions, so they are reached from here
+        // directly, not through p_primary: three calls per level (F-B9-1; through p_primary they took four,
+        // and 254 nested levels trapped STACK_LIMIT where bagc reports T003 or P004).
+        e = p_array_lit(source[..], mut st[..], mut nd[..], mut tn[..]);
+    } else if is_kw(source[..], t0, "alloc") {
+        e = p_alloc(source[..], mut st[..], mut nd[..], mut tn[..]);
+    } else if t0.kind == TokenKind.Ident && is_punct(source[..], st[0].nxt, "{") &&
+              is_type_name(source[..], st[..], tn[..], t0) {
+        if !p_reject_reserved(source[..], mut st[..]) { return 0 - 1; }
+        e = p_struct_lit(source[..], mut st[..], mut nd[..], mut tn[..]);
+    } else {
+        e = p_primary(source[..], mut st[..], mut nd[..], mut tn[..]);
+    }
+    if e < 0 { return 0 - 1; }
+    while at_p(source[..], st[..], "[") || at_p(source[..], st[..], ".") {
+        if !p_nest(mut st[..]) { return 0 - 1; }
+        if at_p(source[..], st[..], ".") {
+            p_advance(source[..], mut st[..]);
+            let f: i64 = p_expect_ident(source[..], mut st[..]);
+            if f < 0 { return 0 - 1; }
+            let x: i64 = new_node(mut nd[..], mut st[..], NodeKind.EField, nd[e].pos, 0 - 1);
+            if x < 0 { return 0 - 1; }
+            nd[x].a = e;
+            nd[x].b = f;
+            nd[x].depth = 1 + nd[e].depth;
+            if !p_check_depth(nd[..], mut st[..], x) { return 0 - 1; }
+            e = x;
+        } else {
+            p_advance(source[..], mut st[..]);
+            let mut ts: i64 = 0 - 1;
+            if nd[e].kind == NodeKind.EName { ts = nd[e].ts; }
+            let x: i64 = new_node(mut nd[..], mut st[..], NodeKind.EIndex, nd[e].pos, ts);
+            if x < 0 { return 0 - 1; }
+            nd[x].a = e;
+            let mut depth: i64 = nd[e].depth;
+            if at_p(source[..], st[..], "..") {
+                p_advance(source[..], mut st[..]);
+                nd[x].kind = NodeKind.ESlice;
+                nd[x].flags = f_full();
+            } else {
+                let first: i64 = p_binary(source[..], mut st[..], mut nd[..], mut tn[..], 1);
+                if first < 0 { return 0 - 1; }
+                depth = max_i64(depth, nd[first].depth);
+                nd[x].b = first;
+                if at_p(source[..], st[..], "..") {
+                    p_advance(source[..], mut st[..]);
+                    if at_p(source[..], st[..], "]") {
+                        return p_unexpected(mut st[..]);
+                    }
+                    let second: i64 = p_binary(source[..], mut st[..], mut nd[..], mut tn[..], 1);
+                    if second < 0 { return 0 - 1; }
+                    depth = max_i64(depth, nd[second].depth);
+                    nd[x].kind = NodeKind.ESlice;
+                    nd[x].c = second;
+                }
+            }
+            if !p_expect_punct(source[..], mut st[..], "]") { return 0 - 1; }
+            nd[x].depth = 1 + depth;
+            if !p_check_depth(nd[..], mut st[..], x) { return 0 - 1; }
+            e = x;
+        }
+        p_unnest(mut st[..]);
+    }
+    while nops > 0 {
+        nops = nops - 1;
+        let u: i64 = new_node(mut nd[..], mut st[..], NodeKind.EUnary, op_pos[nops], op_pos[nops]);
+        if u < 0 { return 0 - 1; }
+        nd[u].op = ops[nops] as u8;
+        nd[u].a = e;
+        nd[u].depth = 1 + nd[e].depth;
+        if !p_check_depth(nd[..], mut st[..], u) { return 0 - 1; }
+        p_unnest(mut st[..]);
+        e = u;
+    }
+    while at_k(source[..], st[..], "as") {
+        p_advance(source[..], mut st[..]);
+        let s: i64 = p_scalar(source[..], mut st[..]);
+        if s < 0 { return 0 - 1; }
+        let c: i64 = new_node(mut nd[..], mut st[..], NodeKind.ECast, nd[e].pos, 0 - 1);
+        if c < 0 { return 0 - 1; }
+        nd[c].op = s as u8;
+        nd[c].a = e;
+        nd[c].depth = 1 + nd[e].depth;
+        if !p_check_depth(nd[..], mut st[..], c) { return 0 - 1; }
+        e = c;
+    }
+    return e;
+}
+
+// primary = INT | CHAR | STRING | "true" | "false" | IDENT | IDENT "." IDENT | call
+//         | "try" call | "len" "(" expr ")" | array_lit | alloc | struct_lit | "(" expr ")"
+fn p_primary(source: []u8, st: []mut ParseState, nd: []mut Node, tn: []mut TName) -> i64 {
+    let t: Token = st[0].cur;
+    if t.kind == TokenKind.Int || t.kind == TokenKind.Char {
+        p_advance(source[..], mut st[..]);
+        let e: i64 = new_node(mut nd[..], mut st[..], NodeKind.EInt, t.start, t.start);
+        if e >= 0 && t.kind == TokenKind.Char { nd[e].flags = f_char(); }
+        return e;
+    }
+    if t.kind == TokenKind.Str {
+        p_advance(source[..], mut st[..]);
+        return new_node(mut nd[..], mut st[..], NodeKind.EStr, t.start, t.start);
+    }
+    if is_kw(source[..], t, "true") || is_kw(source[..], t, "false") {
+        p_advance(source[..], mut st[..]);
+        let e: i64 = new_node(mut nd[..], mut st[..], NodeKind.EBool, t.start, t.start);
+        if e >= 0 && tok_text(source[..], t, "true") { nd[e].flags = f_boolv(); }
+        return e;
+    }
+    if is_kw(source[..], t, "try") { return p_try(source[..], mut st[..], mut nd[..], mut tn[..]); }
+    if is_kw(source[..], t, "alloc") { return p_alloc(source[..], mut st[..], mut nd[..], mut tn[..]); }
+    let at_extent: bool = st[0].extent_ok && t.kind == TokenKind.Ident && tok_text(source[..], t, "extent") &&
+                          is_punct(source[..], st[0].nxt, "(");
+    if is_kw(source[..], t, "len") || at_extent {
+        if !p_nest(mut st[..]) { return 0 - 1; }
+        p_advance(source[..], mut st[..]);
+        if !p_expect_punct(source[..], mut st[..], "(") { return 0 - 1; }
+        let operand: i64 = p_binary(source[..], mut st[..], mut nd[..], mut tn[..], 1);
+        if operand < 0 { return 0 - 1; }
+        if !p_expect_punct(source[..], mut st[..], ")") { return 0 - 1; }
+        let e: i64 = new_node(mut nd[..], mut st[..], NodeKind.ELen, t.start, t.start);
+        if e < 0 { return 0 - 1; }
+        nd[e].a = operand;
+        if at_extent { nd[e].flags = nd[e].flags | f_sized(); }
+        nd[e].depth = 1 + nd[operand].depth;
+        if !p_check_depth(nd[..], mut st[..], e) { return 0 - 1; }
+        p_unnest(mut st[..]);
+        return e;
+    }
+    if is_punct(source[..], t, "[") { return p_array_lit(source[..], mut st[..], mut nd[..], mut tn[..]); }
+    if is_punct(source[..], t, "(") {
+        if !p_nest(mut st[..]) { return 0 - 1; }
+        p_advance(source[..], mut st[..]);
+        let e: i64 = p_binary(source[..], mut st[..], mut nd[..], mut tn[..], 1);
+        if e < 0 { return 0 - 1; }
+        if !p_expect_punct(source[..], mut st[..], ")") { return 0 - 1; }
+        nd[e].pos = t.start;
+        nd[e].depth = nd[e].depth + 1;
+        nd[e].flags = nd[e].flags | f_parens();
+        if !p_check_depth(nd[..], mut st[..], e) { return 0 - 1; }
+        p_unnest(mut st[..]);
+        return e;
+    }
+    if !p_reject_reserved(source[..], mut st[..]) { return 0 - 1; }
+    if t.kind == TokenKind.Ident {
+        let n: Token = st[0].nxt;
+        if is_punct(source[..], n, "(") { return p_call(source[..], mut st[..], mut nd[..], mut tn[..]); }
+        if is_punct(source[..], n, "{") && is_type_name(source[..], st[..], tn[..], t) {
+            return p_struct_lit(source[..], mut st[..], mut nd[..], mut tn[..]);
+        }
+        if is_punct(source[..], n, ".") && is_type_name(source[..], st[..], tn[..], t) {
+            p_advance(source[..], mut st[..]);
+            p_advance(source[..], mut st[..]);
+            let member: i64 = p_expect_ident(source[..], mut st[..]);
+            if member < 0 { return 0 - 1; }
+            let e: i64 = new_node(mut nd[..], mut st[..], NodeKind.EVariant, t.start, t.start);
+            if e < 0 { return 0 - 1; }
+            nd[e].b = member;
+            return e;
+        }
+        p_advance(source[..], mut st[..]);
+        return new_node(mut nd[..], mut st[..], NodeKind.EName, t.start, t.start);
+    }
+    return p_unexpected(mut st[..]);
+}
+
+// struct_lit = IDENT "{" [ field_init { "," field_init } ] "}" ; field_init = IDENT ":" expr
+fn p_struct_lit(source: []u8, st: []mut ParseState, nd: []mut Node, tn: []mut TName) -> i64 {
+    if !p_nest(mut st[..]) { return 0 - 1; }
+    let name: i64 = st[0].cur.start;
+    p_advance(source[..], mut st[..]);
+    if !p_expect_punct(source[..], mut st[..], "{") { return 0 - 1; }
+    let e: i64 = new_node(mut nd[..], mut st[..], NodeKind.EStructLit, name, name);
+    if e < 0 { return 0 - 1; }
+    let mut depth: i64 = 0;
+    let mut tail: i64 = 0 - 1;
+    if !at_p(source[..], st[..], "}") {
+        loop {
+            let f: i64 = p_expect_ident(source[..], mut st[..]);
+            if f < 0 { return 0 - 1; }
+            if !p_expect_punct(source[..], mut st[..], ":") { return 0 - 1; }
+            let v: i64 = p_binary(source[..], mut st[..], mut nd[..], mut tn[..], 1);
+            if v < 0 { return 0 - 1; }
+            let init: i64 = new_node(mut nd[..], mut st[..], NodeKind.NInit, f, f);
+            if init < 0 { return 0 - 1; }
+            nd[init].a = v;
+            if tail < 0 { nd[e].a = init; } else { nd[tail].next = init; }
+            tail = init;
+            depth = max_i64(depth, nd[v].depth);
+            if !at_p(source[..], st[..], ",") { break; }
+            p_advance(source[..], mut st[..]);
+        }
+    }
+    if !p_expect_punct(source[..], mut st[..], "}") { return 0 - 1; }
+    nd[e].depth = 1 + depth;
+    if !p_check_depth(nd[..], mut st[..], e) { return 0 - 1; }
+    p_unnest(mut st[..]);
+    return e;
+}
+
+// array_lit = "[" expr ( ";" INT | { "," expr } ) "]"
+fn p_array_lit(source: []u8, st: []mut ParseState, nd: []mut Node, tn: []mut TName) -> i64 {
+    if !p_nest(mut st[..]) { return 0 - 1; }
+    let open: i64 = st[0].cur.start;
+    p_advance(source[..], mut st[..]);
+    let first: i64 = p_binary(source[..], mut st[..], mut nd[..], mut tn[..], 1);
+    if first < 0 { return 0 - 1; }
+    let e: i64 = new_node(mut nd[..], mut st[..], NodeKind.EArrayList, open, open);
+    if e < 0 { return 0 - 1; }
+    nd[e].a = first;
+    let mut depth: i64 = nd[first].depth;
+    if at_p(source[..], st[..], ";") {
+        p_advance(source[..], mut st[..]);
+        nd[e].kind = NodeKind.EArrayRep;
+        let n: i64 = p_expect_int(source[..], mut st[..]);
+        if n < 0 { return 0 - 1; }
+        nd[e].b = n;
+    } else {
+        let mut count: i64 = 1;
+        let mut tail: i64 = first;
+        while at_p(source[..], st[..], ",") {
+            p_advance(source[..], mut st[..]);
+            if !st[0].general && count == 65536 {
+                return p_fail(mut st[..], 2004, st[0].cur.start);
+            }
+            let k: i64 = p_binary(source[..], mut st[..], mut nd[..], mut tn[..], 1);
+            if k < 0 { return 0 - 1; }
+            nd[tail].next = k;
+            tail = k;
+            count = count + 1;
+            depth = max_i64(depth, nd[k].depth);
+        }
+        nd[e].b = count;
+    }
+    if !p_expect_punct(source[..], mut st[..], "]") { return 0 - 1; }
+    nd[e].depth = 1 + depth;
+    if !p_check_depth(nd[..], mut st[..], e) { return 0 - 1; }
+    p_unnest(mut st[..]);
+    return e;
+}
+
+// alloc = "alloc" "[" expr ";" expr "]"
+fn p_alloc(source: []u8, st: []mut ParseState, nd: []mut Node, tn: []mut TName) -> i64 {
+    if !p_nest(mut st[..]) { return 0 - 1; }
+    let kw: i64 = st[0].cur.start;
+    p_advance(source[..], mut st[..]);
+    if !p_expect_punct(source[..], mut st[..], "[") { return 0 - 1; }
+    let v: i64 = p_binary(source[..], mut st[..], mut nd[..], mut tn[..], 1);
+    if v < 0 { return 0 - 1; }
+    if !p_expect_punct(source[..], mut st[..], ";") { return 0 - 1; }
+    let n: i64 = p_binary(source[..], mut st[..], mut nd[..], mut tn[..], 1);
+    if n < 0 { return 0 - 1; }
+    if !p_expect_punct(source[..], mut st[..], "]") { return 0 - 1; }
+    let e: i64 = new_node(mut nd[..], mut st[..], NodeKind.EAlloc, kw, kw);
+    if e < 0 { return 0 - 1; }
+    nd[e].a = v;
+    nd[e].b = n;
+    nd[e].depth = 1 + max_i64(nd[v].depth, nd[n].depth);
+    if !p_check_depth(nd[..], mut st[..], e) { return 0 - 1; }
+    p_unnest(mut st[..]);
+    return e;
+}
+
+// "try" ( call | alloc )
+fn p_try(source: []u8, st: []mut ParseState, nd: []mut Node, tn: []mut TName) -> i64 {
+    if !p_nest(mut st[..]) { return 0 - 1; }
+    let kw: i64 = st[0].cur.start;
+    p_advance(source[..], mut st[..]);
+    let is_alloc: bool = at_k(source[..], st[..], "alloc");
+    if !is_alloc && (st[0].cur.kind != TokenKind.Ident || !is_punct(source[..], st[0].nxt, "(")) {
+        if !p_reject_reserved(source[..], mut st[..]) { return 0 - 1; }
+        return p_unexpected(mut st[..]);
+    }
+    let mut inner: i64 = 0 - 1;
+    if is_alloc {
+        inner = p_alloc(source[..], mut st[..], mut nd[..], mut tn[..]);
+    } else {
+        inner = p_call(source[..], mut st[..], mut nd[..], mut tn[..]);
+    }
+    if inner < 0 { return 0 - 1; }
+    let e: i64 = new_node(mut nd[..], mut st[..], NodeKind.ETry, kw, kw);
+    if e < 0 { return 0 - 1; }
+    nd[e].a = inner;
+    nd[e].depth = 1 + nd[inner].depth;
+    if !p_check_depth(nd[..], mut st[..], e) { return 0 - 1; }
+    p_unnest(mut st[..]);
+    return e;
+}
+
+// call = IDENT "(" [ arg { "," arg } ] ")"
+fn p_call(source: []u8, st: []mut ParseState, nd: []mut Node, tn: []mut TName) -> i64 {
+    if !p_nest(mut st[..]) { return 0 - 1; }
+    let name: i64 = p_expect_ident(source[..], mut st[..]);
+    if name < 0 { return 0 - 1; }
+    if !p_expect_punct(source[..], mut st[..], "(") { return 0 - 1; }
+    let e: i64 = new_node(mut nd[..], mut st[..], NodeKind.ECall, name, name);
+    if e < 0 { return 0 - 1; }
+    let mut count: i64 = 0;
+    let mut depth: i64 = 1;
+    let mut tail: i64 = 0 - 1;
+    let mut more: bool = !at_p(source[..], st[..], ")");
+    while more {
+        if count > 0 {
+            p_advance(source[..], mut st[..]);  // the ','
+            if !st[0].general && count == 127 {
+                return p_fail(mut st[..], 2004, st[0].cur.start);
+            }
+        }
+        // arg = [ "mut" ] expr; `mut` needs an unparenthesised slice expression.
+        let is_mut: bool = at_k(source[..], st[..], "mut");
+        let kw: i64 = st[0].cur.start;
+        if is_mut { p_advance(source[..], mut st[..]); }
+        let k: i64 = p_binary(source[..], mut st[..], mut nd[..], mut tn[..], 1);
+        if k < 0 { return 0 - 1; }
+        if is_mut {
+            if nd[k].kind != NodeKind.ESlice || has_flag(nd[k], f_parens()) {
+                return p_fail(mut st[..], 2001, nd[k].pos);
+            }
+            nd[k].flags = nd[k].flags | f_mut();
+            nd[k].pos = kw;
+        }
+        if tail < 0 { nd[e].a = k; } else { nd[tail].next = k; }
+        tail = k;
+        count = count + 1;
+        depth = max_i64(depth, 1 + nd[k].depth);
+        more = at_p(source[..], st[..], ",");
+    }
+    if !p_expect_punct(source[..], mut st[..], ")") { return 0 - 1; }
+    nd[e].b = count;
+    nd[e].depth = depth;
+    if !p_check_depth(nd[..], mut st[..], e) { return 0 - 1; }
+    p_unnest(mut st[..]);
+    return e;
+}
+
+// B8-CORE §3.1: type names, from every `struct`/`enum`/`error` keyword followed
+// by an IDENT anywhere in the token stream, plus `Alloc`. The first declaration
+// of a name decides its kind. Returns the number of entries used.
+fn collect_type_names(source: []u8, tn: []mut TName) -> i64 {
+    let mut count: [1]i64 = [2];
+    let mut t: Token = next_token(source[..], 0, 1, 1);
+    while t.kind != TokenKind.Eof {
+        let n: Token = next_token(source[..], t.next, t.next_line, t.next_column);
+        if t.kind == TokenKind.Kw && n.kind == TokenKind.Ident {
+            let mut kind: i64 = 0;
+            if tok_text(source[..], t, "struct") { kind = 5; }
+            if tok_text(source[..], t, "enum") { kind = 6; }
+            if tok_text(source[..], t, "error") { kind = 1; }
+            if kind != 0 {
+                let id: i64 = tname_intern(source[..], mut tn[..], mut count[..], n.start, n.end);
+                if id > 1 && tn[id].kind == 0 {
+                    tn[id].kind = kind;
+                }
+            }
+        }
+        t = n;
+    }
+    return count[0];
+}
+
+// An upper bound on the type names the parser interns: declared names, plus
+// every IDENT after ':', '->', ']', 'mut' or '!'. Also counts tokens (nodes <= tokens).
+struct SourceCounts {
+    tokens: i64,
+    tnames: i64,
+    nodes: i64
+}
+
+fn is_non_node_punct(source: []u8, t: Token) -> bool {
+    if t.kind != TokenKind.Punct || t.end - t.start != 1 { return false; }
+    let b: u8 = source[t.start];
+    return b == ',' || b == ')' || b == ']' || b == '}' || b == ';' || b == '(' || b == ':' || b == '|' || b == '.';
+}
+
+fn count_source(source: []u8) -> SourceCounts {
+    let mut tokens: i64 = 0;
+    let mut names: i64 = 2;
+    let mut nodes: i64 = 0;
+    let mut prev: Token = next_token(source[..], 0, 1, 1);
+    if prev.kind == TokenKind.Eof {
+        return SourceCounts { tokens: 1, tnames: names, nodes: 1 };
+    }
+    tokens = 1;
+    if !is_non_node_punct(source[..], prev) { nodes = 1; }
+    loop {
+        let t: Token = next_token(source[..], prev.next, prev.next_line, prev.next_column);
+        if t.kind == TokenKind.Eof { break; }
+        tokens = tokens + 1;
+        if !is_non_node_punct(source[..], t) { nodes = nodes + 1; }
+        if t.kind == TokenKind.Ident {
+            if prev.kind == TokenKind.Kw || is_punct(source[..], prev, ":") || is_punct(source[..], prev, "->") ||
+               is_punct(source[..], prev, "]") || is_punct(source[..], prev, "!") {
+                names = names + 1;
+            }
+        }
+        prev = t;
+    }
+    return SourceCounts { tokens: tokens + 1, tnames: names, nodes: nodes + 1 };
+}
+
+// program = { item } EOF ; returns the first item (items are linked by next), or -1 for none.
+fn parse_program(source: []u8, st: []mut ParseState, nd: []mut Node, tn: []mut TName) -> i64 {
+    let mut head: i64 = 0 - 1;
+    let mut tail: i64 = 0 - 1;
+    while st[0].cur.kind != TokenKind.Eof {
+        let mut item: i64 = 0 - 1;
+        if at_k(source[..], st[..], "error") {
+            item = p_error_decl(source[..], mut st[..], mut nd[..]);
+        } else if at_k(source[..], st[..], "struct") {
+            item = p_struct_decl(source[..], mut st[..], mut nd[..], mut tn[..]);
+        } else if at_k(source[..], st[..], "enum") {
+            item = p_enum_decl(source[..], mut st[..], mut nd[..]);
+        } else if at_k(source[..], st[..], "extern") {
+            item = p_extern_item(source[..], mut st[..], mut nd[..], mut tn[..]);
+        } else {
+            item = p_function(source[..], mut st[..], mut nd[..], mut tn[..]);
+        }
+        if item < 0 { return 0 - 1; }
+        if tail < 0 { head = item; } else { nd[tail].next = item; }
+        tail = item;
+    }
+    return head;
+}
+
+// Analysis-only parser recovery (N2, A4.2): mirrors compiler/src/parser.cpp::recover_next_item.
+// Synchronizes to the next top-level item boundary with guaranteed forward progress.
+fn p_is_item_start(source: []u8, st: []ParseState) -> bool {
+    return at_k(source[..], st[..], "fn") || at_k(source[..], st[..], "struct") ||
+           at_k(source[..], st[..], "enum") || at_k(source[..], st[..], "error") ||
+           at_k(source[..], st[..], "extern");
+}
+
+fn p_recover_next_item(source: []u8, st: []mut ParseState, start_pos: i64, start_line: i64, start_col: i64) -> i64 {
+    let mut braces: i64 = 0;
+    let mut scan: Token = next_token(source[..], start_pos, start_line, start_col);
+    while scan.kind != TokenKind.Eof && scan.start < st[0].cur.start {
+        if is_punct(source[..], scan, "{") {
+            braces = braces + 1;
+        } else if is_punct(source[..], scan, "}") && braces > 0 {
+            braces = braces - 1;
+        }
+        scan = next_token(source[..], scan.next, scan.next_line, scan.next_column);
+    }
+    if st[0].cur.start == start_pos && st[0].cur.kind != TokenKind.Eof {
+        p_advance(source[..], mut st[..]);
+    }
+    while st[0].cur.kind != TokenKind.Eof {
+        if braces == 0 && p_is_item_start(source[..], st[..]) {
+            return 0;
+        }
+        let tok: Token = st[0].cur;
+        p_advance(source[..], mut st[..]);
+        if is_punct(source[..], tok, "{") {
+            braces = braces + 1;
+        } else if is_punct(source[..], tok, "}") {
+            if braces > 0 {
+                braces = braces - 1;
+                if braces == 0 { return 0; }
+            }
+        }
+    }
+    return 0;
+}
+
+// Like parse_program, but records all top-level item parse diagnostics into `diags` and preserves
+// valid items before and after errors. Ordinary compilation never calls this function.
+fn parse_program_recover(source: []u8, st: []mut ParseState, nd: []mut Node, tn: []mut TName,
+                         diags: []mut Diag, dcount: []mut i64, overflow: []mut bool) -> i64 {
+    let mut head: i64 = 0 - 1;
+    let mut tail: i64 = 0 - 1;
+    let mut recovery_steps: i64 = 0;
+    while st[0].cur.kind != TokenKind.Eof {
+        let start_pos: i64 = st[0].cur.start;
+        let start_line: i64 = st[0].cur.line;
+        let start_col: i64 = st[0].cur.column;
+        let saved_count: i64 = st[0].count;
+        let mut item: i64 = 0 - 1;
+        if at_k(source[..], st[..], "error") {
+            item = p_error_decl(source[..], mut st[..], mut nd[..]);
+        } else if at_k(source[..], st[..], "struct") {
+            item = p_struct_decl(source[..], mut st[..], mut nd[..], mut tn[..]);
+        } else if at_k(source[..], st[..], "enum") {
+            item = p_enum_decl(source[..], mut st[..], mut nd[..]);
+        } else if at_k(source[..], st[..], "extern") {
+            item = p_extern_item(source[..], mut st[..], mut nd[..], mut tn[..]);
+        } else {
+            item = p_function(source[..], mut st[..], mut nd[..], mut tn[..]);
+        }
+        if st[0].err == capacity_code() { return 0 - 1; }
+        if item < 0 {
+            diag_push(mut diags[..], mut dcount[..], mut overflow[..], st[0].err, st[0].err_pos, 0 - 1);
+            st[0].count = saved_count;
+            st[0].err = 0;
+            st[0].err_pos = 0;
+            st[0].block_level = 0;
+            st[0].expr_nest = 0;
+            recovery_steps = recovery_steps + 1;
+            if recovery_steps > 2048 {
+                overflow[0] = true;
+                break;
+            }
+            p_recover_next_item(source[..], mut st[..], start_pos, start_line, start_col);
+            continue;
+        }
+        if tail < 0 { head = item; } else { nd[tail].next = item; }
+        tail = item;
+    }
+    return head;
+}

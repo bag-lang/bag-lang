@@ -1,0 +1,10 @@
+fn g(a: i64) -> i64 {
+    return a;
+}
+fn f() -> i64 {
+    return g(1, 2);
+}
+
+fn main() -> i64 {
+    return 0;
+}

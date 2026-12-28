@@ -1,0 +1,2 @@
+use b;
+pub fn even(n: i64) -> i64 { if n == 0 { return 1; } return b::odd(n - 1); }

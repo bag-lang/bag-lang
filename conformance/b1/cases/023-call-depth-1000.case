@@ -1,0 +1,15 @@
+// case: b1-023
+// expect: return 998
+// spec: §7.10
+// ---
+// main is depth 1; down(998) .. down(0) are depths 2 .. 1000.
+fn down(n: i64) -> i64 {
+    if n == 0 {
+        return 0;
+    }
+    return down(n - 1) + 1;
+}
+
+fn main() -> i64 {
+    return down(998);
+}

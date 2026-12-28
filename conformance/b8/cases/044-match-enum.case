@@ -1,0 +1,7 @@
+// case: b8-044
+// expect: return 2
+// spec: B8-CORE §6.3, §7.3
+// ---
+enum K { A, B, C }
+fn f(k: K) -> i64 { match k { K.A => { return 1; } K.B | K.C => { return 2; } } }
+fn main() -> i64 { return f(K.C); }

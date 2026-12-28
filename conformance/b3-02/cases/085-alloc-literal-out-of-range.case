@@ -1,0 +1,9 @@
+// case: b302-085
+// expect: reject T008
+// spec: B3-02 §4.5, B3 §4.4
+// why: 300 expects u8 from the annotation
+// ---
+fn main() -> i64 {
+    let b: own []u8 = alloc [300; 2] else e { return 99; }
+    return 0;
+}

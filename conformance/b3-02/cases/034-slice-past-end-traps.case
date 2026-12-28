@@ -1,0 +1,18 @@
+// case: b302-034
+// expect: trap BOUNDS
+// spec: B3-02 §6.6
+// why: 2..9 of a 5-element buffer
+// ---
+fn sum8(s: []u8) -> i64 {
+    let mut t = 0;
+    for i in 0..len(s) { t = t + (s[i] as i64); }
+    return t;
+}
+fn body() -> i64 ! Alloc {
+    let b: own []u8 = try alloc [1; 5];
+    return sum8(b[2..9]);
+}
+fn main() -> i64 {
+    let r = body() else e { return 0 - (e as i64); }
+    return r;
+}

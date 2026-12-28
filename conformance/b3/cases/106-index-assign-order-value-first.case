@@ -1,0 +1,5 @@
+// case: b3-106
+// expect: trap DIV_ZERO
+// spec: B3-CORE §7.2: i, then v (traps), then bounds
+// ---
+fn main() -> i64 { let mut a = [1, 2]; let z = 0; a[5] = 1 / z; return 0; }

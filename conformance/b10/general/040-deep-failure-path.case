@@ -1,0 +1,19 @@
+// case: b10-general-deep-failure-path
+// expect: return 4
+// profile: general
+// spec: proposed ADR-0026; docs/spec/B10-GENERAL.md
+// why: a failure propagates through a deep chain, sweeping its owners
+// ---
+error Deep { BOTTOM = 4 }
+fn go(n: i64) -> i64 ! Deep {
+    if n == 0 { fail Deep.BOTTOM; }
+    let keep: own []u8 = alloc [1; 8] else e { return 0; }
+    let v: i64 = try go(n - 1);
+    return v + keep[0] as i64;
+}
+fn main() -> i64 {
+    let r: i64 = go(50000) else e {
+        match e { Deep.BOTTOM => { return 4; } }
+    }
+    return r;
+}

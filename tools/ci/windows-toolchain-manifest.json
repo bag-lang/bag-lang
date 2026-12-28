@@ -1,0 +1,32 @@
+{
+  "schema": "bag-lang-windows-toolchain-manifest/1",
+  "platform": "windows",
+  "arch": "x86_64",
+  "tools": [
+    {
+      "name": "zig",
+      "version": "0.17.0",
+      "url": "https://ziglang.org/download/0.17.0/zig-x86_64-windows-0.17.0.zip",
+      "archive_sha256": "b5663f69581dcf391293fbf16c06cb80d81d806545ce618b4d0bab7f0eb8c428",
+      "extracted_tree_sha256": "d81c6a1d6d8a3bdac4b757f21b05ca6146609c14a4b7432324bf055935bfa2e5",
+      "bin": "zig-x86_64-windows-0.17.0"
+    },
+    {
+      "name": "cmake",
+      "version": "4.4.4",
+      "url": "https://github.com/Kitware/CMake/releases/download/v4.4.4/cmake-4.4.4-windows-x86_64.zip",
+      "archive_sha256": "bace36e94b31c68ab6fa295f26dfa11219e0701cf7c94b0284a7d1cb13dac536",
+      "extracted_tree_sha256": "623485836bd2e2a1adadb91b5fb7382fa74bd941a296276f9d495afae1fdcaca",
+      "bin": "cmake-4.4.4-windows-x86_64\\bin"
+    },
+    {
+      "name": "ninja",
+      "version": "1.13.2",
+      "url": "https://github.com/ninja-build/ninja/releases/download/v1.13.2/ninja-win.zip",
+      "archive_sha256": "07fc8261b42b20e71d1720b39068c2e14ffcee6396b76fb7a795fb460b78dc65",
+      "extracted_tree_sha256": "97e2dd6142424fb3d19a8eaabc0f6e0c2fca1886515fe4248b09f3172b56dfa5",
+      "bin": "."
+    }
+  ],
+  "tree_digest": "sha256 over '<relpath> <sha256hex>' lines (relpath '/'-separated, .NET Ordinal order, lowercase hex, LF-terminated); CI-R1.2"
+}

@@ -1,0 +1,17 @@
+// case: b9-runtime-004
+// expect: return 999
+// spec: B1-CORE §7.10, B3 §4.2: 998 nested calls (depth 999), each frame holding a 65 536-byte array, about 64 MiB
+//       of frames at once; every array is zero-filled and written before it is read.
+// ---
+fn down(n: i64) -> i64 {
+    let mut a: [65536]u8 = [0; 65536];
+    a[65535] = 1;
+    if n == 0 {
+        return a[65535] as i64;
+    }
+    return down(n - 1) + (a[65535] as i64);
+}
+
+fn main() -> i64 {
+    return down(997) + 1;
+}

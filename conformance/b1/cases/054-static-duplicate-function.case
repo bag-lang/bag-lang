@@ -1,0 +1,15 @@
+// case: b1-054
+// expect: reject T002
+// spec: §5.1
+// ---
+fn f() -> i64 {
+    return 1;
+}
+
+fn f() -> i64 {
+    return 2;
+}
+
+fn main() -> i64 {
+    return f();
+}

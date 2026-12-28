@@ -1,0 +1,14 @@
+// case: b3-141
+// expect: return 7
+// spec: B3-CORE §6.2, §7.7: a let ... else inside another's else block (regression: B3-02b found that lowering reused the inner statement's success value for the outer one, IR05)
+// ---
+error E { BAD = 1 }
+fn bad() -> i64 ! E { fail E.BAD; }
+fn good() -> i64 ! E { return 6; }
+fn main() -> i64 {
+    let r = bad() else e {
+        let s = good() else q { return 0; }
+        return s + 1;
+    }
+    return r;
+}

@@ -1,0 +1,7 @@
+// case: b8-087
+// expect: return 5
+// spec: B8-CORE §3.1
+// why: q is a local, not a type name, so q.x is a field access
+// ---
+struct Q { x: i64 }
+fn main() -> i64 { let q = Q { x: 5 }; return q.x; }

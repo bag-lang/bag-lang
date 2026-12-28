@@ -1,0 +1,21 @@
+// case: b302-035
+// expect: return 1122
+// spec: B3-02 B3 §5.5
+// why: two literal-disjoint mut views of one owner are allowed
+// ---
+fn set2(a: []mut u8, b: []mut u8) -> i64 {
+    a[0] = 1;
+    a[1] = 1;
+    b[0] = 2;
+    b[1] = 2;
+    return 0;
+}
+fn body() -> i64 ! Alloc {
+    let mut x: own []u8 = try alloc [0; 4];
+    let z = set2(mut x[0..2], mut x[2..4]);
+    return (x[0] as i64) * 1000 + (x[1] as i64) * 100 + (x[2] as i64) * 10 + (x[3] as i64) + z;
+}
+fn main() -> i64 {
+    let r = body() else e { return 0 - (e as i64); }
+    return r;
+}

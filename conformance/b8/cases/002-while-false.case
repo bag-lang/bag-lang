@@ -1,0 +1,6 @@
+// case: b8-002
+// expect: return 0
+// spec: B8-CORE §7.1
+// why: a false condition runs the body zero times
+// ---
+fn main() -> i64 { let mut i: i64 = 0; while false { i = 1; } return i; }

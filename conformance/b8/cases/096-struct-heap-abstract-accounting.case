@@ -1,0 +1,11 @@
+// case: b8-096
+// expect: return 0
+// spec: B8-CORE §4.3, B3-02 §6.1
+// why: N's abstract size is 9; 9 000 000 + 7 200 000 bytes fit in 16 777 216 (C padding to 16 bytes would not)
+// ---
+struct N { a: i64, b: u8 }
+fn main() -> i64 {
+    let x = alloc [N { a: 0, b: 0 }; 1000000] else e { return 1; }
+    let y = alloc [N { a: 0, b: 0 }; 800000] else e { return 2; }
+    return 0;
+}

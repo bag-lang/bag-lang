@@ -1,0 +1,6 @@
+// lib::one in a comment stays, as does pub
+use lib; // use lib;
+fn main() -> i64 {
+    write_stdout("lib::one main pub\n"); // main
+    return lib::one();
+}

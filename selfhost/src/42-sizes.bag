@@ -1,0 +1,150 @@
+// Table sizes for the checker and the ownership pass, computed by the drivers
+// from the parsed nodes (B8-03b).
+
+struct CheckSizes {
+    decls: i64,     // bindings that can be visible at once (an upper bound)
+    structs: i64,
+    patterns: i64,  // the most patterns of one match
+    slices: i64,
+    variants: i64   // enum and error variants
+}
+
+fn check_sizes(nd: []Node, count: i64) -> CheckSizes {
+    let mut z: CheckSizes = CheckSizes { decls: 1, structs: 1, patterns: 1, slices: 1, variants: 0 };
+    let mut k: i64 = 0;
+    while k < count {
+        let kind: NodeKind = nd[k].kind;
+        if kind == NodeKind.SLet || kind == NodeKind.SFor || kind == NodeKind.IParam {
+            z.decls = z.decls + 1;
+        } else if kind == NodeKind.SLetElse {
+            z.decls = z.decls + 2;
+        } else if kind == NodeKind.ESlice {
+            z.slices = z.slices + 1;
+        } else if kind == NodeKind.IStruct {
+            z.structs = z.structs + 1;
+        } else if kind == NodeKind.IEnum || kind == NodeKind.IError {
+            z.variants = z.variants + list_count(nd[..], nd[k].a);
+        } else if kind == NodeKind.SMatch {
+            let mut n: i64 = 0;
+            let mut arm: i64 = nd[k].b;
+            while arm >= 0 {
+                n = n + list_count(nd[..], nd[arm].a);
+                arm = nd[arm].next;
+            }
+            if n > z.patterns { z.patterns = n; }
+        }
+        k = k + 1;
+    }
+    return z;
+}
+
+fn pow2_at_least(n: i64) -> i64 {
+    let mut p: i64 = 16;
+    while p < n {
+        p = p * 2;
+    }
+    return p;
+}
+
+fn make_check_state(sym_cap: i64, z: CheckSizes, tnames: i64) -> CheckState {
+    let hsize: i64 = pow2_at_least(2 * sym_cap);
+    let sc0: i64 = hsize;
+    let st0: i64 = sc0 + z.decls;
+    let ps0: i64 = st0 + 2 * z.structs;
+    let ps_size: i64 = pow2_at_least(2 * z.patterns);
+    let mt0: i64 = ps0 + 2 * ps_size;
+    return CheckState { err: 0, err_pos: 0, loops: 0, fn_node: 0, nsyms: 0, sym_cap: sym_cap, hsize: hsize,
+                        sc0: sc0, nscope: 0, sc_cap: z.decls, st0: st0, st_cap: z.structs,
+                        ps0: ps0, ps_size: ps_size, ps_gen: 0, ps_count: 0, tnames: tnames,
+                        mt0: mt0, mt_size: pow2_at_least(2 * z.variants + 2), allowed: 0, general: false, library: false };
+}
+
+// The length of the checker's work buffer wk.
+fn work_size(cs: []CheckState) -> i64 {
+    return cs[0].mt0 + 3 * cs[0].mt_size;
+}
+
+
+// Every static rule (check_items), then, on success, the ownership states
+// (B3-02 §5.8). The first diagnostic, or capacity_code() for a full name
+// table, is left in cs[0].err. 2 if the heap is exhausted.
+fn check_all(source: []u8, nd: []mut Node, tn: []mut TName, sy: []mut Sym, wk: []mut i64, cs: []mut CheckState,
+             z: CheckSizes, root: i64) -> i64 {
+    return check_all_ffi(source[..], mut nd[..], mut tn[..], mut sy[..], mut wk[..], mut cs[..], z, root, "");
+}
+
+fn check_all_ffi(source: []u8, nd: []mut Node, tn: []mut TName, sy: []mut Sym, wk: []mut i64, cs: []mut CheckState,
+                 z: CheckSizes, root: i64, ffi_allow: []u8) -> i64 {
+    return check_all_ffi_lib(source[..], mut nd[..], mut tn[..], mut sy[..], mut wk[..], mut cs[..], z, root, ffi_allow[..], "");
+}
+
+fn check_all_ffi_lib(source: []u8, nd: []mut Node, tn: []mut TName, sy: []mut Sym, wk: []mut i64, cs: []mut CheckState,
+                     z: CheckSizes, root: i64, ffi_allow: []u8, lib_prefix: []u8) -> i64 {
+    check_items_ffi_lib(source[..], mut nd[..], mut tn[..], mut sy[..], mut wk[..], mut cs[..], root, ffi_allow[..], lib_prefix[..]);
+    if cs[0].err != 0 {
+        return 0;
+    }
+    let mut svcap: i64 = 64 + 4 * z.decls;
+    loop {
+        let ocap: i64 = z.decls;
+        let mut os: [1]OState = [OState { err: 0, err_pos: 0, n: 0, ocap: ocap, bor0: 2 * ocap, nbor: 0, bcap: z.slices,
+                                          sv0: 2 * ocap + z.slices, svtop: 0, svcap: svcap,
+                                          l_n: 0, l_entry: 0, l_brk: 0, l_has: false }];
+        let mut ow: own []i64 = alloc [0; 2 * ocap + z.slices + svcap] else e { return 2; }
+        check_ownership(source[..], nd[..], mut sy[..], wk[..], cs[..], mut ow[..], mut os[..], root);
+        drop ow;
+        if os[0].err == capacity_code() {
+            svcap = svcap * 2;
+            continue;
+        }
+        cs[0].err = os[0].err;
+        cs[0].err_pos = os[0].err_pos;
+        return 0;
+    }
+}
+
+// Analysis-only combined checker + ownership driver (N2, A4.3/A4.4).
+// Ordinary compilation never calls this function. Returns 2 on heap exhaustion.
+fn check_all_recover(source: []u8, nd: []mut Node, tn: []mut TName, sy: []mut Sym, wk: []mut i64, cs: []mut CheckState,
+                     z: CheckSizes, root: i64, require_main: bool,
+                     diags: []mut Diag, dcount: []mut i64, overflow: []mut bool) -> i64 {
+    let mut sd: [1]SemDecl = [empty_sem_decl()];
+    let mut sr: [1]SemRef = [empty_sem_ref()];
+    let mut ss: [1]SemState = [empty_sem_state()];
+    return check_all_recover_obs(source[..], mut nd[..], mut tn[..], mut sy[..], mut wk[..], mut cs[..],
+                                 z, root, require_main, mut diags[..], mut dcount[..], mut overflow[..],
+                                 mut sd[..], mut sr[..], mut ss[..]);
+}
+
+// Analysis-only combined checker + semantic observation + ownership driver (N3, A5.2).
+// Ordinary compilation never calls this function. Returns 2 on heap exhaustion.
+fn check_all_recover_obs(source: []u8, nd: []mut Node, tn: []mut TName, sy: []mut Sym, wk: []mut i64, cs: []mut CheckState,
+                         z: CheckSizes, root: i64, require_main: bool,
+                         diags: []mut Diag, dcount: []mut i64, overflow: []mut bool,
+                         sd: []mut SemDecl, sr: []mut SemRef, ss: []mut SemState) -> i64 {
+    check_items_recover_obs(source[..], mut nd[..], mut tn[..], mut sy[..], mut wk[..], mut cs[..], root, require_main,
+                            mut diags[..], mut dcount[..], mut overflow[..], mut sd[..], mut sr[..], mut ss[..]);
+    if cs[0].err == capacity_code() || cs[0].err == host_limit_code() {
+        return 0;
+    }
+    let saved_dcount: i64 = dcount[0];
+    let saved_overflow: bool = overflow[0];
+    let mut svcap: i64 = 64 + 4 * z.decls;
+    loop {
+        dcount[0] = saved_dcount;
+        overflow[0] = saved_overflow;
+        let ocap: i64 = z.decls;
+        let mut os: [1]OState = [OState { err: 0, err_pos: 0, n: 0, ocap: ocap, bor0: 2 * ocap, nbor: 0, bcap: z.slices,
+                                          sv0: 2 * ocap + z.slices, svtop: 0, svcap: svcap,
+                                          l_n: 0, l_entry: 0, l_brk: 0, l_has: false }];
+        let mut ow: own []i64 = alloc [0; 2 * ocap + z.slices + svcap] else e { return 2; }
+        check_ownership_recover(source[..], nd[..], mut sy[..], wk[..], cs[..], mut ow[..], mut os[..], root,
+                                mut diags[..], mut dcount[..], mut overflow[..]);
+        drop ow;
+        if os[0].err == capacity_code() {
+            svcap = svcap * 2;
+            continue;
+        }
+        return 0;
+    }
+}

@@ -1,0 +1,5 @@
+// case: b3-090
+// expect: trap DIV_ZERO
+// spec: B3-CORE §7.3
+// ---
+fn main() -> i64 { let a: u32 = 7; let z: u32 = 0; return (a / z) as i64; }

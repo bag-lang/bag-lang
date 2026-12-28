@@ -1,0 +1,11 @@
+use lib;
+fn first(xs: []mut lib::P) -> i64 { return xs[0].x; }
+fn main() -> i64 {
+    let mut a: [2]lib::P = [lib::P { x: 1, y: 2 }, lib::P { x: 3, y: 4 }];
+    lib::one();
+    match lib::K.B {
+        lib::K.A => { return 9; }
+        lib::K.B => { }
+    }
+    return first(mut a[..]) + lib::one();
+}

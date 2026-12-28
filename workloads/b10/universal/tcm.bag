@@ -1,0 +1,365 @@
+// A universal two-counter machine interpreter (B10, proposed ADR-0026; general profile).
+// The machine is data, read from standard input, so one program runs every finite machine:
+// see docs/design/B10-UNIVERSALITY.md for the simulation argument. Labels, table positions,
+// counter extents, the step count and the fuel are all `size`, never a fixed-width integer.
+//
+//   input = K { run }                        whitespace separates tokens
+//   run   = FUEL C0 C1 N { insn }            N instructions, labels 0 .. N-1, start at 0
+//   FUEL  = decimal, or "-" for none
+//   C0,C1 = the counters' start values: hexadecimal, of any length, or "xN": N bytes of 0xff
+//   insn  = "I" R NEXT | "D" R NONZERO ZERO | "H"          R is 0 or 1
+//
+// For each run, one line:
+//   halt|fuel|exhausted pc=P steps=S c0=SIG,MOD,HEX c1=SIG,MOD,HEX
+// SIG is the counter's significant byte count, MOD a residue of its bytes (tools/b10
+// b10_qualify.py recomputes it) and HEX its value, or "~" past 64 significant bytes.
+// `fuel` means S instructions ran and label P was next, not that the machine does not halt.
+// `exhausted` means a counter could not grow, and shows the state the failure left unchanged.
+// A malformed run prints "reject" and ends the input (main returns 1).
+
+// ---- output ----
+
+fn write_size(v: size) -> i64 {
+    let mut digits: [64]u8 = [0; 64];
+    let mut n: size = 0;
+    let mut rest: size = v;
+    loop {
+        digits[n] = (rest % 10) as u8 + 48;
+        n = n + 1;
+        rest = rest / 10;
+        if rest == 0 { break; }
+    }
+    while n > 0 {
+        n = n - 1;
+        write_stdout(digits[n..n + 1]);
+    }
+    return 0;
+}
+
+fn write_nibble(d: u8) -> i64 {
+    let mut one: [1]u8 = [48];
+    if d < 10 { one[0] = 48 + d; } else { one[0] = 87 + d; }
+    write_stdout(one[..]);
+    return 0;
+}
+
+fn significant(v: []u8) -> size {
+    let mut n: size = extent(v);
+    while n > 0 && v[n - 1] == 0 { n = n - 1; }
+    return n;
+}
+
+fn write_counter(v: []u8) -> i64 {
+    let sig: size = significant(v[..]);
+    let mut h: i64 = 0;
+    let mut k: size = 0;
+    while k < sig {
+        h = (h * 257 + v[k] as i64) % 1000000007;
+        k = k + 1;
+    }
+    write_size(sig);
+    write_stdout(",");
+    write_size(h as size);
+    write_stdout(",");
+    if sig > 64 {
+        write_stdout("~");
+    } else if sig == 0 {
+        write_stdout("0");
+    } else {
+        k = sig;
+        while k > 0 {
+            k = k - 1;
+            if k != sig - 1 || v[k] >= 16 { write_nibble(v[k] / 16); }
+            write_nibble(v[k] % 16);
+        }
+    }
+    return 0;
+}
+
+fn write_state(kind: []u8, pc: size, steps: size, c0: []u8, c1: []u8) -> i64 {
+    write_stdout(kind[..]);
+    write_stdout(" pc=");
+    write_size(pc);
+    write_stdout(" steps=");
+    write_size(steps);
+    write_stdout(" c0=");
+    write_counter(c0[..]);
+    write_stdout(" c1=");
+    write_counter(c1[..]);
+    write_stdout("\n");
+    return 0;
+}
+
+// ---- the counters: little-endian base-256, any number of high zero bytes ----
+
+// Adds one. True if the carry left the vector: the value is then 256^extent.
+fn increment(v: []mut u8) -> bool {
+    let mut k: size = 0;
+    while k < extent(v) {
+        if v[k] != 255 {
+            v[k] = v[k] + 1;
+            return false;
+        }
+        v[k] = 0;
+        k = k + 1;
+    }
+    return true;
+}
+
+fn is_zero(v: []u8) -> bool {
+    return significant(v[..]) == 0;
+}
+
+// Subtracts one from a value that is not zero.
+fn decrement(v: []mut u8) -> i64 {
+    let mut k: size = 0;
+    while v[k] == 0 {
+        v[k] = 255;
+        k = k + 1;
+    }
+    v[k] = v[k] - 1;
+    return 0;
+}
+
+fn undo_carry(v: []mut u8) -> i64 {
+    let mut k: size = 0;
+    while k < extent(v) {
+        v[k] = 255;
+        k = k + 1;
+    }
+    return 0;
+}
+
+// ---- reading ----
+
+fn is_space(b: u8) -> bool {
+    return b == ' ' || b == '\n' || b == '\t' || b == '\r';
+}
+
+// Moves at[0] to the next token and returns where it ends; at the end of input, at[0] itself.
+fn next_token(input: []u8, at: []mut size) -> size {
+    while at[0] < extent(input) && is_space(input[at[0]]) {
+        at[0] = at[0] + 1;
+    }
+    let mut end: size = at[0];
+    while end < extent(input) && !is_space(input[end]) {
+        end = end + 1;
+    }
+    return end;
+}
+
+// A decimal token. ok[0] is cleared if it is not one.
+fn read_number(input: []u8, at: []mut size, ok: []mut bool) -> size {
+    let end: size = next_token(input[..], mut at[..]);
+    if at[0] == end { ok[0] = false; }
+    let mut v: size = 0;
+    while at[0] < end {
+        let b: u8 = input[at[0]];
+        if b < 48 || b > 57 { ok[0] = false; }
+        if b >= 48 && b <= 57 { v = v * 10 + (b - 48) as size; }
+        at[0] = at[0] + 1;
+    }
+    return v;
+}
+
+fn hex_value(b: u8) -> i64 {
+    if b >= 48 && b <= 57 { return b as i64 - 48; }
+    if b >= 97 && b <= 102 { return b as i64 - 87; }
+    return 0 - 1;
+}
+
+// The hexadecimal token at at[0]: 0 ok, 1 malformed, 2 no memory. The owner has at least one byte.
+fn read_counter(input: []u8, at: []mut size, status: []mut i64) -> own []u8 ! Alloc {
+    let end: size = next_token(input[..], mut at[..]);
+    if at[0] == end { status[0] = 1; }
+    if at[0] < end && input[at[0]] == 'x' {
+        at[0] = at[0] + 1;
+        let mut ok: [1]bool = [true];
+        let bytes: size = read_number(input[..], mut at[..], mut ok[..]);
+        if !ok[0] || bytes == 0 { status[0] = 1; }
+        let filled: own []u8 = try alloc [255; bytes];
+        return filled;
+    }
+    let digits: size = end - at[0];
+    let mut v: own []u8 = try alloc [0; digits / 2 + 1];
+    let mut j: size = 0;
+    while j < digits {
+        let d: i64 = hex_value(input[end - 1 - j]);
+        if d < 0 {
+            status[0] = 1;
+        } else if j % 2 == 0 {
+            v[j / 2] = d as u8;
+        } else {
+            v[j / 2] = v[j / 2] + d as u8 * 16;
+        }
+        j = j + 1;
+    }
+    at[0] = end;
+    return v;
+}
+
+// The instruction table: three cells per label: kind (0 inc r0, 1 inc r1, 2 dec r0, 3 dec r1,
+// 4 halt) and the branch labels. False if the text is malformed or a label is out of range.
+fn read_table(input: []u8, at: []mut size, table: []mut size, n: size) -> bool {
+    let mut ok: [1]bool = [true];
+    let mut l: size = 0;
+    while l < n {
+        let end: size = next_token(input[..], mut at[..]);
+        if end != at[0] + 1 { return false; }
+        let kind: u8 = input[at[0]];
+        at[0] = end;
+        if kind == 'H' {
+            table[l * 3] = 4;
+        } else if kind == 'I' || kind == 'D' {
+            let r: size = read_number(input[..], mut at[..], mut ok[..]);
+            if !ok[0] || r > 1 { return false; }
+            let first: size = read_number(input[..], mut at[..], mut ok[..]);
+            if !ok[0] || first >= n { return false; }
+            table[l * 3 + 1] = first;
+            if kind == 'I' {
+                table[l * 3] = r;
+            } else {
+                let second: size = read_number(input[..], mut at[..], mut ok[..]);
+                if !ok[0] || second >= n { return false; }
+                table[l * 3] = 2 + r;
+                table[l * 3 + 2] = second;
+            }
+        } else {
+            return false;
+        }
+        l = l + 1;
+    }
+    return true;
+}
+
+// ---- running ----
+
+// One run: 0 done, 1 malformed. The dispatch loop below is the simulation of docs/design/B10-UNIVERSALITY.md.
+fn run_one(input: []u8, at: []mut size) -> i64 {
+    let mut ok: [1]bool = [true];
+    let end: size = next_token(input[..], mut at[..]);
+    let mut limited: bool = true;
+    let mut fuel: size = 0;
+    if end == at[0] + 1 && input[at[0]] == '-' {
+        limited = false;
+        at[0] = end;
+    } else {
+        fuel = read_number(input[..], mut at[..], mut ok[..]);
+    }
+    if !ok[0] { return 1; }
+    let mut status: [1]i64 = [0];
+    let mut c0: own []u8 = read_counter(input[..], mut at[..], mut status[..]) else e0 {
+        write_stdout("exhausted\n");
+        return 0;
+    }
+    let mut c1: own []u8 = read_counter(input[..], mut at[..], mut status[..]) else e1 {
+        write_stdout("exhausted\n");
+        return 0;
+    }
+    if status[0] != 0 { return 1; }
+    let n: size = read_number(input[..], mut at[..], mut ok[..]);
+    if !ok[0] || n == 0 { return 1; }
+    let mut table: own []size = alloc [0; n * 3] else e2 {
+        write_stdout("exhausted\n");
+        return 0;
+    }
+    if !read_table(input[..], mut at[..], mut table[..], n) { return 1; }
+    let mut pc: size = 0;
+    let mut steps: size = 0;
+    loop {
+        let kind: size = table[pc * 3];
+        if kind == 4 {
+            write_state("halt", pc, steps, c0[..], c1[..]);
+            return 0;
+        }
+        if limited && steps == fuel {
+            write_state("fuel", pc, steps, c0[..], c1[..]);
+            return 0;
+        }
+        if kind == 0 {
+            if increment(mut c0[..]) {
+                let mut grown: own []u8 = alloc [0; extent(c0) * 2 + 1] else e3 {
+                    undo_carry(mut c0[..]);
+                    write_state("exhausted", pc, steps, c0[..], c1[..]);
+                    return 0;
+                }
+                grown[extent(c0)] = 1;
+                drop c0;
+                c0 = grown;
+            }
+            pc = table[pc * 3 + 1];
+        } else if kind == 1 {
+            if increment(mut c1[..]) {
+                let mut grown: own []u8 = alloc [0; extent(c1) * 2 + 1] else e4 {
+                    undo_carry(mut c1[..]);
+                    write_state("exhausted", pc, steps, c0[..], c1[..]);
+                    return 0;
+                }
+                grown[extent(c1)] = 1;
+                drop c1;
+                c1 = grown;
+            }
+            pc = table[pc * 3 + 1];
+        } else if kind == 2 {
+            if is_zero(c0[..]) {
+                pc = table[pc * 3 + 2];
+            } else {
+                decrement(mut c0[..]);
+                pc = table[pc * 3 + 1];
+            }
+        } else {
+            if is_zero(c1[..]) {
+                pc = table[pc * 3 + 2];
+            } else {
+                decrement(mut c1[..]);
+                pc = table[pc * 3 + 1];
+            }
+        }
+        steps = steps + 1;
+    }
+}
+
+// All of standard input; used[0] is its length. Growth keeps the old owner until the new one exists.
+fn read_input(used: []mut size) -> own []u8 ! Alloc {
+    let mut input: own []u8 = try alloc [0; 4096];
+    loop {
+        if used[0] == extent(input) {
+            let mut larger: own []u8 = try alloc [0; extent(input) * 2];
+            let mut k: size = 0;
+            while k < used[0] {
+                larger[k] = input[k];
+                k = k + 1;
+            }
+            drop input;
+            input = larger;
+        }
+        let count: i64 = read_stdin(mut input[used[0]..extent(input)]);
+        if count == 0 { break; }
+        used[0] = used[0] + count as size;
+    }
+    return input;
+}
+
+fn main() -> i64 {
+    let mut used: [1]size = [0];
+    let input: own []u8 = read_input(mut used[..]) else e {
+        write_stdout("exhausted\n");
+        return 2;
+    }
+    let mut at: [1]size = [0];
+    let mut ok: [1]bool = [true];
+    let runs: size = read_number(input[0..used[0]], mut at[..], mut ok[..]);
+    if !ok[0] {
+        write_stdout("reject\n");
+        return 1;
+    }
+    let mut r: size = 0;
+    while r < runs {
+        if run_one(input[0..used[0]], mut at[..]) != 0 {
+            write_stdout("reject\n");
+            return 1;
+        }
+        r = r + 1;
+    }
+    return 0;
+}

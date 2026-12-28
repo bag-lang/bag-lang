@@ -1,0 +1,5 @@
+// case: b3-027
+// expect: reject T003
+// spec: B3-CORE §4.4 rule 3 then §4.3
+// ---
+fn main() -> i64 { let a = 6 & 3; return 0; }

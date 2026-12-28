@@ -1,0 +1,7 @@
+// case: b9-spike-001
+// expect: return 42
+// spec: B1-CORE §7.1 (ADR-0025 B9-01 spike: a constant reaches the outcome line)
+// ---
+fn main() -> i64 {
+    return 42;
+}

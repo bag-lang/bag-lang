@@ -1,0 +1,11 @@
+// case: b302-082
+// expect: reject T003
+// spec: B3-02 §4.7
+// why: owned values cannot be compared
+// ---
+fn main() -> i64 {
+    let x: own []u8 = alloc [1; 2] else e { return 99; }
+    let y: own []u8 = alloc [1; 2] else e { return 98; }
+    if x == y { return 1; }
+    return 0;
+}

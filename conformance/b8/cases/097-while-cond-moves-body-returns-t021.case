@@ -1,0 +1,11 @@
+// case: b8-097
+// expect: reject T021
+// spec: B8-CORE §6.4
+// why: the condition rule applies even when the body cannot complete normally
+// ---
+fn take(b: own []u8) -> bool { return false; }
+fn main() -> i64 {
+    let b = alloc [0 as u8; 1] else e { return 1; }
+    while take(b) { return 1; }
+    return 0;
+}

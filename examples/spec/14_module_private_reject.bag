@@ -1,0 +1,7 @@
+// SPEC-12-003: Negative module visibility example — calling non-pub item MUST reject (M005)
+use mod_helper as mh;
+
+fn main() -> i64 {
+    let _x: i64 = mh::private_secret();
+    return 0;
+}

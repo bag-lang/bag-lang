@@ -1,0 +1,7 @@
+// case: b8-093
+// expect: reject T003
+// spec: B8-CORE §4.2
+// ---
+error E { A = 1 }
+fn f() -> E { return E.A; }
+fn main() -> i64 { return 0; }

@@ -1,0 +1,3 @@
+use lib;
+enum S { lib::one }
+fn main() -> i64 { return 0; }

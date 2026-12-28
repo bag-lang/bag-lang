@@ -1,0 +1,10 @@
+// case: b302-084
+// expect: reject T003
+// spec: B3-02 §4.5
+// why: the element value must be a scalar
+// ---
+fn main() -> i64 {
+    let a = [1, 2];
+    let b = alloc [a; 2] else e { return 99; }
+    return 0;
+}

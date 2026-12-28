@@ -1,0 +1,11 @@
+// case: b1-015
+// expect: trap OVERFLOW
+// spec: §7.2 §6.9
+// ---
+fn pair(a: i64, b: i64) -> i64 {
+    return a + b;
+}
+
+fn main() -> i64 {
+    return pair(9223372036854775807 + 1, 1 / 0);
+}

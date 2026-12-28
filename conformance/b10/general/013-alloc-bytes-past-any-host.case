@@ -1,0 +1,12 @@
+// case: b10-general-alloc-bytes-past-any-host
+// expect: return 9
+// profile: general
+// spec: proposed ADR-0026; docs/spec/B10-GENERAL.md
+// why: the byte size overflowing is the same failure
+// ---
+fn main() -> i64 {
+    let n: size = 4611686018427387905;
+    let big: own []u64 = alloc [0; n] else e { return 9; }
+    drop big;
+    return 0;
+}

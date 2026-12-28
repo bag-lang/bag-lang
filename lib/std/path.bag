@@ -1,0 +1,306 @@
+// std::path — Layer 1 pure lexical path and file:// URI utilities.
+// Stability: Preview (Campaign A7.5). Capabilities: none.
+//
+// SECURITY NOTICE: All operations here are PURELY LEXICAL. Lexical normalization is NOT
+// filesystem canonicalization and is NOT a filesystem sandbox (symlinks/junctions are not resolved).
+// BOUNDED ENVELOPE: normalize/join/file_uri_to_path/path_to_file_uri/equal_lexical support paths
+// up to 1024 bytes and 256 segments; exceeding either fails explicitly with PathErr.CAPACITY.
+
+use std::bytes;
+use std::text;
+
+pub error PathErr {
+    CAPACITY = 1,
+    INVALID = 2,
+    INVALID_ENCODING = 3,
+    NUL_BYTE = 4
+}
+
+pub fn is_sep(c: u8) -> bool {
+    return c == '/' || c == '\\';
+}
+
+pub fn has_win_drive(p: []u8) -> bool {
+    return len(p) >= 2 && text::is_alpha(p[0]) && p[1] == ':';
+}
+
+pub fn is_unc(p: []u8) -> bool {
+    return len(p) >= 3 && is_sep(p[0]) && is_sep(p[1]) && !is_sep(p[2]);
+}
+
+pub fn is_abs(p: []u8) -> bool {
+    if len(p) == 0 { return false; }
+    if is_sep(p[0]) { return true; }
+    if has_win_drive(p[..]) && len(p) >= 3 && is_sep(p[2]) { return true; }
+    return false;
+}
+
+pub fn basename_span(p: []u8) -> bytes::Span {
+    let mut e: i64 = len(p);
+    while e > 0 && is_sep(p[e - 1]) { e = e - 1; }
+    if e == 0 { return bytes::Span { start: 0, end: 0 }; }
+    let mut s: i64 = e;
+    while s > 0 && !is_sep(p[s - 1]) { s = s - 1; }
+    return bytes::Span { start: s, end: e };
+}
+
+pub fn parent_span(p: []u8) -> bytes::Span {
+    let base: bytes::Span = basename_span(p[..]);
+    if base.start == 0 { return bytes::Span { start: 0, end: 0 }; }
+    let mut e: i64 = base.start;
+    while e > 1 && is_sep(p[e - 1]) { e = e - 1; }
+    return bytes::Span { start: 0, end: e };
+}
+
+pub fn extension_span(p: []u8) -> bytes::Span {
+    let base: bytes::Span = basename_span(p[..]);
+    let mut i: i64 = base.end - 1;
+    while i > base.start {
+        if p[i] == '.' {
+            return bytes::Span { start: i + 1, end: base.end };
+        }
+        i = i - 1;
+    }
+    return bytes::Span { start: base.end, end: base.end };
+}
+
+// Lexically normalizes separators to '/', folds '.' and '..' segments, rejects NUL bytes.
+// Failure-atomic on CAPACITY / NUL_BYTE.
+pub fn normalize(p: []u8, out: []mut u8) -> i64 ! PathErr {
+    let n: i64 = len(p);
+    for k in 0..n {
+        if p[k] == 0 { fail PathErr.NUL_BYTE; }
+    }
+    if n == 0 {
+        if len(out) < 1 { fail PathErr.CAPACITY; }
+        out[0] = '.';
+        return 1;
+    }
+    let mut tmp: [1024]u8 = [0; 1024];
+    let mut seg_starts: [256]i64 = [0; 256];
+    let mut seg_ends: [256]i64 = [0; 256];
+    let mut nsegs: i64 = 0;
+
+    let mut pos: i64 = 0;
+    let mut prefix_len: i64 = 0;
+    let mut anchored: bool = false;
+
+    if has_win_drive(p[..]) {
+        tmp[0] = text::to_upper_ascii(p[0]);
+        tmp[1] = ':';
+        prefix_len = 2;
+        pos = 2;
+        if pos < n && is_sep(p[pos]) {
+            tmp[2] = '/';
+            prefix_len = 3;
+            anchored = true;
+            pos = pos + 1;
+        }
+    } else {
+        if is_unc(p[..]) {
+            tmp[0] = '/';
+            tmp[1] = '/';
+            prefix_len = 2;
+            anchored = true;
+            pos = 2;
+        } else {
+            if is_sep(p[0]) {
+                tmp[0] = '/';
+                prefix_len = 1;
+                anchored = true;
+                pos = 1;
+            }
+        }
+    }
+
+    while pos < n {
+        while pos < n && is_sep(p[pos]) { pos = pos + 1; }
+        if pos >= n { break; }
+        let s: i64 = pos;
+        while pos < n && !is_sep(p[pos]) { pos = pos + 1; }
+        let e: i64 = pos;
+        let slen: i64 = e - s;
+        if slen == 1 && p[s] == '.' {
+            continue;
+        }
+        if slen == 2 && p[s] == '.' && p[s + 1] == '.' {
+            if nsegs > 0 {
+                let ps: i64 = seg_starts[nsegs - 1];
+                let pe: i64 = seg_ends[nsegs - 1];
+                if !(pe - ps == 2 && p[ps] == '.' && p[ps + 1] == '.') {
+                    nsegs = nsegs - 1;
+                    continue;
+                }
+            }
+            if anchored { continue; }
+        }
+        if nsegs >= 256 { fail PathErr.CAPACITY; }
+        seg_starts[nsegs] = s;
+        seg_ends[nsegs] = e;
+        nsegs = nsegs + 1;
+    }
+
+    let mut w: i64 = prefix_len;
+    if nsegs == 0 && prefix_len == 0 {
+        if len(out) < 1 { fail PathErr.CAPACITY; }
+        out[0] = '.';
+        return 1;
+    }
+    for i in 0..nsegs {
+        if i > 0 {
+            if w >= 1024 { fail PathErr.CAPACITY; }
+            tmp[w] = '/';
+            w = w + 1;
+        }
+        let s: i64 = seg_starts[i];
+        let e: i64 = seg_ends[i];
+        if w + (e - s) > 1024 { fail PathErr.CAPACITY; }
+        let mut j: i64 = s;
+        while j < e {
+            tmp[w] = p[j];
+            w = w + 1;
+            j = j + 1;
+        }
+    }
+    if w > len(out) { fail PathErr.CAPACITY; }
+    for i in 0..w { out[i] = tmp[i]; }
+    return w;
+}
+
+pub fn join(base: []u8, rel: []u8, out: []mut u8) -> i64 ! PathErr {
+    for k in 0..len(base) { if base[k] == 0 { fail PathErr.NUL_BYTE; } }
+    for k in 0..len(rel) { if rel[k] == 0 { fail PathErr.NUL_BYTE; } }
+    if is_abs(rel[..]) {
+        return try normalize(rel[..], mut out[..]);
+    }
+    let bl: i64 = len(base);
+    let rl: i64 = len(rel);
+    if bl == 0 { return try normalize(rel[..], mut out[..]); }
+    if bl + 1 + rl > 1024 { fail PathErr.CAPACITY; }
+    let mut joined: [1024]u8 = [0; 1024];
+    for i in 0..bl { joined[i] = base[i]; }
+    joined[bl] = '/';
+    for i in 0..rl { joined[bl + 1 + i] = rel[i]; }
+    return try normalize(joined[0..bl + 1 + rl], mut out[..]);
+}
+
+pub fn equal_lexical(a: []u8, b: []u8, case_insensitive: bool) -> bool ! PathErr {
+    let mut na: [1024]u8 = [0; 1024];
+    let mut nb: [1024]u8 = [0; 1024];
+    let la: i64 = try normalize(a[..], mut na[..]);
+    let lb: i64 = try normalize(b[..], mut nb[..]);
+    if case_insensitive {
+        return text::equal_ignore_ascii_case(na[0..la], nb[0..lb]);
+    }
+    return bytes::equal(na[0..la], nb[0..lb]);
+}
+
+// --- URI percent encoding/decoding and file:// conversion ---
+
+fn hex_upper(v: i64) -> u8 {
+    if v < 10 { return (48 + v) as u8; }
+    return (55 + v) as u8;
+}
+
+fn is_unreserved_uri(c: u8) -> bool {
+    return text::is_alnum(c) || c == '-' || c == '.' || c == '_' || c == '~' || c == '/' || c == ':';
+}
+
+pub fn percent_encode(src: []u8, out: []mut u8) -> i64 ! PathErr {
+    let mut need: i64 = 0;
+    for i in 0..len(src) {
+        if src[i] == 0 { fail PathErr.NUL_BYTE; }
+        if is_unreserved_uri(src[i]) { need = need + 1; } else { need = need + 3; }
+    }
+    if need > len(out) { fail PathErr.CAPACITY; }
+    let mut w: i64 = 0;
+    for i in 0..len(src) {
+        let c: u8 = src[i];
+        if is_unreserved_uri(c) {
+            out[w] = c;
+            w = w + 1;
+        } else {
+            let v: i64 = c as i64;
+            out[w] = '%';
+            out[w + 1] = hex_upper(v / 16);
+            out[w + 2] = hex_upper(v % 16);
+            w = w + 3;
+        }
+    }
+    return w;
+}
+
+pub fn percent_decode(src: []u8, out: []mut u8) -> i64 ! PathErr {
+    let n: i64 = len(src);
+    let mut need: i64 = 0;
+    let mut i: i64 = 0;
+    while i < n {
+        if src[i] == 0 { fail PathErr.NUL_BYTE; }
+        if src[i] == '%' {
+            if i + 2 >= n { fail PathErr.INVALID_ENCODING; }
+            let hi: i64 = text::hex_val(src[i + 1]);
+            let lo: i64 = text::hex_val(src[i + 2]);
+            if hi < 0 || lo < 0 { fail PathErr.INVALID_ENCODING; }
+            if hi == 0 && lo == 0 { fail PathErr.NUL_BYTE; }
+            i = i + 3;
+        } else {
+            i = i + 1;
+        }
+        need = need + 1;
+    }
+    if need > len(out) { fail PathErr.CAPACITY; }
+    let mut w: i64 = 0;
+    i = 0;
+    while i < n {
+        if src[i] == '%' {
+            let hi: i64 = text::hex_val(src[i + 1]);
+            let lo: i64 = text::hex_val(src[i + 2]);
+            out[w] = (hi * 16 + lo) as u8;
+            i = i + 3;
+        } else {
+            out[w] = src[i];
+            i = i + 1;
+        }
+        w = w + 1;
+    }
+    return w;
+}
+
+pub fn file_uri_to_path(uri: []u8, out: []mut u8) -> i64 ! PathErr {
+    if !bytes::starts_with(uri[..], "file://") { fail PathErr.INVALID; }
+    let mut raw: [1024]u8 = [0; 1024];
+    let dec_len: i64 = try percent_decode(uri[7..len(uri)], mut raw[..]);
+    if dec_len == 0 { fail PathErr.INVALID; }
+    let mut start: i64 = 0;
+    // Strip optional "localhost" authority before '/'
+    if dec_len >= 10 && bytes::starts_with(raw[0..dec_len], "localhost/") {
+        start = 9;
+    }
+    // Strip leading '/' before Windows drive letter: /C:/foo -> C:/foo
+    if dec_len - start >= 3 && raw[start] == '/' && text::is_alpha(raw[start + 1]) && raw[start + 2] == ':' {
+        start = start + 1;
+    }
+    return try normalize(raw[start..dec_len], mut out[..]);
+}
+
+pub fn path_to_file_uri(p: []u8, out: []mut u8) -> i64 ! PathErr {
+    let mut norm: [1024]u8 = [0; 1024];
+    let nlen: i64 = try normalize(p[..], mut norm[..]);
+    if !is_abs(norm[0..nlen]) { fail PathErr.INVALID; }
+    let mut enc: [1024]u8 = [0; 1024];
+    let elen: i64 = try percent_encode(norm[0..nlen], mut enc[..]);
+    let mut extra_slash: i64 = 0;
+    if nlen >= 2 && has_win_drive(norm[0..nlen]) { extra_slash = 1; }
+    let total: i64 = 7 + extra_slash + elen;
+    if total > len(out) { fail PathErr.CAPACITY; }
+    let _c: i64 = bytes::copy_exact(mut out[0..7], "file://") else e { fail PathErr.CAPACITY; }
+    let mut w: i64 = 7;
+    if extra_slash == 1 {
+        out[w] = '/';
+        w = w + 1;
+    }
+    for i in 0..elen {
+        out[w + i] = enc[i];
+    }
+    return total;
+}

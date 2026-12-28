@@ -1,0 +1,7 @@
+// case: b8-056
+// expect: reject T001
+// spec: B8-CORE §3.4
+// why: a pattern IDENT.IDENT is always variant-shaped; Missing is unknown
+// ---
+enum K { A }
+fn main() -> i64 { match K.A { Missing.A => { return 0; } else => { return 1; } } }

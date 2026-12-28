@@ -1,0 +1,12 @@
+// case: b8-023
+// expect: return 107
+// spec: B8-CORE §4.4
+// why: [v; N] copies; only element 1 changes
+// ---
+struct P { x: i64, y: i64 }
+fn main() -> i64 {
+    let mut a: [3]P = [P { x: 1, y: 0 }; 3];
+    a[1].x = 100;
+    a[1].y = 4;
+    return a[0].x + a[1].x + a[1].y + a[2].x + a[2].y + 1;
+}

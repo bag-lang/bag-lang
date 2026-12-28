@@ -1,0 +1,3 @@
+fn f() -> i64 { return 0; }
+fn g(f: i64) -> i64 { return f; }
+pub fn main() -> i64 { return g(1); }

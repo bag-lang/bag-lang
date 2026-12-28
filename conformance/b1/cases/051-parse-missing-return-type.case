@@ -1,0 +1,7 @@
+// case: b1-051
+// expect: reject P001
+// spec: §3
+// ---
+fn main() {
+    return 0;
+}

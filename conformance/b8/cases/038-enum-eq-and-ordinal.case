@@ -1,0 +1,13 @@
+// case: b8-038
+// expect: return 21
+// spec: B8-CORE §4.5
+// why: ordinals 0, 1, 2; Blue as u8 = 2, plus 19 for the equality test
+// ---
+enum Color { Red, Green, Blue }
+fn main() -> i64 {
+    let c = Color.Blue;
+    let mut r: i64 = c as u8 as i64;
+    if c == Color.Blue { r = r + 19; }
+    if c != Color.Red { return r; }
+    return 0;
+}

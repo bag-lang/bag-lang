@@ -1,0 +1,6 @@
+// case: b3-067
+// expect: return 0
+// spec: B3-CORE §5.5 applies to mut only
+// ---
+fn f(d: []u8, s: []u8) -> i64 { return 0; }
+fn main() -> i64 { let a: [4]u8 = [0; 4]; return f(a[..], a[..]); }

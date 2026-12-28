@@ -1,0 +1,5 @@
+pub fn one() -> i64 { return 1; }
+fn hidden() -> i64 { return 2; }
+pub struct P { x: i64, y: i64 }
+pub enum K { A, B }
+pub error E { BAD = 1, WORSE = 2 }

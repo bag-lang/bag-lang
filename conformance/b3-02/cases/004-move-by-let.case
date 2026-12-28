@@ -1,0 +1,10 @@
+// case: b302-004
+// expect: return 3
+// spec: B3-02 §5.2
+// why: a moved to c; c[1] + len(c) = 1 + 2
+// ---
+fn main() -> i64 {
+    let a = alloc [1; 2] else e { return 99; }
+    let c = a;
+    return c[1] + len(c);
+}

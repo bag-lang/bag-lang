@@ -1,0 +1,7 @@
+// case: b3-128
+// expect: return 2
+// spec: B3-CORE §4.3, §7.7
+// ---
+error E { A = 1, B = 2 }
+fn g() -> i64 ! E { fail E.B; }
+fn main() -> i64 { let x = g() else e { if e == E.A { return 1; } return 2; } return x; }

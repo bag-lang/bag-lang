@@ -1,0 +1,7 @@
+// case: b8-075
+// expect: trap BOUNDS
+// stdout: "before"
+// spec: B8-CORE §9.2
+// why: bytes written before the trap stay written
+// ---
+fn main() -> i64 { write_stdout("before"); let a = [1, 2]; let i: i64 = 5; return a[i]; }

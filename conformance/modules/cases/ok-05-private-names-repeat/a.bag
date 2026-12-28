@@ -1,0 +1,2 @@
+fn helper() -> i64 { return 10; }
+pub fn get() -> i64 { return helper(); }

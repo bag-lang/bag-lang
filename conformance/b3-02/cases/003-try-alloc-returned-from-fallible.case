@@ -1,0 +1,12 @@
+// case: b302-003
+// expect: return 95
+// spec: B3-02 §4.5, §5.7
+// why: return expects own []u16, so 9 is u16; 9*10 + 5
+// ---
+fn make(n: i64) -> own []u16 ! Alloc {
+    return try alloc [9; n];
+}
+fn main() -> i64 {
+    let b = make(5) else e { return 99; }
+    return (b[4] as i64) * 10 + len(b);
+}

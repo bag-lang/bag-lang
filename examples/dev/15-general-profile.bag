@@ -1,0 +1,9 @@
+// EXPERIMENTAL: built with --profile general, allocation is limited by the host instead of
+// the 16 MiB abstract heap. Without that flag this program returns 1.
+fn main() -> i64 {
+    let mut big: own []u64 = alloc [7; 8388608] else e0 { return 1; }   // 64 MiB
+    big[8388607] = 8;
+    if big[0] + big[8388607] != 15 { return 2; }
+    write_stdout("64 MiB\n");
+    return 0;
+}

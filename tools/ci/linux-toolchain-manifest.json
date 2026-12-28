@@ -1,0 +1,16 @@
+{
+  "schema": "bag-lang-linux-toolchain-manifest/1",
+  "platform": "linux",
+  "arch": "x86_64",
+  "tools": [
+    {
+      "name": "zig",
+      "version": "0.17.0",
+      "url": "https://ziglang.org/download/0.17.0/zig-x86_64-linux-0.17.0.tar.xz",
+      "archive_sha256": "1cbe9df9f27e6b78d14ccbca43b6703a404ef79ef1c463de901d7f088d4e2026",
+      "extracted_tree_sha256": "1df7b483e2fa5044356b308d9b84d88253438fac73efb491590a7c7f2af79ac3",
+      "bin": "zig-x86_64-linux-0.17.0/zig"
+    }
+  ],
+  "tree_digest": "as in windows-toolchain-manifest.json"
+}

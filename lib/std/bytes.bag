@@ -1,0 +1,259 @@
+// std::bytes — Layer 0 pure byte-slice primitives and failure-atomic bounded buffers.
+// Stability: Preview (Campaign A7.1). Capabilities: none.
+
+pub error BytesErr {
+    OVERFLOW = 1,
+    OUT_OF_BOUNDS = 2,
+    CAPACITY = 3
+}
+
+pub struct Span {
+    start: i64,
+    end: i64
+}
+
+pub struct BufState {
+    used: i64,
+    cap: i64
+}
+
+// --- Range and index validation ---
+
+pub fn valid_range(total: i64, start: i64, end: i64) -> bool {
+    return total >= 0 && start >= 0 && end >= start && end <= total;
+}
+
+pub fn checked_add_index(a: i64, b: i64) -> i64 ! BytesErr {
+    if a < 0 || b < 0 { fail BytesErr.OUT_OF_BOUNDS; }
+    let max_i64: i64 = 9223372036854775807;
+    if b > max_i64 - a { fail BytesErr.OVERFLOW; }
+    return a + b;
+}
+
+pub fn next_capacity(cur: i64, min_needed: i64, max_cap: i64) -> i64 ! BytesErr {
+    if cur < 0 || min_needed < 0 || max_cap < 0 { fail BytesErr.OUT_OF_BOUNDS; }
+    if min_needed > max_cap { fail BytesErr.CAPACITY; }
+    if min_needed <= cur { return cur; }
+    let mut cap: i64 = cur;
+    if cap < 16 { cap = 16; }
+    while cap < min_needed {
+        if cap > max_cap / 2 {
+            cap = max_cap;
+        } else {
+            cap = cap * 2;
+        }
+    }
+    if cap > max_cap { cap = max_cap; }
+    return cap;
+}
+
+// --- Comparison and search ---
+
+pub fn equal(a: []u8, b: []u8) -> bool {
+    if len(a) != len(b) { return false; }
+    for i in 0..len(a) {
+        if a[i] != b[i] { return false; }
+    }
+    return true;
+}
+
+// Lexicographic unsigned byte comparison: returns -1, 0, or 1.
+pub fn compare(a: []u8, b: []u8) -> i64 {
+    let mut n: i64 = len(a);
+    if len(b) < n { n = len(b); }
+    for i in 0..n {
+        if a[i] < b[i] { return -1; }
+        if a[i] > b[i] { return 1; }
+    }
+    if len(a) < len(b) { return -1; }
+    if len(a) > len(b) { return 1; }
+    return 0;
+}
+
+pub fn starts_with(s: []u8, prefix: []u8) -> bool {
+    if len(prefix) > len(s) { return false; }
+    for i in 0..len(prefix) {
+        if s[i] != prefix[i] { return false; }
+    }
+    return true;
+}
+
+pub fn ends_with(s: []u8, suffix: []u8) -> bool {
+    let sl: i64 = len(s);
+    let fl: i64 = len(suffix);
+    if fl > sl { return false; }
+    let off: i64 = sl - fl;
+    for i in 0..fl {
+        if s[off + i] != suffix[i] { return false; }
+    }
+    return true;
+}
+
+pub fn index_of_byte(s: []u8, needle: u8) -> i64 {
+    for i in 0..len(s) {
+        if s[i] == needle { return i; }
+    }
+    return -1;
+}
+
+pub fn index_of_byte_from(s: []u8, needle: u8, start: i64) -> i64 {
+    if start < 0 || start >= len(s) { return -1; }
+    let mut i: i64 = start;
+    while i < len(s) {
+        if s[i] == needle { return i; }
+        i = i + 1;
+    }
+    return -1;
+}
+
+pub fn last_index_of_byte(s: []u8, needle: u8) -> i64 {
+    let mut i: i64 = len(s) - 1;
+    while i >= 0 {
+        if s[i] == needle { return i; }
+        i = i - 1;
+    }
+    return -1;
+}
+
+pub fn index_of(haystack: []u8, needle: []u8) -> i64 {
+    let hl: i64 = len(haystack);
+    let nl: i64 = len(needle);
+    if nl == 0 { return 0; }
+    if nl > hl { return -1; }
+    let limit: i64 = hl - nl + 1;
+    let mut i: i64 = 0;
+    while i < limit {
+        let mut j: i64 = 0;
+        while j < nl && haystack[i + j] == needle[j] {
+            j = j + 1;
+        }
+        if j == nl { return i; }
+        i = i + 1;
+    }
+    return -1;
+}
+
+pub fn count_byte(s: []u8, needle: u8) -> i64 {
+    let mut c: i64 = 0;
+    for i in 0..len(s) {
+        if s[i] == needle { c = c + 1; }
+    }
+    return c;
+}
+
+// --- Copying, moving and filling ---
+
+// Copies all of src into dst[0..len(src)]. Fails with CAPACITY without writing if len(dst) < len(src).
+pub fn copy_exact(dst: []mut u8, src: []u8) -> i64 ! BytesErr {
+    let n: i64 = len(src);
+    if len(dst) < n { fail BytesErr.CAPACITY; }
+    for i in 0..n {
+        dst[i] = src[i];
+    }
+    return n;
+}
+
+// Overlap-safe in-place move within a single mutable byte buffer: buf[src..src+n] -> buf[dst..dst+n].
+// Checks all bounds before mutating (failure-atomic).
+pub fn move_range(buf: []mut u8, dst: i64, src: i64, n: i64) -> i64 ! BytesErr {
+    let bl: i64 = len(buf);
+    if n < 0 || dst < 0 || src < 0 { fail BytesErr.OUT_OF_BOUNDS; }
+    if n > bl - dst || n > bl - src { fail BytesErr.OUT_OF_BOUNDS; }
+    if n == 0 || dst == src { return n; }
+    if dst < src {
+        let mut i: i64 = 0;
+        while i < n {
+            buf[dst + i] = buf[src + i];
+            i = i + 1;
+        }
+    } else {
+        let mut i: i64 = n - 1;
+        while i >= 0 {
+            buf[dst + i] = buf[src + i];
+            i = i - 1;
+        }
+    }
+    return n;
+}
+
+pub fn fill(dst: []mut u8, val: u8) -> i64 {
+    for i in 0..len(dst) {
+        dst[i] = val;
+    }
+    return len(dst);
+}
+
+pub fn reverse(buf: []mut u8) -> i64 {
+    let mut lo: i64 = 0;
+    let mut hi: i64 = len(buf) - 1;
+    while lo < hi {
+        let tmp: u8 = buf[lo];
+        buf[lo] = buf[hi];
+        buf[hi] = tmp;
+        lo = lo + 1;
+        hi = hi - 1;
+    }
+    return len(buf);
+}
+
+// --- Bounded failure-atomic byte builder ---
+
+pub fn buf_init(cap: i64) -> BufState ! BytesErr {
+    if cap < 0 { fail BytesErr.OUT_OF_BOUNDS; }
+    return BufState { used: 0, cap: cap };
+}
+
+pub fn buf_remaining(st: BufState) -> i64 {
+    if st.cap < st.used { return 0; }
+    return st.cap - st.used;
+}
+
+pub fn buf_clear(st: BufState) -> BufState {
+    return BufState { used: 0, cap: st.cap };
+}
+
+fn buf_check_state(st: BufState, buf: []mut u8) -> i64 ! BytesErr {
+    if st.used < 0 || st.cap < 0 || st.used > st.cap || st.cap > len(buf) {
+        fail BytesErr.OUT_OF_BOUNDS;
+    }
+    return 0;
+}
+
+pub fn buf_push_byte(st: BufState, buf: []mut u8, b: u8) -> BufState ! BytesErr {
+    let _ok: i64 = try buf_check_state(st, mut buf[..]);
+    if 1 > st.cap - st.used { fail BytesErr.CAPACITY; }
+    buf[st.used] = b;
+    return BufState { used: st.used + 1, cap: st.cap };
+}
+
+pub fn buf_append(st: BufState, buf: []mut u8, src: []u8) -> BufState ! BytesErr {
+    let _ok: i64 = try buf_check_state(st, mut buf[..]);
+    let n: i64 = len(src);
+    if n > st.cap - st.used { fail BytesErr.CAPACITY; }
+    for i in 0..n {
+        buf[st.used + i] = src[i];
+    }
+    return BufState { used: st.used + n, cap: st.cap };
+}
+
+pub fn buf_append_repeat(st: BufState, buf: []mut u8, b: u8, count: i64) -> BufState ! BytesErr {
+    let _ok: i64 = try buf_check_state(st, mut buf[..]);
+    if count < 0 { fail BytesErr.OUT_OF_BOUNDS; }
+    if count > st.cap - st.used { fail BytesErr.CAPACITY; }
+    for i in 0..count {
+        buf[st.used + i] = b;
+    }
+    return BufState { used: st.used + count, cap: st.cap };
+}
+
+// Failure-atomic allocate-and-copy for owned buffer growth.
+// If allocation fails, caller's original owned buffer remains completely untouched.
+pub fn alloc_copy(src: []u8, new_cap: i64) -> own []u8 ! Alloc {
+    let mut nb: own []u8 = try alloc [0; new_cap];
+    let mut n: i64 = len(src);
+    if new_cap < n { n = new_cap; }
+    for i in 0..n {
+        nb[i] = src[i];
+    }
+    return nb;
+}

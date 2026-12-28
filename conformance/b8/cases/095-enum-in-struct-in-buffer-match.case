@@ -1,0 +1,15 @@
+// case: b8-095
+// expect: return 111
+// spec: B8-CORE §4.4, §6.3
+// ---
+enum T { Num, Op }
+struct Tok { t: T, v: i64 }
+fn main() -> i64 {
+    let mut b = alloc [Tok { t: T.Op, v: 0 }; 3] else e { return 1; }
+    b[0] = Tok { t: T.Num, v: 100 };
+    b[2].t = T.Num;
+    b[2].v = 11;
+    let mut s: i64 = 0;
+    for i in 0..3 { match b[i].t { T.Num => { s = s + b[i].v; } T.Op => { } } }
+    return s;
+}

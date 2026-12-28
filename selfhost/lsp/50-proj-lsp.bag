@@ -1,0 +1,1731 @@
+// A6.7 / A6.8: Project snapshot publication/lookup/invalidation, cross-file diagnostics
+// routing & clearing, per-file documentSymbol, cross-file definition, cross-file hover,
+// and qualification-only project semanticRecords.
+
+fn ls_is_module_mode(source: []u8) -> bool {
+    let mut f: [1]MFail = [m_no_fail()];
+    let c: MCounts = m_count(source[..], mut f[..], true);
+    if f[0].number != 0 || c.toks <= 0 { return false; }
+    let mut toks: own []MTok = alloc [m_empty_tok(); c.toks] else e { return false; }
+    m_fill(source[..], mut toks[..], 0);
+    return m_module_mode(toks[..], 0, c.toks - 1);
+}
+
+// Lookup a valid project snapshot matching full project identity + exact source/manifest bytes (R2.4).
+fn proj_snap_find(snaps: []SnapMeta, ctx: ProjCtx,
+                  files: []ProjFile, pstr: []u8, osrc: []u8,
+                  pp_files: []ProjFile, pp_pstr: []u8, pp_osrc: []u8,
+                  force_hash: bool) -> i64 {
+    let mut want_mhash: i64 = ctx.manifest_hash;
+    let mut want_chash: i64 = ctx.comp_hash;
+    if force_hash {
+        if ctx.man_osrc_len > 0 { want_mhash = 1; }
+        want_chash = 1;
+    }
+    let mut i: i64 = 0;
+    while i < len(snaps) {
+        let s: SnapMeta = snaps[i];
+        if s.valid && s.is_proj && s.proj_key_hash == ctx.proj_key_hash &&
+           (force_hash || s.files_hash == ctx.files_hash) && s.src_len == ctx.comp_len &&
+           s.src_hash == want_chash && s.doc_gen == want_mhash &&
+           s.general == ctx.general && s.nfiles == ctx.nfiles &&
+           s.man_len == ctx.man_osrc_len && s.contract_ver == ls_sem_contract_ver() {
+            let mut exact: bool = true;
+            if ctx.man_osrc_len > 0 {
+                if s.man_off < 0 || s.man_off + s.man_len > len(pp_osrc) ||
+                   !bytes_equal(osrc[ctx.man_osrc_off..ctx.man_osrc_off + ctx.man_osrc_len],
+                                pp_osrc[s.man_off..s.man_off + s.man_len]) {
+                    exact = false;
+                }
+            }
+            let mut k: i64 = 0;
+            while k < ctx.nfiles && exact {
+                let f: ProjFile = files[k];
+                let pf: ProjFile = pp_files[s.file_off + k];
+                if pf.osrc_len != f.osrc_len ||
+                   !p_paths_equal(pstr[f.path_off..f.path_off + f.path_len],
+                                  pp_pstr[pf.path_off..pf.path_off + pf.path_len]) {
+                    exact = false;
+                } else if f.osrc_len > 0 {
+                    if pf.osrc_off < 0 || pf.osrc_off + pf.osrc_len > len(pp_osrc) ||
+                       !bytes_equal(osrc[f.osrc_off..f.osrc_off + f.osrc_len],
+                                    pp_osrc[pf.osrc_off..pf.osrc_off + pf.osrc_len]) {
+                        exact = false;
+                    }
+                }
+                k = k + 1;
+            }
+            if exact { return i; }
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn proj_snap_invalidate_all(snaps: []mut SnapMeta, st: []mut LsState) -> i64 {
+    let mut i: i64 = 0;
+    while i < len(snaps) {
+        if snaps[i].valid && snaps[i].is_proj {
+            snaps[i].valid = false;
+            st[0].snap_invalidations = st[0].snap_invalidations + 1;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn proj_snap_invalidate_key(snaps: []mut SnapMeta, proj_key_hash: i64, st: []mut LsState) -> i64 {
+    let mut i: i64 = 0;
+    while i < len(snaps) {
+        if snaps[i].valid && snaps[i].is_proj && snaps[i].proj_key_hash == proj_key_hash {
+            snaps[i].valid = false;
+            st[0].snap_invalidations = st[0].snap_invalidations + 1;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+// Finds a URI in the tracked published-diagnostics table (up to 64 URIs, 1024 bytes each).
+fn proj_pub_find(pub_uris: []u8, pub_lens: []i64, npub: i64, uri: []u8) -> i64 {
+    let mut k: i64 = 0;
+    while k < npub {
+        let u0: i64 = k * 1024;
+        if pub_lens[k] == len(uri) && bytes_equal(pub_uris[u0..u0 + pub_lens[k]], uri[..]) {
+            return k;
+        }
+        k = k + 1;
+    }
+    return 0 - 1;
+}
+
+fn proj_pub_add(pub_uris: []mut u8, pub_lens: []mut i64, pub_keys: []mut i64, npub: []mut i64, uri: []u8, pkey: i64) -> i64 {
+    if len(uri) <= 0 || len(uri) > 1024 { return 0; }
+    let existing: i64 = proj_pub_find(pub_uris[..], pub_lens[..], npub[0], uri[..]);
+    if existing >= 0 {
+        pub_keys[existing] = pkey;
+        return 0;
+    }
+    if npub[0] >= len(pub_lens) { return 0; }
+    let idx: i64 = npub[0];
+    let u0: i64 = idx * 1024;
+    let mut k: i64 = 0;
+    while k < len(uri) { pub_uris[u0 + k] = uri[k]; k = k + 1; }
+    pub_lens[idx] = len(uri);
+    pub_keys[idx] = pkey;
+    npub[0] = idx + 1;
+    return 0;
+}
+
+// Emits a single publishDiagnostics notification for raw (unquoted) `uri_bytes`.
+fn proj_send_empty_diags(out: []mut u8, uri_bytes: []u8, version: i64) -> i64 {
+    let limit: i64 = len(out) - 64;
+    let mut n: i64 = ls_put(mut out[..], 0, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"");
+    n = ls_put_json_escaped(mut out[..], n, limit, uri_bytes[..]);
+    n = ls_put(mut out[..], n, "\"");
+    if version >= 0 {
+        n = ls_put(mut out[..], n, ",\"version\":");
+        n = ls_put_int(mut out[..], n, version);
+    }
+    n = ls_put(mut out[..], n, ",\"diagnostics\":[]}}");
+    return ls_send(out[..], n);
+}
+
+fn proj_send_single_diag(out: []mut u8, uri_bytes: []u8, version: i64,
+                         line0: i64, col0: i64, code_str: []u8, msg: []u8) -> i64 {
+    let limit: i64 = len(out) - 128;
+    let mut n: i64 = ls_put(mut out[..], 0, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"");
+    n = ls_put_json_escaped(mut out[..], n, limit, uri_bytes[..]);
+    n = ls_put(mut out[..], n, "\"");
+    if version >= 0 {
+        n = ls_put(mut out[..], n, ",\"version\":");
+        n = ls_put_int(mut out[..], n, version);
+    }
+    n = ls_put(mut out[..], n, ",\"diagnostics\":[{\"range\":{\"start\":{\"line\":");
+    n = ls_put_int(mut out[..], n, line0);
+    n = ls_put(mut out[..], n, ",\"character\":");
+    n = ls_put_int(mut out[..], n, col0);
+    n = ls_put(mut out[..], n, "},\"end\":{\"line\":");
+    n = ls_put_int(mut out[..], n, line0);
+    n = ls_put(mut out[..], n, ",\"character\":");
+    n = ls_put_int(mut out[..], n, col0);
+    n = ls_put(mut out[..], n, "}},\"severity\":1,\"source\":\"bagc\",\"code\":\"");
+    n = ls_put_json_escaped(mut out[..], n, limit, code_str[..]);
+    n = ls_put(mut out[..], n, "\",\"message\":\"");
+    n = ls_put_json_escaped(mut out[..], n, limit, msg[..]);
+    n = ls_put(mut out[..], n, "\"}]}}");
+    return ls_send(out[..], n);
+}
+
+// Finds open document version for a decoded URI, or -1 if not open.
+// Open-document slot of a decoded URI, -1 if not open.
+fn proj_open_slot_for_uri(docs: []LsDoc, names: []u8, ndocs: i64, uri_bytes: []u8) -> i64 {
+    let mut dec: [1024]u8 = [0; 1024];
+    let mut k: i64 = 0;
+    while k < ndocs {
+        let u0: i64 = k * ls_max_doc_uri();
+        let dlen: i64 = j_decode(names[u0..u0 + docs[k].uri_len], 0, mut dec[..]);
+        if dlen == len(uri_bytes) && bytes_equal(dec[0..dlen], uri_bytes[..]) { return k; }
+        k = k + 1;
+    }
+    return 0 - 1;
+}
+
+fn proj_open_version_for_uri(docs: []LsDoc, names: []u8, ndocs: i64, uri_bytes: []u8) -> i64 {
+    let mut dec: [1024]u8 = [0; 1024];
+    let mut k: i64 = 0;
+    while k < ndocs {
+        let u0: i64 = k * ls_max_doc_uri();
+        let dlen: i64 = j_decode(names[u0..u0 + docs[k].uri_len], 0, mut dec[..]);
+        if dlen == len(uri_bytes) && bytes_equal(dec[0..dlen], uri_bytes[..]) {
+            return docs[k].version;
+        }
+        k = k + 1;
+    }
+    return 0 - 1;
+}
+
+// H4: Clears previously-published project diagnostic URIs belonging to `cur_pkey` not in `seen`.
+// `cleared[k]`: an empty list was already published for entry k in this pass (A6.9c lifecycle
+// parity: hosted publishes once per URI per analysis), so it is dropped without a second notice.
+fn proj_clear_stale_diags(out: []mut u8, pub_uris: []mut u8, pub_lens: []mut i64, pub_keys: []mut i64, npub: []mut i64,
+                          seen: []bool, cleared: []bool, cur_pkey: i64, docs: []LsDoc, names: []u8, ndocs: i64) -> i64 {
+    let mut keep_n: i64 = 0;
+    let mut k: i64 = 0;
+    while k < npub[0] {
+        let u0: i64 = k * 1024;
+        let ul: i64 = pub_lens[k];
+        if cleared[k] {
+            // Dropped: its empty list has already been sent.
+        } else if !seen[k] && pub_keys[k] == cur_pkey {
+            let ver: i64 = proj_open_version_for_uri(docs[..], names[..], ndocs, pub_uris[u0..u0 + ul]);
+            proj_send_empty_diags(mut out[..], pub_uris[u0..u0 + ul], ver);
+        } else {
+            if keep_n != k {
+                let dst0: i64 = keep_n * 1024;
+                let mut j: i64 = 0;
+                while j < ul { pub_uris[dst0 + j] = pub_uris[u0 + j]; j = j + 1; }
+                pub_lens[keep_n] = ul;
+                pub_keys[keep_n] = pub_keys[k];
+            }
+            keep_n = keep_n + 1;
+        }
+        k = k + 1;
+    }
+    npub[0] = keep_n;
+    return 0;
+}
+
+// Runs lex/parse/check/ownership recovery on composed project source and routes diagnostics
+// to each affected file's original URI, clearing obsolete diagnostics within the same project.
+// Returns 1 if handled as a project/module, 0 if standalone plain (caller runs Phase I ls_publish).
+// `routed[k]` is set for every open-document slot this call published. With `restrict` (PUB02
+// refresh of another open program) only the focus document is published or cleared.
+fn proj_publish_diags(out: []mut u8, focus_uri_raw: []u8, focus_ver: i64, focus_text: []u8, has_focus_text: bool,
+                      st: []mut LsState, proj_cfg: []u8, docs: []LsDoc, names: []u8, doc_buf: []u8,
+                      pub_uris: []mut u8, pub_lens: []mut i64, pub_keys: []mut i64, npub: []mut i64,
+                      restrict: bool, routed: []mut bool) -> i64 {
+    let mut focus_uri_dec: [1024]u8 = [0; 1024];
+    let fulen: i64 = pm_decode_str(focus_uri_raw[..], 0, mut focus_uri_dec[..]);
+    let mut comp_cap: i64 = 262144;
+    let mut osrc_cap: i64 = 262144;
+    let mut seg_cap: i64 = 4096;
+    let mut file_cap: i64 = 64;
+    let mut pstr_cap: i64 = 32768;
+    if st[0].general_heap {
+        comp_cap = 2621440;
+        osrc_cap = 2621440;
+        seg_cap = 32768;
+        file_cap = 256;
+        pstr_cap = 262144;
+    }
+    let mut comp_src: own []u8 = alloc [0; comp_cap] else e0 {
+        if fulen > 0 { proj_send_single_diag(mut out[..], focus_uri_dec[0..fulen], focus_ver, 0, 0, "BAGLSP0002", "project analysis exceeds server memory budget"); }
+        return 1;
+    }
+    let mut osrc: own []u8 = alloc [0; osrc_cap] else e1 {
+        if fulen > 0 { proj_send_single_diag(mut out[..], focus_uri_dec[0..fulen], focus_ver, 0, 0, "BAGLSP0002", "project analysis exceeds server memory budget"); }
+        return 1;
+    }
+    let mut files: own []ProjFile = alloc [empty_proj_file(); file_cap] else e2 {
+        if fulen > 0 { proj_send_single_diag(mut out[..], focus_uri_dec[0..fulen], focus_ver, 0, 0, "BAGLSP0002", "project analysis exceeds server memory budget"); }
+        return 1;
+    }
+    let mut segs: own []SrcMapSeg = alloc [empty_src_seg(); seg_cap] else e3 {
+        if fulen > 0 { proj_send_single_diag(mut out[..], focus_uri_dec[0..fulen], focus_ver, 0, 0, "BAGLSP0002", "project analysis exceeds server memory budget"); }
+        return 1;
+    }
+    let mut pstr: own []u8 = alloc [0; pstr_cap] else e4 {
+        if fulen > 0 { proj_send_single_diag(mut out[..], focus_uri_dec[0..fulen], focus_ver, 0, 0, "BAGLSP0002", "project analysis exceeds server memory budget"); }
+        return 1;
+    }
+    let mut pstr_u: [1]i64 = [0];
+    let mut ctx: [1]ProjCtx = [empty_proj_ctx()];
+    let mut err_buf: [1024]u8 = [0; 1024];
+
+    proj_build_context(focus_uri_raw[..], focus_text[..], has_focus_text,
+                       st[..], proj_cfg[..], docs[..], names[..], doc_buf[..],
+                       mut ctx[..], mut err_buf[..], mut comp_src[..], mut osrc[..],
+                       mut files[..], mut segs[..], mut pstr[..], mut pstr_u[..]);
+
+    if ctx[0].kind == proj_kind_plain() { return 0; }
+
+    let mut cur_pkey: i64 = ctx[0].proj_key_hash;
+    if cur_pkey == 0 && fulen > 0 { cur_pkey = ls_hash_source(focus_uri_dec[0..fulen]); }
+    let mut seen: [64]bool = [false; 64];
+    let mut cleared: [64]bool = [false; 64];
+    if restrict {
+        // A restricted refresh must not clear another file's diagnostics: only the focus entry is stale-able.
+        let mut q: i64 = 0;
+        while q < npub[0] && q < 64 { seen[q] = true; q = q + 1; }
+        if fulen > 0 {
+            let fq: i64 = proj_pub_find(pub_uris[..], pub_lens[..], npub[0], focus_uri_dec[0..fulen]);
+            if fq >= 0 { seen[fq] = false; }
+        }
+    }
+
+    if ctx[0].kind == proj_kind_err() {
+        if fulen > 0 {
+            proj_send_single_diag(mut out[..], focus_uri_dec[0..fulen], focus_ver, 0, 0, "BAGLSP0001", err_buf[0..ctx[0].err_len]);
+            proj_pub_add(mut pub_uris[..], mut pub_lens[..], mut pub_keys[..], mut npub[..], focus_uri_dec[0..fulen], cur_pkey);
+            let pi: i64 = proj_pub_find(pub_uris[..], pub_lens[..], npub[0], focus_uri_dec[0..fulen]);
+            if pi >= 0 { seen[pi] = true; }
+        }
+        proj_clear_stale_diags(mut out[..], mut pub_uris[..], mut pub_lens[..], mut pub_keys[..], mut npub[..], seen[..], cleared[..], cur_pkey, docs[..], names[..], st[0].docs);
+        return 1;
+    }
+
+    if ctx[0].kind == proj_kind_exhausted() {
+        if fulen > 0 {
+            proj_send_single_diag(mut out[..], focus_uri_dec[0..fulen], focus_ver, 0, 0, "BAGLSP0002", "project analysis exceeds server memory budget");
+            proj_pub_add(mut pub_uris[..], mut pub_lens[..], mut pub_keys[..], mut npub[..], focus_uri_dec[0..fulen], cur_pkey);
+            let pi: i64 = proj_pub_find(pub_uris[..], pub_lens[..], npub[0], focus_uri_dec[0..fulen]);
+            if pi >= 0 { seen[pi] = true; }
+        }
+        proj_clear_stale_diags(mut out[..], mut pub_uris[..], mut pub_lens[..], mut pub_keys[..], mut npub[..], seen[..], cleared[..], cur_pkey, docs[..], names[..], st[0].docs);
+        return 1;
+    }
+
+    if ctx[0].kind == proj_kind_mod_diag() {
+        let mf: MFail = ctx[0].mod_fail;
+        let mut code_buf: [8]u8 = [0; 8];
+        code_buf[0] = mf.letter;
+        let mut cn: i64 = 1;
+        if mf.number < 100 { code_buf[cn] = '0'; cn = cn + 1; }
+        if mf.number < 10 { code_buf[cn] = '0'; cn = cn + 1; }
+        cn = ls_put_int(mut code_buf[..], cn, mf.number);
+        let mut target_uri: [1024]u8 = [0; 1024];
+        let mut tulen: i64 = 0;
+        let mut tver: i64 = 0 - 1;
+        if ctx[0].mod_fail_path_len > 0 {
+            // Prefer exact open client URI if the failing file is open
+            let mut k: i64 = 0;
+            let mut dec_u: [1024]u8 = [0; 1024];
+            let mut dec_p: [1024]u8 = [0; 1024];
+            while k < st[0].docs && tulen == 0 {
+                let u0: i64 = k * ls_max_doc_uri();
+                let dl: i64 = pm_decode_str(names[u0..u0 + docs[k].uri_len], 0, mut dec_u[..]);
+                if dl > 0 {
+                    let pl: i64 = p_uri_to_path(dec_u[0..dl], mut dec_p[..]);
+                    if pl > 0 && p_paths_equal(dec_p[0..pl], err_buf[0..ctx[0].mod_fail_path_len]) {
+                        let mut j: i64 = 0;
+                        while j < dl { target_uri[j] = dec_u[j]; j = j + 1; }
+                        tulen = dl;
+                        tver = docs[k].version;
+                    }
+                }
+                k = k + 1;
+            }
+            if tulen == 0 {
+                tulen = p_path_to_uri(err_buf[0..ctx[0].mod_fail_path_len], mut target_uri[..]);
+            }
+        }
+        if tulen <= 0 && fulen > 0 {
+            let mut j: i64 = 0;
+            while j < fulen { target_uri[j] = focus_uri_dec[j]; j = j + 1; }
+            tulen = fulen;
+            tver = focus_ver;
+        }
+        let mut l0: i64 = mf.line - 1;
+        let mut c0: i64 = mf.col - 1;
+        if l0 < 0 { l0 = 0; }
+        if c0 < 0 { c0 = 0; }
+        let target_is_focus: bool = fulen > 0 && tulen == fulen && bytes_equal(target_uri[0..tulen], focus_uri_dec[0..fulen]);
+        if tulen > 0 && (!restrict || target_is_focus) {
+            let ts: i64 = proj_open_slot_for_uri(docs[..], names[..], st[0].docs, target_uri[0..tulen]);
+            if ts >= 0 && ts < len(routed) { routed[ts] = true; }
+            proj_send_single_diag(mut out[..], target_uri[0..tulen], tver, l0, c0, code_buf[0..cn], "module elaboration error");
+            proj_pub_add(mut pub_uris[..], mut pub_lens[..], mut pub_keys[..], mut npub[..], target_uri[0..tulen], cur_pkey);
+            let pi: i64 = proj_pub_find(pub_uris[..], pub_lens[..], npub[0], target_uri[0..tulen]);
+            if pi >= 0 { seen[pi] = true; }
+        }
+        if fulen > 0 && (tulen != fulen || !bytes_equal(target_uri[0..tulen], focus_uri_dec[0..fulen])) {
+            proj_send_empty_diags(mut out[..], focus_uri_dec[0..fulen], focus_ver);
+            let fpi: i64 = proj_pub_find(pub_uris[..], pub_lens[..], npub[0], focus_uri_dec[0..fulen]);
+            if fpi >= 0 { cleared[fpi] = true; }
+        }
+        // Clear any other stale URIs belonging to this project
+        proj_clear_stale_diags(mut out[..], mut pub_uris[..], mut pub_lens[..], mut pub_keys[..], mut npub[..], seen[..], cleared[..], cur_pkey, docs[..], names[..], st[0].docs);
+        return 1;
+    }
+
+    // Analyze composed project source for diagnostics
+    st[0].pub_diags_analyses = st[0].pub_diags_analyses + 1;
+    let clen: i64 = ctx[0].comp_len;
+    let mut diags: own []Diag = alloc [empty_diag(); diag_max()] else ed {
+        if fulen > 0 { proj_send_single_diag(mut out[..], focus_uri_dec[0..fulen], focus_ver, 0, 0, "BAGLSP0002", "project analysis exceeds server memory budget"); }
+        return 1;
+    }
+    let mut dcount: [1]i64 = [0];
+    let mut dover: [1]bool = [false];
+    let mut oom_diag: bool = false;
+
+    // Check lex errors & size limit
+    let vt: Token = ls_validate_source(comp_src[0..clen], ctx[0].general);
+    if vt.kind == TokenKind.Error {
+        let mut lcode: i64 = vt.error_code;
+        if lcode < 1000 { lcode = lcode + 1000; }
+        let lpos: i64 = ls_line_col_to_byte(comp_src[0..clen], vt.error_line, vt.error_column);
+        let mut lend: i64 = lpos;
+        if lcode != 1009 && lpos < clen { lend = ls_utf8_char_end(comp_src[0..clen], lpos); }
+        diag_push(mut diags[..], mut dcount[..], mut dover[..], lcode, lpos, lend);
+    } else {
+        let counts: SourceCounts = count_source(comp_src[0..clen]);
+        let mut tn: own []TName = alloc [empty_tname(); counts.tnames] else e6 {
+            if fulen > 0 { proj_send_single_diag(mut out[..], focus_uri_dec[0..fulen], focus_ver, 0, 0, "BAGLSP0002", "project analysis exceeds server memory budget"); }
+            return 1;
+        }
+        let declared: i64 = collect_type_names(comp_src[0..clen], mut tn[..]);
+        let mut nd: own []Node = alloc [empty_node(); first_node_cap(counts.nodes)] else e5 {
+            if fulen > 0 { proj_send_single_diag(mut out[..], focus_uri_dec[0..fulen], focus_ver, 0, 0, "BAGLSP0002", "project analysis exceeds server memory budget"); }
+            return 1;
+        }
+        let mut ps: [1]ParseState = [ls_parse_state(comp_src[0..clen], ctx[0].general)];
+        ps[0].tnames = declared;
+        let mut root: i64 = parse_program_recover(comp_src[0..clen], mut ps[..], mut nd[..], mut tn[..], mut diags[..], mut dcount[..], mut dover[..]);
+        if ps[0].err == capacity_code() {
+            drop nd;
+            let mut all: own []Node = alloc [empty_node(); counts.tokens] else e5b {
+                if fulen > 0 { proj_send_single_diag(mut out[..], focus_uri_dec[0..fulen], focus_ver, 0, 0, "BAGLSP0002", "project analysis exceeds server memory budget"); }
+                return 1;
+            }
+            nd = all;
+            dcount[0] = 0;
+            dover[0] = false;
+            ps[0] = ls_parse_state(comp_src[0..clen], ctx[0].general);
+            ps[0].tnames = declared;
+            root = parse_program_recover(comp_src[0..clen], mut ps[..], mut nd[..], mut tn[..], mut diags[..], mut dcount[..], mut dover[..]);
+        }
+        if dcount[0] == 0 {
+            let z: CheckSizes = check_sizes(nd[..], ps[0].count);
+            let mut sym_cap: i64 = 1024;
+            loop {
+                dcount[0] = 0;
+                dover[0] = false;
+                let mut cs: [1]CheckState = [make_check_state(sym_cap, z, ps[0].tnames)];
+                cs[0].general = ctx[0].general;
+                cs[0].allowed = ctx[0].allow_mask;
+                cs[0].library = ctx[0].library;
+                let mut sy: own []Sym = alloc [empty_sym(); sym_cap] else e7 { oom_diag = true; break; }
+                let total: i64 = work_size(cs[..]);
+                let mut wk: own []i64 = alloc [0 - 1; total] else e8 { oom_diag = true; break; }
+                let rc_chk: i64 = check_all_recover(comp_src[0..clen], mut nd[..], mut tn[..], mut sy[..], mut wk[..], mut cs[..], z, root, ctx[0].require_main,
+                                                    mut diags[..], mut dcount[..], mut dover[..]);
+                drop sy;
+                drop wk;
+                if rc_chk != 0 { oom_diag = true; break; }
+                if cs[0].err == capacity_code() {
+                    sym_cap = sym_cap * 2;
+                    continue;
+                }
+                break;
+            }
+        }
+        drop nd;
+        drop tn;
+    }
+    if oom_diag {
+        if fulen > 0 { proj_send_single_diag(mut out[..], focus_uri_dec[0..fulen], focus_ver, 0, 0, "BAGLSP0002", "project analysis exceeds server memory budget"); }
+        return 1;
+    }
+
+    // Route diagnostics to each non-sys file that is open or is the focus file
+    let utf8_pos: bool = st[0].utf8_pos;
+    let mut fi: i64 = 0;
+    while fi < ctx[0].nfiles {
+        let f: ProjFile = files[fi];
+        if !f.is_sys_lib && (f.is_overlay || fi == ctx[0].focus_file_id) && (!restrict || fi == ctx[0].focus_file_id) {
+            let fu0: i64 = f.uri_off;
+            let fu1: i64 = f.uri_off + f.uri_len;
+            let rs: i64 = proj_open_slot_for_uri(docs[..], names[..], st[0].docs, pstr[fu0..fu1]);
+            if rs >= 0 && rs < len(routed) { routed[rs] = true; }
+            let fver: i64 = proj_open_version_for_uri(docs[..], names[..], st[0].docs, pstr[fu0..fu1]);
+            let fs0: i64 = f.osrc_off;
+            let fs1: i64 = f.osrc_off + f.osrc_len;
+            let limit: i64 = len(out) - 640;
+            let mut n: i64 = ls_put(mut out[..], 0, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"");
+            n = ls_put_json_escaped(mut out[..], n, limit, pstr[fu0..fu1]);
+            n = ls_put(mut out[..], n, "\"");
+            if fver >= 0 {
+                n = ls_put(mut out[..], n, ",\"version\":");
+                n = ls_put_int(mut out[..], n, fver);
+            }
+            n = ls_put(mut out[..], n, ",\"diagnostics\":[");
+            let mut emitted: i64 = 0;
+            let mut dk: i64 = 0;
+            while dk < dcount[0] {
+                let d: Diag = diags[dk];
+                let cend: i64 = ls_resolve_end(comp_src[0..clen], d.pos, d.end_pos);
+                let osp: OrigSpan = sm_comp_span_to_orig(segs[..], 0, ctx[0].nsegs, files[..], 0, ctx[0].nfiles,
+                                                         ctx[0].root_file_id, d.pos, cend);
+                if osp.valid && osp.file_id == fi {
+                    if n + 512 > limit { break; }
+                    if emitted > 0 { n = ls_put(mut out[..], n, ","); }
+                    n = ls_put(mut out[..], n, "{\"range\":");
+                    n = ls_put_range(mut out[..], n, osrc[fs0..fs1], osp.orig_start, osp.orig_end, utf8_pos);
+                    n = ls_put(mut out[..], n, ",\"severity\":1,\"source\":\"bagc\",\"code\":\"");
+                    n = ls_put_code(mut out[..], n, d.code);
+                    n = ls_put(mut out[..], n, "\",\"message\":\"");
+                    let mut raw_msg: [512]u8 = [0; 512];
+                    let rmlen: i64 = ls_put_diag_message(mut raw_msg[..], 0, 500, comp_src[0..clen], d.code, d.pos, cend);
+                    if ctx[0].is_mod_mode {
+                        let mut dm_buf: [512]u8 = [0; 512];
+                        let dmlen: i64 = sm_demangle(raw_msg[0..rmlen], mut dm_buf[..], 500);
+                        n = ls_put_lim(mut out[..], n, limit, dm_buf[0..dmlen]);
+                    } else {
+                        n = ls_put_lim(mut out[..], n, limit, raw_msg[0..rmlen]);
+                    }
+                    n = ls_put(mut out[..], n, "\"}");
+                    emitted = emitted + 1;
+                }
+                dk = dk + 1;
+            }
+            n = ls_put(mut out[..], n, "]}}");
+            ls_send(out[..], n);
+            if emitted > 0 {
+                proj_pub_add(mut pub_uris[..], mut pub_lens[..], mut pub_keys[..], mut npub[..], pstr[fu0..fu1], cur_pkey);
+                let pi: i64 = proj_pub_find(pub_uris[..], pub_lens[..], npub[0], pstr[fu0..fu1]);
+                if pi >= 0 { seen[pi] = true; }
+            } else {
+                // The empty list just sent clears any earlier publication for this URI.
+                let cpi: i64 = proj_pub_find(pub_uris[..], pub_lens[..], npub[0], pstr[fu0..fu1]);
+                if cpi >= 0 { cleared[cpi] = true; }
+            }
+        }
+        fi = fi + 1;
+    }
+
+    proj_clear_stale_diags(mut out[..], mut pub_uris[..], mut pub_lens[..], mut pub_keys[..], mut npub[..], seen[..], cleared[..], cur_pkey, docs[..], names[..], st[0].docs);
+    return 1;
+}
+
+// A6.12 F1 remediation: invalidates every cached project snapshot whose constituent file list
+// contains the edited/opened/saved/closed document path (preserving all unaffected snapshots).
+fn proj_snap_invalidate_path(snaps: []mut SnapMeta, pp_files: []ProjFile, pp_pstr: []u8,
+                             uri_raw: []u8, st: []mut LsState) -> i64 {
+    let mut udec: [1024]u8 = [0; 1024];
+    let ulen: i64 = pm_decode_str(uri_raw[..], 0, mut udec[..]);
+    if ulen <= 0 { return 0; }
+    let mut fpath: [1024]u8 = [0; 1024];
+    let flen: i64 = p_uri_to_path(udec[0..ulen], mut fpath[..]);
+    if flen <= 0 { return 0; }
+    let mut i: i64 = 0;
+    while i < len(snaps) {
+        let s: SnapMeta = snaps[i];
+        if s.valid && s.is_proj {
+            let mut k: i64 = 0;
+            while k < s.nfiles {
+                let pf: ProjFile = pp_files[s.file_off + k];
+                if p_paths_equal(pp_pstr[pf.path_off..pf.path_off + pf.path_len], fpath[0..flen]) {
+                    snaps[i].valid = false;
+                    st[0].snap_invalidations = st[0].snap_invalidations + 1;
+                    break;
+                }
+                k = k + 1;
+            }
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+// Returns true if an open module program `doc_path` has a valid cached module snapshot
+// whose constituent inventory does NOT contain `edited_path`, proving that a didChange to
+// `edited_path` cannot affect `doc_path`'s diagnostics. Returns false conservatively whenever
+// no valid snapshot exists (e.g. prior M001/M004/P001 failure) or `edited_path` is a constituent.
+fn proj_refresh_is_unaffected(doc_path: []u8, edited_path: []u8,
+                              snaps: []SnapMeta, pp_files: []ProjFile, pp_pstr: []u8) -> bool {
+    let mut s_idx: i64 = 0;
+    while s_idx < len(snaps) {
+        let s: SnapMeta = snaps[s_idx];
+        if s.valid && s.is_proj && s.is_mod_mode && s.root_file_id >= 0 && s.root_file_id < s.nfiles {
+            let rf: ProjFile = pp_files[s.file_off + s.root_file_id];
+            if p_paths_equal(pp_pstr[rf.path_off..rf.path_off + rf.path_len], doc_path[..]) {
+                let mut k: i64 = 0;
+                while k < s.nfiles {
+                    let pf: ProjFile = pp_files[s.file_off + k];
+                    if p_paths_equal(pp_pstr[pf.path_off..pf.path_off + pf.path_len], edited_path[..]) {
+                        return false;
+                    }
+                    k = k + 1;
+                }
+                return true;
+            }
+        }
+        s_idx = s_idx + 1;
+    }
+    return false;
+}
+
+// PUB02 (A6.9c / Phase III): after an edit, open/close or save, re-analyse other open module
+// programs that this pass did not already publish. On `didChange` (`is_change_only == true`),
+// skip open module programs whose valid cached snapshot provably does not depend on the edited file.
+// Always conservatively refresh when no valid snapshot exists or on open/save/close.
+fn proj_refresh_open_programs(out: []mut u8, focus_uri_raw: []u8, is_change_only: bool, routed: []mut bool,
+                              st: []mut LsState, proj_cfg: []u8, docs: []LsDoc, names: []u8, doc_buf: []u8,
+                              snaps: []SnapMeta, pp_files: []ProjFile, pp_pstr: []u8,
+                              pub_uris: []mut u8, pub_lens: []mut i64, pub_keys: []mut i64, npub: []mut i64) -> i64 {
+    let mut ed_uri_dec: [1024]u8 = [0; 1024];
+    let mut ed_path: [1024]u8 = [0; 1024];
+    let mut eplen: i64 = 0;
+    if is_change_only {
+        let eulen: i64 = pm_decode_str(focus_uri_raw[..], 0, mut ed_uri_dec[..]);
+        if eulen > 0 { eplen = p_uri_to_path(ed_uri_dec[0..eulen], mut ed_path[..]); }
+    }
+    let mut d_uri_dec: [1024]u8 = [0; 1024];
+    let mut d_path: [1024]u8 = [0; 1024];
+    let mut k: i64 = 0;
+    while k < st[0].docs && k < len(routed) {
+        if !routed[k] && docs[k].has_text {
+            let b0: i64 = docs[k].text_off;
+            let l0: i64 = docs[k].text_len;
+            if ls_is_module_mode(doc_buf[b0..b0 + l0]) {
+                let u0: i64 = k * ls_max_doc_uri();
+                let mut skip: bool = false;
+                if is_change_only && eplen > 0 {
+                    let dulen: i64 = pm_decode_str(names[u0..u0 + docs[k].uri_len], 0, mut d_uri_dec[..]);
+                    if dulen > 0 {
+                        let dplen: i64 = p_uri_to_path(d_uri_dec[0..dulen], mut d_path[..]);
+                        if dplen > 0 && proj_refresh_is_unaffected(d_path[0..dplen], ed_path[0..eplen], snaps[..], pp_files[..], pp_pstr[..]) {
+                            skip = true;
+                        }
+                    }
+                }
+                if skip {
+                    st[0].pub_refresh_skipped = st[0].pub_refresh_skipped + 1;
+                } else {
+                    routed[k] = true;
+                    proj_publish_diags(mut out[..], names[u0..u0 + docs[k].uri_len], docs[k].version, doc_buf[b0..b0 + l0], true,
+                                       mut st[..], proj_cfg[..], docs[..], names[..], doc_buf[..],
+                                       mut pub_uris[..], mut pub_lens[..], mut pub_keys[..], mut npub[..], true, mut routed[..]);
+                }
+            }
+        }
+        k = k + 1;
+    }
+    return 0;
+}
+
+// Atomically publishes a project semantic snapshot into the shared LRU snapshot pool.
+// Returns slot (0..15) or -1 if it exceeds total pool capacity.
+fn proj_snap_publish(snaps: []mut SnapMeta, pused: []mut SnapPoolUsed, st: []mut LsState,
+                     p_sd: []mut SemDecl, p_dm: []mut SnapDeclMeta, p_didx: []mut i64,
+                     p_sr: []mut SemRef, p_ridx: []mut i64, p_rmax: []mut i64,
+                     p_tn: []mut TName, p_tni: []mut i64, p_sigs: []mut u8, p_lines: []mut i64,
+                     pp_files: []mut ProjFile, pp_segs: []mut SrcMapSeg, pp_pstr: []mut u8, pp_osrc: []mut u8,
+                     ctx: ProjCtx, comp_src: []u8, osrc: []u8, osrc_len: i64,
+                     files: []ProjFile, segs: []SrcMapSeg, pstr: []u8, pstr_len: i64,
+                     nd: []Node, tn: []TName, ntnames: i64, sy: []Sym, wk: []i64, cs: []CheckState,
+                     sd: []SemDecl, ndecls: i64, sr: []SemRef, nrefs: i64) -> i64 {
+    proj_snap_invalidate_key(mut snaps[..], ctx.proj_key_hash, mut st[..]);
+
+    // Count total lines across all project files
+    let mut total_lines: i64 = 0;
+    let mut fi: i64 = 0;
+    while fi < ctx.nfiles {
+        let f: ProjFile = files[fi];
+        total_lines = total_lines + ls_count_lines(osrc[f.osrc_off..f.osrc_off + f.osrc_len]);
+        fi = fi + 1;
+    }
+
+    // Estimate signature + type string bytes (pre-formatted & demangled into p_sigs)
+    let mut need_sigs: i64 = 0;
+    let mut tmp_sig: [512]u8 = [0; 512];
+    let mut tmp_dm: [512]u8 = [0; 512];
+    let mut d: i64 = 0;
+    while d < ndecls {
+        let sl: i64 = ls_format_decl_sig(mut tmp_sig[..], 500, comp_src[..], nd[..], tn[..], sd[..], d);
+        if ctx.is_mod_mode {
+            need_sigs = need_sigs + sm_demangle(tmp_sig[0..sl], mut tmp_dm[..], 500);
+        } else {
+            need_sigs = need_sigs + sl;
+        }
+        let tl: i64 = ls_put_hover_type(mut tmp_sig[..], 0, 400, comp_src[..], tn[..], sd[d].ty);
+        if ctx.is_mod_mode {
+            need_sigs = need_sigs + sm_demangle(tmp_sig[0..tl], mut tmp_dm[..], 400);
+        } else {
+            need_sigs = need_sigs + tl;
+        }
+        d = d + 1;
+    }
+
+    if ndecls > len(p_sd) || nrefs > len(p_sr) || ntnames > len(p_tn) ||
+       need_sigs > len(p_sigs) || total_lines > len(p_lines) ||
+       ctx.nfiles > len(pp_files) || ctx.nsegs > len(pp_segs) ||
+       pstr_len > len(pp_pstr) || osrc_len > len(pp_osrc) {
+        return 0 - 1;
+    }
+
+    // Evict LRU slots until everything fits
+    let mut compacted: bool = false;
+    loop {
+        let mut free_slot: i64 = 0 - 1;
+        let mut i: i64 = 0;
+        while i < len(snaps) {
+            if !snaps[i].valid { free_slot = i; break; }
+            i = i + 1;
+        }
+        let fits: bool = free_slot >= 0 &&
+                         pused[0].decls + ndecls <= len(p_sd) &&
+                         pused[0].refs + nrefs <= len(p_sr) &&
+                         pused[0].tns + ntnames <= len(p_tn) &&
+                         pused[0].sigs + need_sigs <= len(p_sigs) &&
+                         pused[0].lines + total_lines <= len(p_lines) &&
+                         pused[0].files + ctx.nfiles <= len(pp_files) &&
+                         pused[0].segs + ctx.nsegs <= len(pp_segs) &&
+                         pused[0].pstr + pstr_len <= len(pp_pstr) &&
+                         pused[0].osrc + osrc_len <= len(pp_osrc);
+        if fits { break; }
+        if !compacted {
+            ls_snap_compact(mut snaps[..], mut pused[..],
+                            mut p_sd[..], mut p_dm[..], mut p_didx[..],
+                            mut p_sr[..], mut p_ridx[..], mut p_rmax[..],
+                            mut p_tn[..], mut p_tni[..], mut p_sigs[..], mut p_lines[..],
+                            mut pp_files[..], mut pp_segs[..], mut pp_pstr[..], mut pp_osrc[..]);
+            compacted = true;
+            continue;
+        }
+        let mut victim: i64 = 0 - 1;
+        i = 0;
+        while i < len(snaps) {
+            if snaps[i].valid && (victim < 0 || snaps[i].lru_tick < snaps[victim].lru_tick) {
+                victim = i;
+            }
+            i = i + 1;
+        }
+        if victim < 0 { return 0 - 1; }
+        snaps[victim].valid = false;
+        st[0].snap_evictions = st[0].snap_evictions + 1;
+        ls_snap_compact(mut snaps[..], mut pused[..],
+                        mut p_sd[..], mut p_dm[..], mut p_didx[..],
+                        mut p_sr[..], mut p_ridx[..], mut p_rmax[..],
+                        mut p_tn[..], mut p_tni[..], mut p_sigs[..], mut p_lines[..],
+                        mut pp_files[..], mut pp_segs[..], mut pp_pstr[..], mut pp_osrc[..]);
+    }
+
+    let mut slot: i64 = 0 - 1;
+    let mut i: i64 = 0;
+    while i < len(snaps) {
+        if !snaps[i].valid { slot = i; break; }
+        i = i + 1;
+    }
+    if slot < 0 { return 0 - 1; }
+
+    let d0: i64 = pused[0].decls;
+    let r0: i64 = pused[0].refs;
+    let t0: i64 = pused[0].tns;
+    let s0: i64 = pused[0].sigs;
+    let l0: i64 = pused[0].lines;
+    let f0: i64 = pused[0].files;
+    let g0: i64 = pused[0].segs;
+    let ps0: i64 = pused[0].pstr;
+    let os0: i64 = pused[0].osrc;
+
+    // Copy project files, segments, path strings, original sources, and build per-file line tables
+    let mut k: i64 = 0;
+    while k < pstr_len { pp_pstr[ps0 + k] = pstr[k]; k = k + 1; }
+    k = 0;
+    while k < osrc_len { pp_osrc[os0 + k] = osrc[k]; k = k + 1; }
+    k = 0;
+    while k < ctx.nsegs { pp_segs[g0 + k] = segs[k]; k = k + 1; }
+
+    let mut lcur: i64 = l0;
+    k = 0;
+    while k < ctx.nfiles {
+        let mut f: ProjFile = files[k];
+        f.path_off = f.path_off + ps0;
+        f.uri_off = f.uri_off + ps0;
+        f.disp_off = f.disp_off + ps0;
+        f.osrc_off = f.osrc_off + os0;
+        if st[0].qual_force_hash { f.src_hash = 1; }
+        let nl: i64 = sm_build_file_lines(pp_osrc[f.osrc_off..f.osrc_off + f.osrc_len], mut p_lines[..], lcur, len(p_lines));
+        if nl < 0 { return 0 - 1; }
+        f.line_off = lcur;
+        f.nlines = nl;
+        lcur = lcur + nl;
+        pp_files[f0 + k] = f;
+        k = k + 1;
+    }
+
+    // Copy declarations + pre-format demangled signatures, types, sizes, file_ids, name_end_pos, child lists
+    let mut sig_u: i64 = 0;
+    d = 0;
+    while d < ndecls {
+        p_sd[d0 + d] = sd[d];
+        let is_bi: bool = (sd[d].flags / 2) % 2 == 1;
+        let mut dfid: i64 = 0 - 1;
+        let mut nend: i64 = sd[d].name_pos;
+        if !is_bi && sd[d].name_pos >= 0 {
+            nend = name_end(comp_src[..], sd[d].name_pos);
+            let oloc: OrigLoc = sm_comp_to_orig(pp_segs[..], g0, ctx.nsegs, pp_files[..], f0, ctx.nfiles, ctx.root_file_id, sd[d].name_pos);
+            if oloc.valid { dfid = oloc.file_id; }
+        }
+        let sl: i64 = ls_format_decl_sig(mut tmp_sig[..], 500, comp_src[..], nd[..], tn[..], sd[..], d);
+        let mut final_sl: i64 = sl;
+        if ctx.is_mod_mode {
+            final_sl = sm_demangle(tmp_sig[0..sl], mut tmp_dm[..], 500);
+            let mut j: i64 = 0;
+            while j < final_sl { p_sigs[s0 + sig_u + j] = tmp_dm[j]; j = j + 1; }
+        } else {
+            let mut j: i64 = 0;
+            while j < final_sl { p_sigs[s0 + sig_u + j] = tmp_sig[j]; j = j + 1; }
+        }
+        let sig_off_rel: i64 = sig_u;
+        sig_u = sig_u + final_sl;
+
+        let tl: i64 = ls_put_hover_type(mut tmp_sig[..], 0, 400, comp_src[..], tn[..], sd[d].ty);
+        let mut final_tl: i64 = tl;
+        if ctx.is_mod_mode {
+            final_tl = sm_demangle(tmp_sig[0..tl], mut tmp_dm[..], 400);
+            let mut j: i64 = 0;
+            while j < final_tl { p_sigs[s0 + sig_u + j] = tmp_dm[j]; j = j + 1; }
+        } else {
+            let mut j: i64 = 0;
+            while j < final_tl { p_sigs[s0 + sig_u + j] = tmp_sig[j]; j = j + 1; }
+        }
+        let ty_off_rel: i64 = sig_u;
+        sig_u = sig_u + final_tl;
+
+        let mut vv: i64 = 0 - 1;
+        if sd[d].kind == 5 && !is_bi && sd[d].node >= 0 {
+            let lv: LitValue = literal_value(comp_src[..], nd[sd[d].node].b);
+            vv = lv.value as i64;
+        } else if sd[d].kind == 6 {
+            vv = ls_enum_variant_ordinal(nd[..], sd[..], d);
+        }
+        let szb: i64 = ls_type_size_bytes(comp_src[..], tn[..], sy[..], wk[..], cs[..], sd[d].ty);
+        p_dm[d0 + d] = SnapDeclMeta {
+            sig_off: sig_off_rel, sig_len: final_sl, vval: vv,
+            first_child: 0 - 1, next_sibling: 0 - 1,
+            file_id: dfid, name_end_pos: nend,
+            ty_off: ty_off_rel, ty_len: final_tl, sz_bytes: szb
+        };
+        d = d + 1;
+    }
+
+    // Build O(D) child linked lists in declaration order
+    d = ndecls - 1;
+    while d >= 0 {
+        let par: i64 = sd[d].parent_decl;
+        if par >= 0 && par < ndecls {
+            p_dm[d0 + d].next_sibling = p_dm[d0 + par].first_child;
+            p_dm[d0 + par].first_child = d;
+        }
+        d = d - 1;
+    }
+
+    // Copy refs & tnames, build O(log R) and O(log D) indices
+    k = 0;
+    while k < nrefs { p_sr[r0 + k] = sr[k]; k = k + 1; }
+    k = 0;
+    while k < ntnames {
+        p_tn[t0 + k] = tn[k];
+        p_tni[(t0 + k) * 2] = 0;
+        p_tni[(t0 + k) * 2 + 1] = 0 - 1;
+        k = k + 1;
+    }
+    ls_build_ref_index(p_sr[..], mut p_ridx[..], mut p_rmax[..], r0, nrefs);
+    let didx_len: i64 = ls_build_decl_index(p_sd[..], mut p_didx[..], d0, ndecls);
+
+    let mut pub_mhash: i64 = ctx.manifest_hash;
+    let mut pub_chash: i64 = ctx.comp_hash;
+    if st[0].qual_force_hash {
+        if ctx.man_osrc_len > 0 { pub_mhash = 1; }
+        pub_chash = 1;
+    }
+    let mut pub_man_off: i64 = 0;
+    if ctx.man_osrc_len > 0 { pub_man_off = os0 + ctx.man_osrc_off; }
+    // Commit atomically!
+    st[0].lru_clock = st[0].lru_clock + 1;
+    snaps[slot] = SnapMeta {
+        valid: true,
+        doc_id: 0 - 1,
+        doc_version: 0,
+        doc_gen: pub_mhash,
+        src_len: ctx.comp_len,
+        src_hash: pub_chash,
+        general: ctx.general,
+        contract_ver: ls_sem_contract_ver(),
+        file_id: 0,
+        lru_tick: st[0].lru_clock,
+        decl_off: d0,
+        ndecls: ndecls,
+        didx_len: didx_len,
+        ref_off: r0,
+        nrefs: nrefs,
+        tn_off: t0,
+        ntnames: ntnames,
+        sig_off: s0,
+        sig_len: sig_u,
+        line_off: l0,
+        nlines: lcur - l0,
+        is_proj: true,
+        proj_key_hash: ctx.proj_key_hash,
+        files_hash: ctx.files_hash,
+        is_mod_mode: ctx.is_mod_mode,
+        nfiles: ctx.nfiles,
+        root_file_id: ctx.root_file_id,
+        file_off: f0,
+        seg_off: g0,
+        nsegs: ctx.nsegs,
+        pstr_off: ps0,
+        pstr_len: pstr_len,
+        osrc_off: os0,
+        osrc_len: osrc_len,
+        man_off: pub_man_off,
+        man_len: ctx.man_osrc_len
+    };
+    pused[0].decls = d0 + ndecls;
+    pused[0].refs = r0 + nrefs;
+    pused[0].tns = t0 + ntnames;
+    pused[0].sigs = s0 + sig_u;
+    pused[0].lines = lcur;
+    pused[0].files = f0 + ctx.nfiles;
+    pused[0].segs = g0 + ctx.nsegs;
+    pused[0].pstr = ps0 + pstr_len;
+    pused[0].osrc = os0 + osrc_len;
+    return slot;
+}
+
+// Emits one DocumentSymbol (and its children) for a project snapshot file `qfid`.
+fn proj_emit_doc_sym_rec(out: []mut u8, start: i64, limit: i64, snap: SnapMeta, qfid: i64, qf: ProjFile,
+                         p_sd: []SemDecl, p_dm: []SnapDeclMeta, p_sigs: []u8, p_lines: []i64,
+                         pp_segs: []SrcMapSeg, pp_files: []ProjFile, pp_osrc: []u8,
+                         did: i64, utf8_pos: bool) -> i64 {
+    if start < 0 || start + 256 > limit { return 0 - 1; }
+    let d0: i64 = snap.decl_off;
+    let d: SemDecl = p_sd[d0 + did];
+    let dm: SnapDeclMeta = p_dm[d0 + did];
+    let nsp: OrigSpan = sm_comp_span_to_orig(pp_segs[..], snap.seg_off, snap.nsegs,
+                                             pp_files[..], snap.file_off, snap.nfiles, snap.root_file_id,
+                                             d.name_pos, dm.name_end_pos);
+    let ssp: OrigSpan = sm_comp_span_to_orig(pp_segs[..], snap.seg_off, snap.nsegs,
+                                             pp_files[..], snap.file_off, snap.nfiles, snap.root_file_id,
+                                             d.range_start, d.range_end);
+    if !nsp.valid || nsp.file_id != qfid { return start; }
+    let qs0: i64 = qf.osrc_off;
+    let qs1: i64 = qf.osrc_off + qf.osrc_len;
+    let mut n: i64 = ls_put_lim(mut out[..], start, limit, "{\"name\":\"");
+    if nsp.orig_end > nsp.orig_start && nsp.orig_end <= qf.osrc_len {
+        n = ls_put_json_escaped(mut out[..], n, limit, pp_osrc[qs0 + nsp.orig_start..qs0 + nsp.orig_end]);
+    }
+    n = ls_put_lim(mut out[..], n, limit, "\",\"detail\":\"");
+    if dm.sig_len > 0 {
+        let so: i64 = snap.sig_off + dm.sig_off;
+        n = ls_put_json_escaped(mut out[..], n, limit, p_sigs[so..so + dm.sig_len]);
+    }
+    n = ls_put_lim(mut out[..], n, limit, "\",\"kind\":");
+    n = ls_put_int_lim(mut out[..], n, limit, ls_decl_lsp_kind(d.kind));
+    n = ls_put_lim(mut out[..], n, limit, ",\"range\":");
+    let mut rs0: i64 = nsp.orig_start;
+    let mut rs1: i64 = nsp.orig_end;
+    if ssp.valid && ssp.file_id == qfid {
+        rs0 = ssp.orig_start;
+        rs1 = ssp.orig_end;
+    }
+    n = ls_put_range_idx(mut out[..], n, limit, pp_osrc[qs0..qs1], p_lines[..], qf.line_off, qf.nlines, rs0, rs1, utf8_pos);
+    if n < 0 { return 0 - 1; }
+    n = ls_put_lim(mut out[..], n, limit, ",\"selectionRange\":");
+    n = ls_put_range_idx(mut out[..], n, limit, pp_osrc[qs0..qs1], p_lines[..], qf.line_off, qf.nlines, nsp.orig_start, nsp.orig_end, utf8_pos);
+    if n < 0 { return 0 - 1; }
+    // Emit children in this file
+    let mut ch: i64 = dm.first_child;
+    let mut has_ch: bool = false;
+    while ch >= 0 {
+        if p_dm[d0 + ch].file_id == qfid && (p_sd[d0 + ch].flags / 2) % 2 == 0 {
+            if !has_ch {
+                n = ls_put_lim(mut out[..], n, limit, ",\"children\":[");
+                has_ch = true;
+            } else {
+                n = ls_put_lim(mut out[..], n, limit, ",");
+            }
+            n = proj_emit_doc_sym_rec(mut out[..], n, limit, snap, qfid, qf,
+                                      p_sd[..], p_dm[..], p_sigs[..], p_lines[..],
+                                      pp_segs[..], pp_files[..], pp_osrc[..], ch, utf8_pos);
+            if n < 0 { return 0 - 1; }
+        }
+        ch = p_dm[d0 + ch].next_sibling;
+    }
+    if has_ch { n = ls_put_lim(mut out[..], n, limit, "]"); }
+    n = ls_put_lim(mut out[..], n, limit, "}");
+    if n < 0 || n >= limit { return 0 - 1; }
+    return n;
+}
+
+// Emits full documentSymbol JSON response for project file `qfid` into `out`. Returns length or -1 on overflow.
+fn proj_emit_doc_syms(out: []mut u8, limit: i64, snap: SnapMeta, qfid: i64,
+                      p_sd: []SemDecl, p_dm: []SnapDeclMeta, p_sigs: []u8, p_lines: []i64,
+                      pp_segs: []SrcMapSeg, pp_files: []ProjFile, pp_osrc: []u8, utf8_pos: bool) -> i64 {
+    let qf: ProjFile = pp_files[snap.file_off + qfid];
+    let d0: i64 = snap.decl_off;
+    let mut n: i64 = ls_put(mut out[..], 0, ",\"result\":[");
+    let mut first: bool = true;
+    let mut d: i64 = 0;
+    while d < snap.ndecls {
+        if p_sd[d0 + d].parent_decl < 0 && p_dm[d0 + d].file_id == qfid &&
+           (p_sd[d0 + d].flags / 2) % 2 == 0 && p_sd[d0 + d].name_pos >= 0 {
+            if !first { n = ls_put_lim(mut out[..], n, limit, ","); }
+            first = false;
+            n = proj_emit_doc_sym_rec(mut out[..], n, limit, snap, qfid, qf,
+                                      p_sd[..], p_dm[..], p_sigs[..], p_lines[..],
+                                      pp_segs[..], pp_files[..], pp_osrc[..], d, utf8_pos);
+            if n < 0 || n >= limit { return 0 - 1; }
+        }
+        d = d + 1;
+    }
+    n = ls_put_lim(mut out[..], n, limit, "]}");
+    if n < 0 || n >= limit { return 0 - 1; }
+    return n;
+}
+
+// Emits qualification-only project semanticRecords (all files, original-file paths & byte offsets).
+fn proj_emit_sem_records(out: []mut u8, limit: i64, snap: SnapMeta,
+                         p_sd: []SemDecl, p_dm: []SnapDeclMeta, p_sr: []SemRef,
+                         pp_segs: []SrcMapSeg, pp_files: []ProjFile, pp_pstr: []u8, pp_osrc: []u8) -> i64 {
+    let d0: i64 = snap.decl_off;
+    let r0: i64 = snap.ref_off;
+    let mut n: i64 = ls_put(mut out[..], 0, ",\"result\":{\"project\":true,\"files\":[");
+    let mut fi: i64 = 0;
+    while fi < snap.nfiles {
+        let f: ProjFile = pp_files[snap.file_off + fi];
+        if fi > 0 { n = ls_put_lim(mut out[..], n, limit, ","); }
+        n = ls_put_lim(mut out[..], n, limit, "{\"id\":");
+        n = ls_put_int_lim(mut out[..], n, limit, fi);
+        n = ls_put_lim(mut out[..], n, limit, ",\"path\":\"");
+        n = ls_put_json_escaped(mut out[..], n, limit, pp_pstr[f.path_off..f.path_off + f.path_len]);
+        n = ls_put_lim(mut out[..], n, limit, "\",\"overlay\":");
+        if f.is_overlay { n = ls_put_lim(mut out[..], n, limit, "true"); } else { n = ls_put_lim(mut out[..], n, limit, "false"); }
+        n = ls_put_lim(mut out[..], n, limit, ",\"sys\":");
+        if f.is_sys_lib { n = ls_put_lim(mut out[..], n, limit, "true}"); } else { n = ls_put_lim(mut out[..], n, limit, "false}"); }
+        if n < 0 || n >= limit { return 0 - 1; }
+        fi = fi + 1;
+    }
+    n = ls_put_lim(mut out[..], n, limit, "],\"decls\":[");
+    let mut d: i64 = 0;
+    while d < snap.ndecls {
+        let sd: SemDecl = p_sd[d0 + d];
+        let dm: SnapDeclMeta = p_dm[d0 + d];
+        if d > 0 { n = ls_put_lim(mut out[..], n, limit, ","); }
+        let is_bi: bool = (sd.flags / 2) % 2 == 1;
+        let mut op0: i64 = 0 - 1;
+        let mut op1: i64 = 0 - 1;
+        let mut dfid: i64 = dm.file_id;
+        if !is_bi && sd.name_pos >= 0 && dfid >= 0 {
+            let nsp: OrigSpan = sm_comp_span_to_orig(pp_segs[..], snap.seg_off, snap.nsegs,
+                                                     pp_files[..], snap.file_off, snap.nfiles, snap.root_file_id,
+                                                     sd.name_pos, dm.name_end_pos);
+            if nsp.valid {
+                dfid = nsp.file_id;
+                op0 = nsp.orig_start;
+                op1 = nsp.orig_end;
+            }
+        }
+        n = ls_put_lim(mut out[..], n, limit, "{\"id\":");
+        n = ls_put_int_lim(mut out[..], n, limit, d);
+        n = ls_put_lim(mut out[..], n, limit, ",\"kind\":");
+        n = ls_put_int_lim(mut out[..], n, limit, sd.kind);
+        n = ls_put_lim(mut out[..], n, limit, ",\"file_id\":");
+        n = ls_put_int_lim(mut out[..], n, limit, dfid);
+        n = ls_put_lim(mut out[..], n, limit, ",\"pos\":");
+        n = ls_put_int_lim(mut out[..], n, limit, op0);
+        n = ls_put_lim(mut out[..], n, limit, ",\"end_pos\":");
+        n = ls_put_int_lim(mut out[..], n, limit, op1);
+        n = ls_put_lim(mut out[..], n, limit, ",\"flags\":");
+        n = ls_put_int_lim(mut out[..], n, limit, sd.flags);
+        n = ls_put_lim(mut out[..], n, limit, ",\"node\":");
+        n = ls_put_int_lim(mut out[..], n, limit, sd.node);
+        n = ls_put_lim(mut out[..], n, limit, "}");
+        if n < 0 || n >= limit { return 0 - 1; }
+        d = d + 1;
+    }
+    n = ls_put_lim(mut out[..], n, limit, "],\"refs\":[");
+    let mut r: i64 = 0;
+    while r < snap.nrefs {
+        let sr: SemRef = p_sr[r0 + r];
+        if r > 0 { n = ls_put_lim(mut out[..], n, limit, ","); }
+        let rsp: OrigSpan = sm_comp_span_to_orig(pp_segs[..], snap.seg_off, snap.nsegs,
+                                                 pp_files[..], snap.file_off, snap.nfiles, snap.root_file_id,
+                                                 sr.pos, sr.end_pos);
+        let mut rfid: i64 = 0 - 1;
+        let mut rp0: i64 = 0 - 1;
+        let mut rp1: i64 = 0 - 1;
+        if rsp.valid {
+            rfid = rsp.file_id;
+            rp0 = rsp.orig_start;
+            rp1 = rsp.orig_end;
+        }
+        n = ls_put_lim(mut out[..], n, limit, "{\"file_id\":");
+        n = ls_put_int_lim(mut out[..], n, limit, rfid);
+        n = ls_put_lim(mut out[..], n, limit, ",\"pos\":");
+        n = ls_put_int_lim(mut out[..], n, limit, rp0);
+        n = ls_put_lim(mut out[..], n, limit, ",\"end_pos\":");
+        n = ls_put_int_lim(mut out[..], n, limit, rp1);
+        n = ls_put_lim(mut out[..], n, limit, ",\"kind\":");
+        n = ls_put_int_lim(mut out[..], n, limit, sr.kind);
+        n = ls_put_lim(mut out[..], n, limit, ",\"decl_id\":");
+        n = ls_put_int_lim(mut out[..], n, limit, sr.decl_id);
+        n = ls_put_lim(mut out[..], n, limit, "}");
+        if n < 0 || n >= limit { return 0 - 1; }
+        r = r + 1;
+    }
+    n = ls_put_lim(mut out[..], n, limit, "]}}");
+    if n < 0 || n >= limit { return 0 - 1; }
+    return n;
+}
+
+// Answers documentSymbol (1), definition (2), hover (3), or semanticRecords (4) from a published project snapshot.
+fn proj_answer_from_snap(out: []mut u8, b: []u8, id: i64, qkind: i64, qline: i64, qcol: i64,
+                         utf8_pos: bool, snap: SnapMeta, qfid: i64,
+                         p_sd: []SemDecl, p_dm: []SnapDeclMeta, p_didx: []i64,
+                         p_sr: []SemRef, p_ridx: []i64, p_rmax: []i64,
+                         p_sigs: []u8, p_lines: []i64,
+                         pp_files: []ProjFile, pp_segs: []SrcMapSeg, pp_pstr: []u8, pp_osrc: []u8) -> i64 {
+    let limit: i64 = len(out) - 256;
+    if qkind == 1 {
+        if qfid < 0 || qfid >= snap.nfiles { return ls_send_result(mut out[..], b[..], id, "[]"); }
+        let n: i64 = proj_emit_doc_syms(mut out[..], limit, snap, qfid,
+                                        p_sd[..], p_dm[..], p_sigs[..], p_lines[..],
+                                        pp_segs[..], pp_files[..], pp_osrc[..], utf8_pos);
+        if n >= 0 { return ls_send_with_id(out[..], n, b[..], id); }
+        let mut cap: i64 = len(out) * 4;
+        loop {
+            if cap > ls_max_message() - 1024 { cap = ls_max_message() - 1024; }
+            let mut big: own []u8 = alloc [0; cap] else eg1 {
+                return ls_send_error(mut out[..], b[..], id, 0 - 32803, "documentSymbol response exceeds available server memory");
+            }
+            let bn: i64 = proj_emit_doc_syms(mut big[..], cap - 256, snap, qfid,
+                                             p_sd[..], p_dm[..], p_sigs[..], p_lines[..],
+                                             pp_segs[..], pp_files[..], pp_osrc[..], utf8_pos);
+            if bn >= 0 { return ls_send_with_id(big[..], bn, b[..], id); }
+            drop big;
+            if cap >= ls_max_message() - 1024 {
+                return ls_send_error(mut out[..], b[..], id, 0 - 32803, "documentSymbol response exceeds the 16 MiB transport limit");
+            }
+            if cap < 4194304 { cap = cap * 4; } else { cap = cap + 2097152; }
+        }
+    }
+    if qkind == 4 {
+        let n: i64 = proj_emit_sem_records(mut out[..], limit, snap,
+                                           p_sd[..], p_dm[..], p_sr[..],
+                                           pp_segs[..], pp_files[..], pp_pstr[..], pp_osrc[..]);
+        if n >= 0 { return ls_send_with_id(out[..], n, b[..], id); }
+        let mut cap: i64 = len(out) * 4;
+        loop {
+            if cap > ls_max_message() - 1024 { cap = ls_max_message() - 1024; }
+            let mut big: own []u8 = alloc [0; cap] else eg2 {
+                return ls_send_error(mut out[..], b[..], id, 0 - 32803, "semantic records exceeds available server memory");
+            }
+            let bn: i64 = proj_emit_sem_records(mut big[..], cap - 256, snap,
+                                                p_sd[..], p_dm[..], p_sr[..],
+                                                pp_segs[..], pp_files[..], pp_pstr[..], pp_osrc[..]);
+            if bn >= 0 { return ls_send_with_id(big[..], bn, b[..], id); }
+            drop big;
+            if cap >= ls_max_message() - 1024 {
+                return ls_send_error(mut out[..], b[..], id, 0 - 32803, "semantic records exceeds the 16 MiB transport limit");
+            }
+            if cap < 4194304 { cap = cap * 4; } else { cap = cap + 2097152; }
+        }
+    }
+    if qfid < 0 || qfid >= snap.nfiles { return ls_send_result(mut out[..], b[..], id, "null"); }
+    let qf: ProjFile = pp_files[snap.file_off + qfid];
+    let qs0: i64 = qf.osrc_off;
+    let qs1: i64 = qf.osrc_off + qf.osrc_len;
+    let orig_qbyte: i64 = ls_query_byte_idx(pp_osrc[qs0..qs1], p_lines[..], qf.line_off, qf.nlines, qline, qcol, utf8_pos);
+    if orig_qbyte < 0 { return ls_send_result(mut out[..], b[..], id, "null"); }
+    let comp_qbyte: i64 = sm_orig_to_comp(pp_segs[..], snap.seg_off, snap.nsegs, qfid, orig_qbyte);
+    if comp_qbyte < 0 { return ls_send_result(mut out[..], b[..], id, "null"); }
+
+    let d0: i64 = snap.decl_off;
+    let r0: i64 = snap.ref_off;
+    let best_ref: i64 = ls_lookup_ref_idx(p_sr[..], p_ridx[..], p_rmax[..], r0, snap.nrefs, comp_qbyte);
+    let mut best_decl: i64 = 0 - 1;
+    if best_ref < 0 {
+        // Binary search p_didx using stored name_end_pos in p_dm
+        let mut lo: i64 = 0;
+        let mut hi: i64 = snap.didx_len;
+        while lo < hi {
+            let mid: i64 = lo + (hi - lo) / 2;
+            let dk: i64 = p_didx[d0 + mid];
+            if p_sd[d0 + dk].name_pos <= comp_qbyte {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        let mut j: i64 = lo - 1;
+        while j >= 0 {
+            let dk: i64 = p_didx[d0 + j];
+            if comp_qbyte >= p_sd[d0 + dk].name_pos && comp_qbyte < p_dm[d0 + dk].name_end_pos {
+                if best_decl < 0 || dk < best_decl { best_decl = dk; }
+            } else if p_sd[d0 + dk].name_pos < comp_qbyte {
+                break;
+            }
+            j = j - 1;
+        }
+    }
+
+    let mut target: i64 = best_decl;
+    if best_ref >= 0 { target = p_sr[r0 + best_ref].decl_id; }
+    if target >= 0 && target < snap.ndecls && ls_decl_rejected(p_sd[d0..d0 + snap.ndecls], target) {
+        target = 0 - 1;
+    }
+
+    if qkind == 2 {  // textDocument/definition
+        if target < 0 || target >= snap.ndecls {
+            return ls_send_result(mut out[..], b[..], id, "null");
+        }
+        let td: SemDecl = p_sd[d0 + target];
+        let tdm: SnapDeclMeta = p_dm[d0 + target];
+        if (td.flags / 2) % 2 == 1 || td.name_pos < 0 || tdm.file_id < 0 || tdm.file_id >= snap.nfiles {
+            return ls_send_result(mut out[..], b[..], id, "null");
+        }
+        let tsp: OrigSpan = sm_comp_span_to_orig(pp_segs[..], snap.seg_off, snap.nsegs,
+                                                 pp_files[..], snap.file_off, snap.nfiles, snap.root_file_id,
+                                                 td.name_pos, tdm.name_end_pos);
+        if !tsp.valid || tsp.is_synth || tsp.file_id < 0 || tsp.file_id >= snap.nfiles {
+            return ls_send_result(mut out[..], b[..], id, "null");
+        }
+        let tf: ProjFile = pp_files[snap.file_off + tsp.file_id];
+        let ts0: i64 = tf.osrc_off;
+        let ts1: i64 = tf.osrc_off + tf.osrc_len;
+        let mut n: i64 = ls_put(mut out[..], 0, ",\"result\":{\"uri\":\"");
+        n = ls_put_json_escaped(mut out[..], n, limit, pp_pstr[tf.uri_off..tf.uri_off + tf.uri_len]);
+        n = ls_put_lim(mut out[..], n, limit, "\",\"range\":");
+        n = ls_put_range_idx(mut out[..], n, limit, pp_osrc[ts0..ts1], p_lines[..], tf.line_off, tf.nlines, tsp.orig_start, tsp.orig_end, utf8_pos);
+        n = ls_put(mut out[..], n, "}}");
+        return ls_send_with_id(out[..], n, b[..], id);
+    }
+
+    // qkind == 3: textDocument/hover
+    if target >= 0 && target < snap.ndecls {
+        let td: SemDecl = p_sd[d0 + target];
+        let tdm: SnapDeclMeta = p_dm[d0 + target];
+        let mut md: [2048]u8 = [0; 2048];
+        let mlim: i64 = 2000;
+        let mut m: i64 = ls_put_lim(mut md[..], 0, mlim, "```bag\n");
+        let so: i64 = snap.sig_off + tdm.sig_off;
+        m = ls_put_lim(mut md[..], m, mlim, p_sigs[so..so + tdm.sig_len]);
+        m = ls_put_lim(mut md[..], m, mlim, "\n```\n- **Kind:** `");
+        m = ls_put_decl_kind_str(mut md[..], m, mlim, td.kind);
+        m = ls_put_lim(mut md[..], m, mlim, "`");
+        let is_bi: bool = (td.flags / 2) % 2 == 1;
+        if is_bi { m = ls_put_lim(mut md[..], m, mlim, " (built-in)"); }
+        m = ls_put_lim(mut md[..], m, mlim, "\n- **Type:** `");
+        let to: i64 = snap.sig_off + tdm.ty_off;
+        m = ls_put_lim(mut md[..], m, mlim, p_sigs[to..to + tdm.ty_len]);
+        m = ls_put_lim(mut md[..], m, mlim, "`\n");
+        if tdm.sz_bytes >= 0 && (td.kind == 2 || td.kind == 3 || td.kind == 4 || td.kind == 7 || td.kind == 9) {
+            m = ls_put_lim(mut md[..], m, mlim, "- **Size:** ");
+            m = ls_put_int_lim(mut md[..], m, mlim, tdm.sz_bytes);
+            m = ls_put_lim(mut md[..], m, mlim, " byte(s)\n");
+        }
+        if td.kind == 5 {
+            if is_bi {
+                m = ls_put_lim(mut md[..], m, mlim, "- **Value:** 1\n");
+            } else if tdm.vval >= 0 {
+                m = ls_put_lim(mut md[..], m, mlim, "- **Value:** ");
+                m = ls_put_int_lim(mut md[..], m, mlim, tdm.vval);
+                m = ls_put_lim(mut md[..], m, mlim, "\n");
+            }
+        } else if td.kind == 6 && tdm.vval >= 0 {
+            m = ls_put_lim(mut md[..], m, mlim, "- **Value:** ");
+            m = ls_put_int_lim(mut md[..], m, mlim, tdm.vval);
+            m = ls_put_lim(mut md[..], m, mlim, "\n");
+        }
+        if !is_bi && td.name_pos >= 0 && tdm.file_id >= 0 && tdm.file_id < snap.nfiles {
+            let tsp: OrigSpan = sm_comp_span_to_orig(pp_segs[..], snap.seg_off, snap.nsegs,
+                                                     pp_files[..], snap.file_off, snap.nfiles, snap.root_file_id,
+                                                     td.name_pos, tdm.name_end_pos);
+            if tsp.valid && tsp.file_id >= 0 && tsp.file_id < snap.nfiles {
+                let tf: ProjFile = pp_files[snap.file_off + tsp.file_id];
+                let dline: i64 = ls_byte_line_idx(p_lines[..], tf.line_off, tf.nlines, tsp.orig_start) + 1;
+                let dcol: i64 = (tsp.orig_start - p_lines[tf.line_off + dline - 1]) + 1;
+                m = ls_put_lim(mut md[..], m, mlim, "- **Defined at:** `");
+                m = ls_put_lim(mut md[..], m, mlim, pp_pstr[tf.disp_off..tf.disp_off + tf.disp_len]);
+                m = ls_put_lim(mut md[..], m, mlim, ":");
+                m = ls_put_int_lim(mut md[..], m, mlim, dline);
+                m = ls_put_lim(mut md[..], m, mlim, ":");
+                m = ls_put_int_lim(mut md[..], m, mlim, dcol);
+                m = ls_put_lim(mut md[..], m, mlim, "`\n");
+            }
+        }
+        // Range in query file
+        let mut cr0: i64 = td.name_pos;
+        let mut cr1: i64 = tdm.name_end_pos;
+        if best_ref >= 0 {
+            cr0 = p_sr[r0 + best_ref].pos;
+            cr1 = p_sr[r0 + best_ref].end_pos;
+        }
+        let rsp: OrigSpan = sm_comp_span_to_orig(pp_segs[..], snap.seg_off, snap.nsegs,
+                                                 pp_files[..], snap.file_off, snap.nfiles, snap.root_file_id,
+                                                 cr0, cr1);
+        let mut n: i64 = ls_put(mut out[..], 0, ",\"result\":{\"contents\":{\"kind\":\"markdown\",\"value\":\"");
+        n = ls_put_json_escaped(mut out[..], n, limit, md[0..m]);
+        n = ls_put_lim(mut out[..], n, limit, "\"},\"range\":");
+        n = ls_put_range_idx(mut out[..], n, limit, pp_osrc[qs0..qs1], p_lines[..], qf.line_off, qf.nlines, rsp.orig_start, rsp.orig_end, utf8_pos);
+        n = ls_put(mut out[..], n, "}}");
+        return ls_send_with_id(out[..], n, b[..], id);
+    }
+
+    // Unresolved reference hover
+    if best_ref >= 0 && p_sr[r0 + best_ref].decl_id < 0 && p_sr[r0 + best_ref].kind != 0 {
+        let rsp: OrigSpan = sm_comp_span_to_orig(pp_segs[..], snap.seg_off, snap.nsegs,
+                                                 pp_files[..], snap.file_off, snap.nfiles, snap.root_file_id,
+                                                 p_sr[r0 + best_ref].pos, p_sr[r0 + best_ref].end_pos);
+        if rsp.valid && rsp.file_id == qfid && rsp.orig_end <= qf.osrc_len {
+            let mut md: [512]u8 = [0; 512];
+            let mlim: i64 = 500;
+            let mut m: i64 = ls_put_lim(mut md[..], 0, mlim, "```bag\n");
+            let mut rlen: i64 = rsp.orig_end - rsp.orig_start;
+            if rlen > 400 { rlen = 400; }
+            m = ls_put_lim(mut md[..], m, mlim, pp_osrc[qs0 + rsp.orig_start..qs0 + rsp.orig_start + rlen]);
+            m = ls_put_lim(mut md[..], m, mlim, " (unresolved)\n```\n- **Status:** unresolved symbol reference\n");
+            let mut n: i64 = ls_put(mut out[..], 0, ",\"result\":{\"contents\":{\"kind\":\"markdown\",\"value\":\"");
+            n = ls_put_json_escaped(mut out[..], n, limit, md[0..m]);
+            n = ls_put_lim(mut out[..], n, limit, "\"},\"range\":");
+            n = ls_put_range_idx(mut out[..], n, limit, pp_osrc[qs0..qs1], p_lines[..], qf.line_off, qf.nlines, rsp.orig_start, rsp.orig_end, utf8_pos);
+            n = ls_put(mut out[..], n, "}}");
+            return ls_send_with_id(out[..], n, b[..], id);
+        }
+    }
+    return ls_send_result(mut out[..], b[..], id, "null");
+}
+
+// R2.4 (OD-LSP-02): Fast warm-snapshot lookup with strict target/project/root identity &
+// EXACT length + byte-for-byte content verification for manifest, overlays, and disk constituents.
+// Fingerprint equality is fast-reject only and never authorizes reuse by itself.
+// Returns snap slot (>= 0) and writes focus file_id to `out_qfid[0]`, or -1 on miss/stale.
+fn proj_try_warm_snap(focus_uri_raw: []u8, st: []LsState, proj_cfg: []u8,
+                      docs: []LsDoc, names: []u8, doc_buf: []u8, snaps: []SnapMeta,
+                      pp_files: []ProjFile, pp_pstr: []u8, pp_osrc: []u8, out_qfid: []mut i64) -> i64 {
+    if st[0].proj_mode == 1 { return 0 - 1; }
+    let mut uri_dec: [1024]u8 = [0; 1024];
+    let ulen: i64 = pm_decode_str(focus_uri_raw[..], 0, mut uri_dec[..]);
+    if ulen <= 0 { return 0 - 1; }
+    let mut focus_path: [1024]u8 = [0; 1024];
+    let fplen: i64 = p_uri_to_path(uri_dec[0..ulen], mut focus_path[..]);
+    if fplen <= 0 { return 0 - 1; }
+
+    // Check manifest freshness and compute exact expected proj_key_hash for flat/explicit targets
+    let mut mpath: [1024]u8 = [0; 1024];
+    let mut mplen: i64 = 0;
+    if st[0].proj_mode == 2 {
+        if !st[0].allow_files { return 0 - 1; }
+        mplen = p_normalize_path(proj_cfg[0..st[0].proj_path_len], mut mpath[..]);
+    } else if st[0].proj_mode == 0 && st[0].allow_files {
+        let disc: i64 = pm_discover_manifest(focus_path[0..fplen], true, mut mpath[..]);
+        if disc > 0 { mplen = disc; }
+    }
+    let mut cur_mhash: i64 = 0;
+    let mut req_pkh: i64 = 0;
+    let mut has_req_pkh: bool = false;
+    let mut is_standalone_mod: bool = false;
+    let mut msz: i64 = 0;
+    let mut mbuf_cap: i64 = 1;
+    if mplen > 0 { mbuf_cap = 65537; }
+    let mut mbuf: own []u8 = alloc [0; mbuf_cap] else em1 { return 0 - 1; }
+    if mplen > 0 {
+        let mf_sz: i64 = file_size(mpath[0..mplen]) else ems { return 0 - 1; }
+        if mf_sz <= 0 || mf_sz > 65536 { return 0 - 1; }
+        if !m_read_whole(mpath[0..mplen], mut mbuf[0..mf_sz]) { return 0 - 1; }
+        msz = mf_sz;
+        cur_mhash = ls_hash_source_q(mbuf[0..msz], st[0].qual_force_hash);
+        // Parse manifest to determine authoritative target identity (prevents wrong-target cache hit on shared sources!)
+        let mut man: [1]PmManifest = [pm_empty_manifest()];
+        let mut targets: own []PmTarget = alloc [pm_empty_target(); pm_max_targets()] else em2 { return 0 - 1; }
+        let mut srcs: own []PmSlice = alloc [pm_empty_slice(); pm_max_sources()] else em3 { return 0 - 1; }
+        let mut mpaths: own []PmSlice = alloc [pm_empty_slice(); pm_max_mpaths()] else em4 { return 0 - 1; }
+        let mut mstr: own []u8 = alloc [0; 65536] else em5 { return 0 - 1; }
+        let mut mstr_u: [1]i64 = [0];
+        if !pm_parse_manifest(mbuf[0..msz], mpath[0..mplen], mut man[..], mut targets[..],
+                              mut srcs[..], mut mpaths[..], mut mstr[..], mut mstr_u[..]) {
+            return 0 - 1;
+        }
+        let mut sel: i64 = 0 - 1;
+        if st[0].proj_target_len > 0 {
+            sel = pm_find_target_by_name(targets[..], man[0].ntargets, mstr[..], proj_cfg[1024..1024 + st[0].proj_target_len]);
+            if sel < 0 { return 0 - 1; }
+        } else {
+            // R2-M1: select only when provably identical to cold resolution; a higher-precedence
+            // module target that may own the focus transitively (-2), or no static owner (-1),
+            // defers to authoritative cold resolution.
+            let dt_s: PmSlice = man[0].default_target;
+            let def_idx: i64 = pm_find_target_by_name(targets[..], man[0].ntargets, mstr[..], mstr[dt_s.off..dt_s.off + dt_s.slen]);
+            sel = pm_select_target_static(targets[..], man[0].ntargets, def_idx, srcs[..], mstr[..], focus_path[0..fplen]);
+        }
+        if sel < 0 { return 0 - 1; }
+        // A new higher-priority file can shadow a dependency without
+        // changing any previously loaded bytes. Re-resolve before snapshot lookup.
+        if targets[sel].entry.slen > 0 { return 0 - 1; }
+        let ts: PmSlice = targets[sel].name;
+        let mut pkh: i64 = 1469598103934665603;
+        pkh = proj_hash_bytes(pkh, mpath[0..mplen]);
+        pkh = proj_hash_bytes(pkh, mstr[ts.off..ts.off + ts.slen]);
+        req_pkh = pkh;
+        has_req_pkh = true;
+    } else {
+        // Standalone modules have the same shadowing rule.
+        return 0 - 1;
+    }
+
+    // Build lightweight overlay map (paths only)
+    let mut ov_paths: own []u8 = alloc [0; ls_max_docs() * 1024] else eo { return 0 - 1; }
+    let mut ov_poff: [64]i64 = [0; 64];
+    let mut ov_plen: [64]i64 = [0; 64];
+    let mut ov_toff: [64]i64 = [0; 64];
+    let mut ov_tlen: [64]i64 = [0; 64];
+    let mut ov_slot: [64]i64 = [0; 64];
+    let nov: i64 = proj_build_overlays(docs[..], names[..], st[0].docs,
+                                       mut ov_paths[..], mut ov_poff[..], mut ov_plen[..],
+                                       mut ov_toff[..], mut ov_tlen[..], mut ov_slot[..]);
+
+    let mut i: i64 = 0;
+    while i < len(snaps) {
+        let s: SnapMeta = snaps[i];
+        if s.valid && s.is_proj && s.contract_ver == ls_sem_contract_ver() &&
+           s.doc_gen == cur_mhash && s.man_len == msz && (!has_req_pkh || s.proj_key_hash == req_pkh) {
+            // Exact manifest byte verification (R2.4: fingerprint cannot authorize reuse alone).
+            let mut man_ok: bool = true;
+            if msz > 0 {
+                if s.man_off < 0 || s.man_off + msz > len(pp_osrc) ||
+                   !bytes_equal(mbuf[0..msz], pp_osrc[s.man_off..s.man_off + msz]) {
+                    man_ok = false;
+                }
+            }
+            if !man_ok {
+                i = i + 1;
+                continue;
+            }
+            // Check if focus_path is a file in this project snapshot
+            let mut qfid: i64 = 0 - 1;
+            let mut k: i64 = 0;
+            while k < s.nfiles {
+                let pf: ProjFile = pp_files[s.file_off + k];
+                if p_paths_equal(pp_pstr[pf.path_off..pf.path_off + pf.path_len], focus_path[0..fplen]) {
+                    qfid = k;
+                    break;
+                }
+                k = k + 1;
+            }
+            if qfid >= 0 && (!is_standalone_mod || qfid == s.root_file_id) {
+                // R2.4 (OD-LSP-02): exact length + byte-for-byte content verification against
+                // retained source bytes in pp_osrc for every overlay and disk constituent.
+                let mut max_sz: i64 = 0;
+                k = 0;
+                while k < s.nfiles {
+                    let pf0: ProjFile = pp_files[s.file_off + k];
+                    if !pf0.is_overlay && pf0.osrc_len > max_sz { max_sz = pf0.osrc_len; }
+                    k = k + 1;
+                }
+                let mut fbuf: own []u8 = alloc [0; max_sz + 1] else ef_alloc { return 0 - 1; }
+                let mut fresh: bool = true;
+                k = 0;
+                while k < s.nfiles && fresh {
+                    let pf: ProjFile = pp_files[s.file_off + k];
+                    let p0: i64 = pf.path_off;
+                    let p1: i64 = pf.path_off + pf.path_len;
+                    let ov: i64 = proj_find_overlay(pp_pstr[p0..p1], ov_paths[..], ov_poff[..], ov_plen[..], nov);
+                    if ov >= 0 {
+                        let dslot: i64 = ov_slot[ov];
+                        let want_ov: i64 = pf.osrc_len;
+                        if !pf.is_overlay || pf.doc_id != docs[dslot].doc_id || pf.doc_gen != docs[dslot].gen ||
+                           docs[dslot].text_len != want_ov {
+                            fresh = false;
+                        } else if want_ov > 0 {
+                            let toff: i64 = docs[dslot].text_off;
+                            if pf.osrc_off < 0 || pf.osrc_off + want_ov > len(pp_osrc) ||
+                               !bytes_equal(doc_buf[toff..toff + want_ov], pp_osrc[pf.osrc_off..pf.osrc_off + want_ov]) {
+                                fresh = false;
+                            }
+                        }
+                    } else {
+                        if pf.is_overlay || !st[0].allow_files {
+                            fresh = false;
+                        } else {
+                            let want: i64 = pf.osrc_len;
+                            let r: i64 = file_read(pp_pstr[p0..p1], 0, mut fbuf[0..want + 1]) else ef { fresh = false; continue; }
+                            if r > want {
+                                fresh = false;
+                            } else if r == want {
+                                if want > 0 {
+                                    if ls_hash_source_q(fbuf[0..want], st[0].qual_force_hash) != pf.src_hash {
+                                        fresh = false;
+                                    } else if pf.osrc_off < 0 || pf.osrc_off + want > len(pp_osrc) ||
+                                              !bytes_equal(fbuf[0..want], pp_osrc[pf.osrc_off..pf.osrc_off + want]) {
+                                        fresh = false;
+                                    }
+                                }
+                            } else {
+                                // r < want: either truncated file or short read; verify exact size & complete read.
+                                let dsz: i64 = file_size(pp_pstr[p0..p1]) else ef2 { fresh = false; continue; }
+                                if dsz != want {
+                                    fresh = false;
+                                } else if !m_read_whole(pp_pstr[p0..p1], mut fbuf[0..want]) ||
+                                          ls_hash_source_q(fbuf[0..want], st[0].qual_force_hash) != pf.src_hash ||
+                                          (want > 0 && (pf.osrc_off < 0 || pf.osrc_off + want > len(pp_osrc) ||
+                                                        !bytes_equal(fbuf[0..want], pp_osrc[pf.osrc_off..pf.osrc_off + want]))) {
+                                    fresh = false;
+                                }
+                            }
+                        }
+                    }
+                    k = k + 1;
+                }
+                drop fbuf;
+                if fresh {
+                    out_qfid[0] = qfid;
+                    return i;
+                }
+            }
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+// Entry point for project-aware semantic queries.
+// Returns >= 0 if handled as project/module, or -1 if standalone plain (caller falls through to Phase I ls_sem_query).
+fn proj_sem_query(out: []mut u8, b: []u8, id: i64, uri: i64, focus_text: []u8, has_focus_text: bool,
+                  qkind: i64, qline: i64, qcol: i64,
+                  st: []mut LsState, proj_cfg: []u8, docs: []LsDoc, names: []u8, doc_buf: []u8,
+                  snaps: []mut SnapMeta, pused: []mut SnapPoolUsed,
+                  p_sd: []mut SemDecl, p_dm: []mut SnapDeclMeta, p_didx: []mut i64,
+                  p_sr: []mut SemRef, p_ridx: []mut i64, p_rmax: []mut i64,
+                  p_tn: []mut TName, p_tni: []mut i64, p_sigs: []mut u8, p_lines: []mut i64,
+                  pp_files: []mut ProjFile, pp_segs: []mut SrcMapSeg, pp_pstr: []mut u8, pp_osrc: []mut u8) -> i64 {
+    let uri_end: i64 = j_string_end(b[..], uri);
+    // 0. Fast warm-snapshot hit check (avoids re-elaboration on unchanged projects!)
+    let mut warm_qfid: [1]i64 = [0 - 1];
+    let warm_hit: i64 = proj_try_warm_snap(b[uri..uri_end], st[..], proj_cfg[..], docs[..], names[..], doc_buf[..],
+                                           snaps[..], pp_files[..], pp_pstr[..], pp_osrc[..], mut warm_qfid[..]);
+    if warm_hit >= 0 {
+        st[0].lru_clock = st[0].lru_clock + 1;
+        snaps[warm_hit].lru_tick = st[0].lru_clock;
+        st[0].proj_snap_hits = st[0].proj_snap_hits + 1;
+        st[0].snap_hits = st[0].snap_hits + 1;
+        return proj_answer_from_snap(mut out[..], b[..], id, qkind, qline, qcol, st[0].utf8_pos,
+                                     snaps[warm_hit], warm_qfid[0],
+                                     p_sd[..], p_dm[..], p_didx[..], p_sr[..], p_ridx[..], p_rmax[..],
+                                     p_sigs[..], p_lines[..], pp_files[..], pp_segs[..], pp_pstr[..], pp_osrc[..]);
+    }
+    let mut comp_cap: i64 = 262144;
+    let mut osrc_cap: i64 = 262144;
+    let mut seg_cap: i64 = 4096;
+    let mut file_cap: i64 = 64;
+    let mut pstr_cap: i64 = 32768;
+    if st[0].general_heap {
+        comp_cap = 2621440;
+        osrc_cap = 2621440;
+        seg_cap = 32768;
+        file_cap = 256;
+        pstr_cap = 262144;
+    }
+    let mut comp_src: own []u8 = alloc [0; comp_cap] else e0 {
+        return ls_send_exhausted(mut out[..], b[..], id);
+    }
+    let mut osrc: own []u8 = alloc [0; osrc_cap] else e1 {
+        return ls_send_exhausted(mut out[..], b[..], id);
+    }
+    let mut files: own []ProjFile = alloc [empty_proj_file(); file_cap] else e2 {
+        return ls_send_exhausted(mut out[..], b[..], id);
+    }
+    let mut segs: own []SrcMapSeg = alloc [empty_src_seg(); seg_cap] else e3 {
+        return ls_send_exhausted(mut out[..], b[..], id);
+    }
+    let mut pstr: own []u8 = alloc [0; pstr_cap] else e4 {
+        return ls_send_exhausted(mut out[..], b[..], id);
+    }
+    let mut pstr_u: [1]i64 = [0];
+    let mut ctx: [1]ProjCtx = [empty_proj_ctx()];
+    let mut err_buf: [1024]u8 = [0; 1024];
+
+    proj_build_context(b[uri..uri_end], focus_text[..], has_focus_text,
+                       st[..], proj_cfg[..], docs[..], names[..], doc_buf[..],
+                       mut ctx[..], mut err_buf[..], mut comp_src[..], mut osrc[..],
+                       mut files[..], mut segs[..], mut pstr[..], mut pstr_u[..]);
+
+    if ctx[0].kind == proj_kind_plain() { return 0 - 1; }
+    if ctx[0].kind == proj_kind_exhausted() {
+        return ls_send_exhausted(mut out[..], b[..], id);
+    }
+    if ctx[0].kind == proj_kind_err() || ctx[0].kind == proj_kind_mod_diag() {
+        if qkind == 1 { return ls_send_result(mut out[..], b[..], id, "[]"); }
+        if qkind == 4 { return ls_send_result(mut out[..], b[..], id, "{\"project\":true,\"files\":[],\"decls\":[],\"refs\":[]}"); }
+        return ls_send_result(mut out[..], b[..], id, "null");
+    }
+
+    // Compute exact osrc_len (including retained raw manifest bytes if present)
+    let mut osrc_len: i64 = 0;
+    let mut fi: i64 = 0;
+    while fi < ctx[0].nfiles {
+        let end_o: i64 = files[fi].osrc_off + files[fi].osrc_len;
+        if end_o > osrc_len { osrc_len = end_o; }
+        fi = fi + 1;
+    }
+    if ctx[0].man_osrc_len > 0 {
+        let end_m: i64 = ctx[0].man_osrc_off + ctx[0].man_osrc_len;
+        if end_m > osrc_len { osrc_len = end_m; }
+    }
+
+    // 1. Check project snapshot cache (exact content + manifest byte verification)!
+    let hit: i64 = proj_snap_find(snaps[..], ctx[0], files[..], pstr[..], osrc[..],
+                                  pp_files[..], pp_pstr[..], pp_osrc[..], st[0].qual_force_hash);
+    if hit >= 0 {
+        st[0].lru_clock = st[0].lru_clock + 1;
+        snaps[hit].lru_tick = st[0].lru_clock;
+        st[0].proj_snap_hits = st[0].proj_snap_hits + 1;
+        st[0].snap_hits = st[0].snap_hits + 1;
+        drop comp_src;
+        drop osrc;
+        drop files;
+        drop segs;
+        drop pstr;
+        return proj_answer_from_snap(mut out[..], b[..], id, qkind, qline, qcol, st[0].utf8_pos,
+                                     snaps[hit], ctx[0].focus_file_id,
+                                     p_sd[..], p_dm[..], p_didx[..], p_sr[..], p_ridx[..], p_rmax[..],
+                                     p_sigs[..], p_lines[..], pp_files[..], pp_segs[..], pp_pstr[..], pp_osrc[..]);
+    }
+
+    // 2. Cache miss: run authoritative whole-project frontend analysis!
+    let clen: i64 = ctx[0].comp_len;
+    if !ctx[0].general && clen > source_limit() {
+        return ls_send_exhausted(mut out[..], b[..], id);
+    }
+    let vt: Token = ls_validate_source(comp_src[0..clen], ctx[0].general);
+    if vt.kind == TokenKind.Error {
+        if qkind == 1 { return ls_send_result(mut out[..], b[..], id, "[]"); }
+        if qkind == 4 { return ls_send_result(mut out[..], b[..], id, "{\"project\":true,\"files\":[],\"decls\":[],\"refs\":[]}"); }
+        return ls_send_result(mut out[..], b[..], id, "null");
+    }
+    st[0].proj_snap_misses = st[0].proj_snap_misses + 1;
+    st[0].snap_misses = st[0].snap_misses + 1;
+    st[0].proj_analyses = st[0].proj_analyses + 1;
+    st[0].sem_analyses = st[0].sem_analyses + 1;
+
+    let counts: SourceCounts = count_source(comp_src[0..clen]);
+    let mut tn: own []TName = alloc [empty_tname(); counts.tnames] else ea2 { return ls_send_exhausted(mut out[..], b[..], id); }
+    let declared: i64 = collect_type_names(comp_src[0..clen], mut tn[..]);
+    let mut nd: own []Node = alloc [empty_node(); first_node_cap(counts.nodes)] else ea1 { return ls_send_exhausted(mut out[..], b[..], id); }
+    let mut diags: own []Diag = alloc [empty_diag(); diag_max()] else ea3 { return ls_send_exhausted(mut out[..], b[..], id); }
+    let mut dcount: [1]i64 = [0];
+    let mut dover: [1]bool = [false];
+    let mut ps: [1]ParseState = [ls_parse_state(comp_src[0..clen], ctx[0].general)];
+    ps[0].tnames = declared;
+    let mut root: i64 = parse_program_recover(comp_src[0..clen], mut ps[..], mut nd[..], mut tn[..], mut diags[..], mut dcount[..], mut dover[..]);
+    if ps[0].err == capacity_code() {
+        drop nd;
+        let mut all: own []Node = alloc [empty_node(); counts.tokens] else ea1b { return ls_send_exhausted(mut out[..], b[..], id); }
+        nd = all;
+        dcount[0] = 0;
+        dover[0] = false;
+        ps[0] = ls_parse_state(comp_src[0..clen], ctx[0].general);
+        ps[0].tnames = declared;
+        root = parse_program_recover(comp_src[0..clen], mut ps[..], mut nd[..], mut tn[..], mut diags[..], mut dcount[..], mut dover[..]);
+    }
+    if ps[0].err == host_limit_code() { return ls_send_exhausted(mut out[..], b[..], id); }
+
+    let z: CheckSizes = check_sizes(nd[..], ps[0].count);
+    let mut max_decls: i64 = 16384;
+    let mut max_refs: i64 = 32768;
+    if st[0].general_heap {
+        max_decls = 65536;
+        max_refs = 163840;
+    }
+    let mut dcap: i64 = 64 + z.decls + z.variants;
+    let mut ii: i64 = 0;
+    while ii < ps[0].count {
+        let kind: NodeKind = nd[ii].kind;
+        if kind == NodeKind.IFn || kind == NodeKind.IStruct || kind == NodeKind.IEnum ||
+           kind == NodeKind.IError || kind == NodeKind.IField {
+            dcap = dcap + 1;
+        }
+        ii = ii + 1;
+    }
+    if dcap > max_decls { dcap = max_decls; }
+    let mut rcap: i64 = 64 + counts.tokens;
+    if rcap > 16384 { rcap = 1088 + counts.tokens / 2; }
+    if rcap > max_refs { rcap = max_refs; }
+
+    let mut sd: own []SemDecl = alloc [empty_sem_decl(); dcap] else ea4 { return ls_send_exhausted(mut out[..], b[..], id); }
+    let mut sr: own []SemRef = alloc [empty_sem_ref(); rcap] else ea5 { return ls_send_exhausted(mut out[..], b[..], id); }
+    let mut ss: [1]SemState = [empty_sem_state()];
+    let mut sym_cap: i64 = 1024;
+    loop {
+        dcount[0] = 0;
+        dover[0] = false;
+        ss[0] = empty_sem_state();
+        ss[0].enabled = true;
+        ss[0].skip_refs = false;
+        let mut cs: [1]CheckState = [make_check_state(sym_cap, z, ps[0].tnames)];
+        cs[0].general = ctx[0].general;
+        cs[0].allowed = ctx[0].allow_mask;
+        cs[0].library = ctx[0].library;
+        let mut sy: own []Sym = alloc [empty_sym(); sym_cap] else ea6 { return ls_send_exhausted(mut out[..], b[..], id); }
+        let total: i64 = work_size(cs[..]);
+        let mut wk: own []i64 = alloc [0 - 1; total] else ea7 { return ls_send_exhausted(mut out[..], b[..], id); }
+        check_items_recover_obs(comp_src[0..clen], mut nd[..], mut tn[..], mut sy[..], mut wk[..], mut cs[..],
+                                root, ctx[0].require_main, mut diags[..], mut dcount[..], mut dover[..],
+                                mut sd[..], mut sr[..], mut ss[..]);
+        if cs[0].err == capacity_code() {
+            drop sy;
+            drop wk;
+            sym_cap = sym_cap * 2;
+            continue;
+        }
+        if cs[0].err == host_limit_code() || ss[0].overflow {
+            drop sy;
+            drop wk;
+            return ls_send_exhausted(mut out[..], b[..], id);
+        }
+        let pub_slot: i64 = proj_snap_publish(
+            mut snaps[..], mut pused[..], mut st[..],
+            mut p_sd[..], mut p_dm[..], mut p_didx[..],
+            mut p_sr[..], mut p_ridx[..], mut p_rmax[..],
+            mut p_tn[..], mut p_tni[..], mut p_sigs[..], mut p_lines[..],
+            mut pp_files[..], mut pp_segs[..], mut pp_pstr[..], mut pp_osrc[..],
+            ctx[0], comp_src[0..clen], osrc[0..osrc_len], osrc_len,
+            files[0..ctx[0].nfiles], segs[0..ctx[0].nsegs], pstr[0..pstr_u[0]], pstr_u[0],
+            nd[..], tn[..], cs[0].tnames, sy[..], wk[..], cs[..],
+            sd[..], ss[0].ndecls, sr[..], ss[0].nrefs
+        );
+        drop sy;
+        drop wk;
+        drop diags;
+        drop nd;
+        drop tn;
+        drop sd;
+        drop sr;
+        drop comp_src;
+        drop osrc;
+        drop files;
+        drop segs;
+        drop pstr;
+        if pub_slot >= 0 {
+            return proj_answer_from_snap(mut out[..], b[..], id, qkind, qline, qcol, st[0].utf8_pos,
+                                         snaps[pub_slot], ctx[0].focus_file_id,
+                                         p_sd[..], p_dm[..], p_didx[..], p_sr[..], p_ridx[..], p_rmax[..],
+                                         p_sigs[..], p_lines[..], pp_files[..], pp_segs[..], pp_pstr[..], pp_osrc[..]);
+        }
+        return ls_send_exhausted(mut out[..], b[..], id);
+    }
+}

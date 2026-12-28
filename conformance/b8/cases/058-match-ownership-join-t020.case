@@ -1,0 +1,11 @@
+// case: b8-058
+// expect: reject T020
+// spec: B8-CORE §6.4a
+// ---
+enum K { A, B }
+fn main() -> i64 {
+    let x = alloc [0; 1] else e { return 1; }
+    match K.A { K.A => { drop x; } K.B => { } }
+    drop x;
+    return 0;
+}

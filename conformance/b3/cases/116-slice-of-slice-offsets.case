@@ -1,0 +1,7 @@
+// case: b3-116
+// expect: return 30
+// spec: B3-CORE §7.6: element 0 of a[1..3][1..2] is a[2]
+// ---
+fn inner(s: []i64) -> i64 { return s[0]; }
+fn outer(s: []i64) -> i64 { return inner(s[1..2]); }
+fn main() -> i64 { let a = [10, 20, 30, 40]; return outer(a[1..3]); }

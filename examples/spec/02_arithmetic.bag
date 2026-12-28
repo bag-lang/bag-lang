@@ -1,0 +1,12 @@
+// SPEC-05: Checked arithmetic, shifts, and explicit conversions
+fn main() -> i64 {
+    let a: i64 = 100;
+    let b: i64 = 23;
+    let c: i64 = (a + b) * 2 - 4;
+    let u: u16 = c as u16;
+    let s: u16 = (u >> 1) & 0xFF;
+    if s == 121 {
+        return 0;
+    }
+    return 1;
+}

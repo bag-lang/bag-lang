@@ -1,0 +1,117 @@
+// std::io — Layer 2 bounded standard-stream I/O helpers (uses ambient B8-CORE stdio).
+// Stability: Experimental (Campaign A7.5). Capabilities: ambient stdio (no --allow required).
+
+use std::bytes;
+use std::num;
+
+pub error IoErr {
+    EOF = 1,
+    LIMIT = 2,
+    ALLOC_FAILED = 3,
+    INVALID = 4
+}
+
+pub fn write_i64_stdout(v: i64) -> i64 {
+    let mut buf: [24]u8 = [0; 24];
+    let n: i64 = num::fmt_i64_dec(v, mut buf[..]) else e { return 0; }
+    write_stdout(buf[0..n]);
+    return n;
+}
+
+pub fn write_i64_stderr(v: i64) -> i64 {
+    let mut buf: [24]u8 = [0; 24];
+    let n: i64 = num::fmt_i64_dec(v, mut buf[..]) else e { return 0; }
+    write_stderr(buf[0..n]);
+    return n;
+}
+
+pub fn write_line_stdout(s: []u8) -> i64 {
+    write_stdout(s[..]);
+    write_stdout("\n");
+    return len(s) + 1;
+}
+
+// Reads exactly len(buf) bytes from stdin, looping over short reads. Fails EOF on premature EOF.
+pub fn read_exact_stdin(buf: []mut u8) -> i64 ! IoErr {
+    let total: i64 = len(buf);
+    let mut got: i64 = 0;
+    while got < total {
+        let r: i64 = read_stdin(mut buf[got..total]);
+        if r <= 0 { fail IoErr.EOF; }
+        got = got + r;
+    }
+    return got;
+}
+
+// Reads a single line (up to '\n' or EOF) into buf without exceeding len(buf).
+// Returns byte count read (excluding trailing '\n' and optional '\r'). Fails EOF if 0 bytes at EOF.
+pub fn read_line_stdin(buf: []mut u8) -> i64 ! IoErr {
+    let cap: i64 = len(buf);
+    let mut n: i64 = 0;
+    let mut ch: [1]u8 = [0; 1];
+    let mut pending_cr: bool = false;
+    loop {
+        let r: i64 = read_stdin(mut ch[..]);
+        if r <= 0 {
+            if pending_cr {
+                if n >= cap { fail IoErr.LIMIT; }
+                buf[n] = '\r';
+                n = n + 1;
+            }
+            if n == 0 { fail IoErr.EOF; }
+            break;
+        }
+        if ch[0] == '\n' { break; }
+        if pending_cr {
+            if n >= cap { fail IoErr.LIMIT; }
+            buf[n] = '\r';
+            n = n + 1;
+            pending_cr = false;
+        }
+        if ch[0] == '\r' {
+            pending_cr = true;
+            continue;
+        }
+        if n >= cap { fail IoErr.LIMIT; }
+        buf[n] = ch[0];
+        n = n + 1;
+    }
+    return n;
+}
+
+// Reads all of stdin up to max_bytes into an exact-sized owned buffer.
+pub fn read_all_stdin(max_bytes: i64) -> own []u8 ! IoErr {
+    if max_bytes < 0 { fail IoErr.INVALID; }
+    if max_bytes == 0 {
+        let mut probe0: [1]u8 = [0; 1];
+        let pr0: i64 = read_stdin(mut probe0[..]);
+        if pr0 > 0 { fail IoErr.LIMIT; }
+        let empty: own []u8 = alloc [0; 0] else ae { fail IoErr.ALLOC_FAILED; }
+        return empty;
+    }
+    let mut cap: i64 = 1024;
+    if max_bytes < cap { cap = max_bytes; }
+    let mut buf: own []u8 = alloc [0; cap] else ae { fail IoErr.ALLOC_FAILED; }
+    let mut used: i64 = 0;
+    loop {
+        if used == cap {
+            if used >= max_bytes {
+                let mut probe: [1]u8 = [0; 1];
+                let pr: i64 = read_stdin(mut probe[..]);
+                if pr > 0 { fail IoErr.LIMIT; }
+                break;
+            }
+            let ncap: i64 = bytes::next_capacity(cap, used + 1, max_bytes) else be { fail IoErr.LIMIT; }
+            let nb: own []u8 = bytes::alloc_copy(buf[0..used], ncap) else ae { fail IoErr.ALLOC_FAILED; }
+            drop buf;
+            buf = nb;
+            cap = ncap;
+        }
+        let r: i64 = read_stdin(mut buf[used..cap]);
+        if r <= 0 { break; }
+        used = used + r;
+    }
+    let exact: own []u8 = bytes::alloc_copy(buf[0..used], used) else ae { fail IoErr.ALLOC_FAILED; }
+    drop buf;
+    return exact;
+}

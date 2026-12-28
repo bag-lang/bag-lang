@@ -1,0 +1,18 @@
+// case: b302-087
+// expect: reject T022
+// spec: B3-02 §5.6
+// why: the move is two calls deep inside the second argument
+// ---
+fn g(p: own []u8) -> i64 {
+    return len(p);
+}
+fn k(n: i64) -> i64 {
+    return n;
+}
+fn f(s: []u8, n: i64) -> i64 {
+    return n;
+}
+fn main() -> i64 {
+    let x: own []u8 = alloc [1; 2] else e { return 99; }
+    return f(x[..], k(g(x)));
+}

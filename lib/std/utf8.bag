@@ -1,0 +1,222 @@
+// std::utf8 — Layer 1 strict UTF-8 validation/codec, UTF-16 position conversion and CRLF-aware line indexing.
+// Stability: Preview (Campaign A7.2). Capabilities: none.
+// Strictly rejects overlong encodings, UTF-16 surrogates (U+D800..U+DFFF), values > U+10FFFF,
+// invalid continuation bytes, and truncated sequences.
+
+use std::bytes;
+
+pub error Utf8Err {
+    INVALID_UTF8 = 1,
+    OUT_OF_BOUNDS = 2,
+    CAPACITY = 3,
+    INVALID_SCALAR = 4,
+    NOT_BOUNDARY = 5
+}
+
+pub struct DecodeRes {
+    cp: u32,
+    width: i64
+}
+
+fn is_cont(b: u8) -> bool {
+    return b >= 128 && b <= 191;
+}
+
+pub fn decode_at(b: []u8, pos: i64) -> DecodeRes ! Utf8Err {
+    let n: i64 = len(b);
+    if pos < 0 || pos >= n { fail Utf8Err.OUT_OF_BOUNDS; }
+    let b0: u8 = b[pos];
+    if b0 < 128 {
+        return DecodeRes { cp: b0 as u32, width: 1 };
+    }
+    if b0 >= 194 && b0 <= 223 {
+        if pos + 1 >= n { fail Utf8Err.INVALID_UTF8; }
+        let b1: u8 = b[pos + 1];
+        if !is_cont(b1) { fail Utf8Err.INVALID_UTF8; }
+        let cp: u32 = ((((b0 & 31) as u32) << 6) | ((b1 & 63) as u32));
+        return DecodeRes { cp: cp, width: 2 };
+    }
+    if b0 >= 224 && b0 <= 239 {
+        if pos + 2 >= n { fail Utf8Err.INVALID_UTF8; }
+        let b1: u8 = b[pos + 1];
+        let b2: u8 = b[pos + 2];
+        if !is_cont(b1) || !is_cont(b2) { fail Utf8Err.INVALID_UTF8; }
+        if b0 == 224 && b1 < 160 { fail Utf8Err.INVALID_UTF8; }
+        if b0 == 237 && b1 >= 160 { fail Utf8Err.INVALID_UTF8; }
+        let cp: u32 = ((((b0 & 15) as u32) << 12) | (((b1 & 63) as u32) << 6) | ((b2 & 63) as u32));
+        return DecodeRes { cp: cp, width: 3 };
+    }
+    if b0 >= 240 && b0 <= 244 {
+        if pos + 3 >= n { fail Utf8Err.INVALID_UTF8; }
+        let b1: u8 = b[pos + 1];
+        let b2: u8 = b[pos + 2];
+        let b3: u8 = b[pos + 3];
+        if !is_cont(b1) || !is_cont(b2) || !is_cont(b3) { fail Utf8Err.INVALID_UTF8; }
+        if b0 == 240 && b1 < 144 { fail Utf8Err.INVALID_UTF8; }
+        if b0 == 244 && b1 > 143 { fail Utf8Err.INVALID_UTF8; }
+        let cp: u32 = ((((b0 & 7) as u32) << 18) | (((b1 & 63) as u32) << 12) | (((b2 & 63) as u32) << 6) | ((b3 & 63) as u32));
+        return DecodeRes { cp: cp, width: 4 };
+    }
+    fail Utf8Err.INVALID_UTF8;
+}
+
+pub fn validate(b: []u8) -> bool {
+    let n: i64 = len(b);
+    let mut pos: i64 = 0;
+    while pos < n {
+        let r: DecodeRes = decode_at(b[..], pos) else e { return false; }
+        pos = pos + r.width;
+    }
+    return true;
+}
+
+pub fn is_valid_scalar(cp: u32) -> bool {
+    if cp > 1114111 { return false; }
+    if cp >= 55296 && cp <= 57343 { return false; }
+    return true;
+}
+
+pub fn encoded_len(cp: u32) -> i64 ! Utf8Err {
+    if !is_valid_scalar(cp) { fail Utf8Err.INVALID_SCALAR; }
+    if cp < 128 { return 1; }
+    if cp < 2048 { return 2; }
+    if cp < 65536 { return 3; }
+    return 4;
+}
+
+// Encodes Unicode scalar cp into out[pos..pos+width]. Failure-atomic on CAPACITY / INVALID_SCALAR.
+pub fn encode_scalar(cp: u32, out: []mut u8, pos: i64) -> i64 ! Utf8Err {
+    let w: i64 = try encoded_len(cp);
+    if pos < 0 || pos > len(out) { fail Utf8Err.OUT_OF_BOUNDS; }
+    if w > len(out) - pos { fail Utf8Err.CAPACITY; }
+    if w == 1 {
+        out[pos] = cp as u8;
+        return 1;
+    }
+    if w == 2 {
+        out[pos] = (192 | (cp >> 6)) as u8;
+        out[pos + 1] = (128 | (cp & 63)) as u8;
+        return 2;
+    }
+    if w == 3 {
+        out[pos] = (224 | (cp >> 12)) as u8;
+        out[pos + 1] = (128 | ((cp >> 6) & 63)) as u8;
+        out[pos + 2] = (128 | (cp & 63)) as u8;
+        return 3;
+    }
+    out[pos] = (240 | (cp >> 18)) as u8;
+    out[pos + 1] = (128 | ((cp >> 12) & 63)) as u8;
+    out[pos + 2] = (128 | ((cp >> 6) & 63)) as u8;
+    out[pos + 3] = (128 | (cp & 63)) as u8;
+    return 4;
+}
+
+pub fn is_char_boundary(b: []u8, pos: i64) -> bool {
+    let n: i64 = len(b);
+    if pos < 0 || pos > n { return false; }
+    if pos == 0 || pos == n { return true; }
+    return !is_cont(b[pos]);
+}
+
+// --- UTF-16 code-unit conversion ---
+
+pub fn utf16_len(b: []u8) -> i64 ! Utf8Err {
+    let n: i64 = len(b);
+    let mut pos: i64 = 0;
+    let mut units: i64 = 0;
+    while pos < n {
+        let r: DecodeRes = try decode_at(b[..], pos);
+        if r.cp >= 65536 { units = units + 2; } else { units = units + 1; }
+        pos = pos + r.width;
+    }
+    return units;
+}
+
+// Converts a byte offset within a valid UTF-8 line to its UTF-16 code-unit column.
+// Rejects mid-character offsets with NOT_BOUNDARY.
+pub fn byte_to_utf16_col(line_bytes: []u8, byte_col: i64) -> i64 ! Utf8Err {
+    let n: i64 = len(line_bytes);
+    if byte_col < 0 || byte_col > n { fail Utf8Err.OUT_OF_BOUNDS; }
+    let mut pos: i64 = 0;
+    let mut u16c: i64 = 0;
+    while pos < byte_col {
+        let r: DecodeRes = try decode_at(line_bytes[..], pos);
+        if pos + r.width > byte_col { fail Utf8Err.NOT_BOUNDARY; }
+        if r.cp >= 65536 { u16c = u16c + 2; } else { u16c = u16c + 1; }
+        pos = pos + r.width;
+    }
+    return u16c;
+}
+
+// Converts a UTF-16 code-unit column to its UTF-8 byte offset.
+// Rejects positions splitting a surrogate pair with NOT_BOUNDARY, or past end with OUT_OF_BOUNDS.
+pub fn utf16_col_to_byte(line_bytes: []u8, utf16_col: i64) -> i64 ! Utf8Err {
+    if utf16_col < 0 { fail Utf8Err.OUT_OF_BOUNDS; }
+    let n: i64 = len(line_bytes);
+    let mut pos: i64 = 0;
+    let mut u16c: i64 = 0;
+    while u16c < utf16_col {
+        if pos >= n { fail Utf8Err.OUT_OF_BOUNDS; }
+        let r: DecodeRes = try decode_at(line_bytes[..], pos);
+        let step: i64 = 1;
+        let mut ustep: i64 = step;
+        if r.cp >= 65536 { ustep = 2; }
+        if u16c + ustep > utf16_col { fail Utf8Err.NOT_BOUNDARY; }
+        u16c = u16c + ustep;
+        pos = pos + r.width;
+    }
+    return pos;
+}
+
+// --- General-purpose CRLF-aware line index ---
+
+pub fn count_lines(src: []u8) -> i64 {
+    return bytes::count_byte(src[..], '\n') + 1;
+}
+
+// Writes the byte offset of each line's start into out[0..count]. Failure-atomic on CAPACITY.
+pub fn build_line_starts(src: []u8, out: []mut i64) -> i64 ! Utf8Err {
+    let lines: i64 = count_lines(src[..]);
+    if lines > len(out) { fail Utf8Err.CAPACITY; }
+    out[0] = 0;
+    let mut idx: i64 = 1;
+    for i in 0..len(src) {
+        if src[i] == '\n' {
+            out[idx] = i + 1;
+            idx = idx + 1;
+        }
+    }
+    return lines;
+}
+
+// Maps a byte offset to its 0-based line index via O(log n) binary search.
+pub fn offset_to_line(starts: []i64, n_lines: i64, offset: i64) -> i64 ! Utf8Err {
+    if n_lines <= 0 || n_lines > len(starts) || offset < 0 { fail Utf8Err.OUT_OF_BOUNDS; }
+    let mut lo: i64 = 0;
+    let mut hi: i64 = n_lines;
+    while lo + 1 < hi {
+        let mid: i64 = lo + (hi - lo) / 2;
+        if starts[mid] <= offset {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+
+// Returns the byte span of 0-based line `line`. If strip_crlf is true, strips trailing '\n' and optional '\r'.
+pub fn line_span(src: []u8, starts: []i64, n_lines: i64, line: i64, strip_crlf: bool) -> bytes::Span ! Utf8Err {
+    if n_lines <= 0 || n_lines > len(starts) || line < 0 || line >= n_lines {
+        fail Utf8Err.OUT_OF_BOUNDS;
+    }
+    let s: i64 = starts[line];
+    let mut e: i64 = len(src);
+    if line + 1 < n_lines { e = starts[line + 1]; }
+    if s < 0 || e > len(src) || e < s { fail Utf8Err.OUT_OF_BOUNDS; }
+    if strip_crlf {
+        if e > s && src[e - 1] == '\n' { e = e - 1; }
+        if e > s && src[e - 1] == '\r' { e = e - 1; }
+    }
+    return bytes::Span { start: s, end: e };
+}

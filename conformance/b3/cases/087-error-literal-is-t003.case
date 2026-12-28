@@ -1,0 +1,7 @@
+// case: b3-087
+// expect: reject T003
+// spec: B3-CORE §4.4: a literal cannot be an error type
+// ---
+error E { A = 1 }
+fn g() -> i64 ! E { fail 1; }
+fn main() -> i64 { return 0; }

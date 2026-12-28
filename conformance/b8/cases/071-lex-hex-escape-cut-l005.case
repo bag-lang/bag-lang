@@ -1,0 +1,7 @@
+// case: b8-071
+// expect: reject L005
+// spec: B8-CORE §2.2
+// why: an escape cut short by LF is L005
+// ---
+fn main() -> i64 { write_stdout("\x4
+"); return 0; }

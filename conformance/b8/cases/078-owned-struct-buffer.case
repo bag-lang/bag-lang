@@ -1,0 +1,13 @@
+// case: b8-078
+// expect: return 45
+// spec: B8-CORE §4.4, B3-02 §6.2
+// ---
+struct N { v: i64, next: i64 }
+fn main() -> i64 {
+    let mut b = alloc [N { v: 0, next: -1 }; 10] else e { return 1; }
+    for i in 0..10 { b[i].v = i; b[i].next = i - 1; }
+    let mut s: i64 = 0;
+    let mut k: i64 = 9;
+    while k >= 0 { s = s + b[k].v; k = b[k].next; }
+    return s;
+}

@@ -1,0 +1,15 @@
+// case: b10-c02-budget-failure-preserves-owner
+// expect: return 3
+// spec: proposed ADR-0026 §6; B3-02-OWNERSHIP §6.1
+// why: a deterministic allocation-budget failure leaves the existing owner's bytes readable.
+// ---
+fn main() -> i64 {
+    let owner: own []u8 = alloc [3; 32] else e {
+        match e { Alloc.EXHAUSTED => { return 40; } }
+    }
+    let impossible: own []u8 = alloc [0; 1] else e2 {
+        match e2 { Alloc.EXHAUSTED => { return owner[31] as i64; } }
+    }
+    drop impossible;
+    return 41;
+}

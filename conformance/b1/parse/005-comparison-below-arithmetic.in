@@ -1,0 +1,6 @@
+fn a() -> bool {
+    return x + 1 < y * 2;
+}
+fn b() -> bool {
+    return x - 1 >= -y;
+}

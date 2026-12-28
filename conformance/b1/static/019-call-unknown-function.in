@@ -1,0 +1,7 @@
+fn f() -> i64 {
+    return nowhere(1);
+}
+
+fn main() -> i64 {
+    return 0;
+}

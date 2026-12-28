@@ -1,0 +1,12 @@
+// case: b302-093
+// expect: reject T020
+// spec: B3-02 §5.7
+// why: the returned owner must be live
+// ---
+fn f(p: own []u8, c: bool) -> own []u8 {
+    if c { drop p; }
+    return p;
+}
+fn main() -> i64 {
+    return 0;
+}

@@ -1,0 +1,6 @@
+// case: b8-013
+// expect: reject T007
+// spec: B8-CORE §6.2
+// why: a loop without break cannot complete normally, so the return is unreachable
+// ---
+fn main() -> i64 { loop { } return 0; }

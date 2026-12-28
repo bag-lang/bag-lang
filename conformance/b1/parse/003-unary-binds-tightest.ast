@@ -1,0 +1,4 @@
+(fn a () i64 (block (return (* (neg 2) 3))))
+(fn b () i64 (block (return (neg (neg x)))))
+(fn c () bool (block (return (&& (not p) q))))
+(fn d () bool (block (return (not (not p)))))

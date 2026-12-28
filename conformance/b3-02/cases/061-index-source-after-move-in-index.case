@@ -1,0 +1,12 @@
+// case: b302-061
+// expect: reject T020
+// spec: B3-02 §5.2
+// why: x[g(x)]: the index moves x, then x is read
+// ---
+fn g(p: own []u8) -> i64 {
+    return 0;
+}
+fn main() -> i64 {
+    let x: own []u8 = alloc [1; 2] else e { return 99; }
+    return x[g(x)] as i64;
+}

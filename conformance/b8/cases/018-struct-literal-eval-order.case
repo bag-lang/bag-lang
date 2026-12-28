@@ -1,0 +1,12 @@
+// case: b8-018
+// expect: return 21
+// spec: B8-CORE §7.2
+// why: initialisers run in written order: y's call stores 2 first, then x's stores 1; t = 2*10 + 1
+// ---
+struct P { x: i64, y: i64 }
+fn put(a: []mut i64, v: i64) -> i64 { a[a[0] + 1] = v; a[0] = a[0] + 1; return v; }
+fn main() -> i64 {
+    let mut log = [0; 3];
+    let p = P { y: put(mut log[..], 2), x: put(mut log[..], 1) };
+    return log[1] * 10 + log[2] + p.x - p.x;
+}

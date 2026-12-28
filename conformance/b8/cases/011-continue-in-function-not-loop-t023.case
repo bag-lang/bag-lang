@@ -1,0 +1,7 @@
+// case: b8-011
+// expect: reject T023
+// spec: B8-CORE §6.1
+// why: break and continue belong to loops of the same function; f has none
+// ---
+fn f() -> i64 { if true { continue; } return 0; }
+fn main() -> i64 { for i in 0..1 { } return f(); }

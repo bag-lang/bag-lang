@@ -1,0 +1,14 @@
+// case: b302-055
+// expect: reject T021
+// spec: B3-02 §5.5
+// why: x is live at body start, dead at body end
+// ---
+fn consume(p: own []u8) -> i64 {
+    return len(p);
+}
+fn main() -> i64 {
+    let x: own []u8 = alloc [1; 2] else e { return 99; }
+    let mut t = 0;
+    for i in 0..1 { t = consume(x); }
+    return t;
+}

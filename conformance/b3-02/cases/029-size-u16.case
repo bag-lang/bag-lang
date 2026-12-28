@@ -1,0 +1,14 @@
+// case: b302-029
+// expect: return 5
+// spec: B3-02 §6.1
+// why: 8 388 608 x 2 bytes = H; then 1 bool byte fails
+// ---
+fn body() -> i64 ! Alloc {
+    let a: own []u16 = try alloc [0; 8388608];
+    let c: own []bool = alloc [true; 1] else e { return 5; }
+    return 0;
+}
+fn main() -> i64 {
+    let r = body() else e { return 0 - (e as i64); }
+    return r;
+}

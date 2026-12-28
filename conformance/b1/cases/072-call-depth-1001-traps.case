@@ -1,0 +1,16 @@
+// case: b1-072
+// expect: trap STACK_LIMIT
+// spec: §7.10
+// ---
+// main is depth 1; down(999) .. down(1) are depths 2 .. 1000; the call
+// down(0) would run at depth 1001 and traps instead.
+fn down(n: i64) -> i64 {
+    if n == 0 {
+        return 0;
+    }
+    return down(n - 1) + 1;
+}
+
+fn main() -> i64 {
+    return down(999);
+}

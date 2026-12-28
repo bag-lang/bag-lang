@@ -1,0 +1,2 @@
+use lib;
+fn main() -> i64 { let one: i64 = lib::one(); return one; }

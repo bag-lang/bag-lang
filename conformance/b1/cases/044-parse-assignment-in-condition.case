@@ -1,0 +1,11 @@
+// case: b1-044
+// expect: reject P001
+// spec: §3.3
+// ---
+fn main() -> i64 {
+    let mut x = 0;
+    if x = 1 {
+        return 1;
+    }
+    return 0;
+}
